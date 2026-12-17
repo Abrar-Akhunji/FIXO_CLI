@@ -13,6 +13,8 @@ workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+fixo-telemetry.workspace = true
+unicode-segmentation = "1"
 unicode-width = "0.2"
 tokio-util.workspace = true
 fixo-core.workspace = true

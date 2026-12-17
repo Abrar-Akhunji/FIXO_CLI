@@ -164,6 +164,38 @@ impl Rules {
         ensure!(!denied, "{name} denied by permission rule");
         Ok(())
     }
+    /// The same command string must be checked against both aliases and the
+    /// one-use grant. Do not authorize a partial command or a decoy path.
+    pub fn command(&self, call: &ToolCall) -> Result<String> {
+        let a = &call.args;
+        let key = match call.name.as_str() {
+            "run_command" => {
+                ensure!(a.get("args").is_none(), "unexpected command arguments");
+                "command"
+            }
+            "run_command_async" => "cmd",
+            _ => bail!("expected shell command"),
+        };
+        ensure!(
+            a.get("cwd").is_none_or(|v| v == "." || v == ""),
+            "command must use the project root"
+        );
+        let mut text = a[key].as_str().context("missing command")?.to_owned();
+        if let Some(args) = a.get("args") {
+            for arg in args.as_array().context("invalid command arguments")? {
+                text.push(' ');
+                text.push_str(arg.as_str().context("invalid argument")?);
+            }
+        }
+        ensure!(
+            !text.trim().is_empty() && !text.contains('\0'),
+            "invalid command"
+        );
+        for name in ["run_command", "run_command_async"] {
+            self.check(name, &text)?;
+        }
+        Ok(text)
+    }
     pub fn authorize(&self, call: &ToolCall) -> Result<()> {
         let a = &call.args;
         let name = call.name.as_str();
@@ -177,13 +209,9 @@ impl Rules {
             let p = Workspace::patch_target(a["patch"].as_str().context("missing patch")?)?;
             return self.check(name, &p.to_string_lossy());
         }
-        if name == "run_command_async" {
-            let mut text = a["cmd"].as_str().unwrap_or_default().to_owned();
-            for arg in a["args"].as_array().into_iter().flatten() {
-                text.push(' ');
-                text.push_str(arg.as_str().unwrap_or_default());
-            }
-            return self.check(name, &text);
+        if matches!(name, "run_command" | "run_command_async") {
+            self.command(call)?;
+            return Ok(());
         }
         for k in ["path", "command", "query", "url", "pattern", "task", "cwd"] {
             if let Some(value) = a[k].as_str() {

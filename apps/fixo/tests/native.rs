@@ -1,15 +1,7 @@
 //! Full native executable with deterministic HTTP responses, real files and processes.
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::{
-    fs,
-    io::{BufRead, BufReader, Read, Write},
-    net::TcpListener,
-    path::Path,
-    process::Command,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{fs, io::Write, path::Path, process::Command};
 
 fn cli(root: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_fixo-rs"));
@@ -34,100 +26,8 @@ fn run(c: &mut Command, want: i32) -> Result<Value> {
     );
     Ok(serde_json::from_slice(&out.stdout)?)
 }
-fn reply(name: &str, args: Value) -> Value {
-    json!({"choices":[{"message":{"content":"","tool_calls":[{"id":"call1","type":"function","function":{"name":name,"arguments":args.to_string()}}]}}]})
-}
-fn message(text: &str) -> Value {
-    json!({"choices":[{"message":{"content":text}}]})
-}
-fn serve(responses: Vec<Value>) -> Result<(String, thread::JoinHandle<Result<()>>)> {
-    let server = TcpListener::bind("127.0.0.1:0")?;
-    server.set_nonblocking(true)?;
-    let addr = server.local_addr()?;
-    let worker = thread::spawn(move || {
-        for response in responses {
-            let deadline = Instant::now() + Duration::from_secs(8);
-            let (mut client, _) = loop {
-                match server.accept() {
-                    Ok(pair) => break pair,
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::WouldBlock
-                            && Instant::now() < deadline =>
-                    {
-                        thread::sleep(Duration::from_millis(5))
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-            };
-            client.set_nonblocking(false)?;
-            client.set_read_timeout(Some(Duration::from_secs(5)))?;
-            let mut reader = BufReader::new(&client);
-            let mut line = String::new();
-            let mut len = 0;
-            reader.read_line(&mut line)?;
-            if response["_models"] == true {
-                ensure!(
-                    line.starts_with("GET /v1/models "),
-                    "expected models request"
-                );
-            } else {
-                ensure!(
-                    line.starts_with("POST /v1/chat/completions "),
-                    "unexpected request"
-                );
-            }
-            loop {
-                line.clear();
-                ensure!(reader.read_line(&mut line)? > 0, "unexpected eof");
-                if line.trim().is_empty() {
-                    break;
-                }
-                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    len = n.trim().parse::<usize>()?
-                }
-            }
-            let mut body = vec![0; len];
-            reader.read_exact(&mut body)?;
-            let req: Value = if response["_models"] == true {
-                Value::Null
-            } else {
-                let req: Value = serde_json::from_slice(&body)?;
-                ensure!(req["model"] == "test", "wrong model");
-                req
-            };
-            let status = response["_http"].as_u64().unwrap_or(200);
-            if response["_image"] == true {
-                let input = &req["messages"][1]["content"];
-                ensure!(
-                    input[1]["image_url"]["url"]
-                        .as_str()
-                        .is_some_and(|s| s.starts_with("data:image/png;base64,")),
-                    "missing image"
-                );
-            }
-            if let Some(s) = response["_stream"].as_str() {
-                write!(
-                    client,
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    s.len()
-                )?;
-                for part in s.as_bytes().chunks(7) {
-                    client.write_all(part)?;
-                }
-                continue;
-            }
-            let data = response.to_string();
-            write!(
-                client,
-                "HTTP/1.1 {status} Test\r\nRetry-After: 0\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                data.len(),
-                data
-            )?;
-        }
-        Ok(())
-    });
-    Ok((format!("http://{addr}/v1"), worker))
-}
+mod common;
+use common::{message, reply, serve};
 fn agent(root: &Path, responses: Vec<Value>, args: &[&str], exit: i32) -> Result<Value> {
     let (endpoint, server) = serve(responses)?;
     let result = run(
@@ -1202,5 +1102,193 @@ fn repeat_guard_stops_without_running_a_fourth_identical_action() -> Result<()> 
     let id = r["result"]["session_id"].as_str().context("missing id")?;
     let log = inline(root, &format!("/log {id}\n/exit\n"))?;
     assert_eq!(log.matches("Tool call").count(), 3);
+    Ok(())
+}
+#[test]
+fn natural_language_plan_cannot_use_edit_or_command_grants() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let command = "echo x > file";
+    let write = reply("write_file", json!({"path":"note","content":"x"}));
+    let shell = numbered(2, "run_command", json!({"command":command}));
+    let v = agent(
+        root,
+        vec![write, shell, message("finished")],
+        &[
+            "--allow-edit",
+            "note",
+            "--allow-command",
+            command,
+            "Create a detailed implementation plan for auth",
+        ],
+        1,
+    )?;
+    assert_eq!(v["result"]["reason"], "tool failed");
+    assert!(!root.join("note").exists() && !root.join("file").exists());
+    Ok(())
+}
+#[test]
+fn repeated_action_in_review_cannot_write() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let write = reply("write_file", json!({"path":"note","content":"x"}));
+    agent(
+        root,
+        vec![write, message("finished")],
+        &["--allow-edit", "note", "review the code"],
+        1,
+    )?;
+    assert!(!root.join("note").exists());
+    Ok(())
+}
+#[test]
+fn explicit_worktree_lifecycle_preserves_dirty_and_ignored_files() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = &temp.path().join("sample");
+    fs::create_dir(root)?;
+    let git = |cwd: &Path, argv: &[&str]| -> Result<()> {
+        let r = Command::new("git")
+            .current_dir(cwd)
+            .args([
+                "-c",
+                "core.hooksPath=no-hooks",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(argv)
+            .output()?;
+        ensure!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        Ok(())
+    };
+    git(root, &["init", "-b", "main"])?;
+    fs::write(root.join(".gitignore"), ".state/\ncache\n")?;
+    git(root, &["add", ".gitignore"])?;
+    git(root, &["commit", "-m", "base"])?;
+    let invoke = |args: &[&str], code| {
+        run(
+            cli(root).args(["--trust-project", "worktree"]).args(args),
+            code,
+        )
+    };
+    run(cli(root).args(["worktree", "create", "feature"]), 1)?;
+    invoke(&["create", "../invalid"], 1)?;
+    invoke(&["create", "topic", "main", "../escape"], 1)?;
+    let dirty = root.join("private");
+    fs::write(&dirty, "mine")?;
+    invoke(&["create", "topic"], 1)?;
+    fs::remove_file(dirty)?;
+    let result = invoke(&["create", "topic", "main", "sandbox"], 0)?;
+    let path = Path::new(result["data"]["path"].as_str().context("checkout")?);
+    ensure!(
+        invoke(&["list"], 0)?
+            .to_string()
+            .contains("refs/heads/topic")
+    );
+    fs::write(path.join("a"), "new")?;
+    invoke(&["merge", "topic", "sandbox"], 1)?;
+    invoke(&["remove", "topic", "sandbox"], 1)?;
+    git(path, &["add", "a"])?;
+    git(path, &["commit", "-m", "feature"])?;
+    invoke(&["delete-branch", "topic"], 1)?;
+    invoke(&["merge", "topic", "sandbox"], 0)?;
+    assert_eq!(fs::read_to_string(root.join("a"))?, "new");
+    fs::write(path.join("cache"), "local")?;
+    invoke(&["remove", "topic", "sandbox"], 1)?;
+    assert_eq!(fs::read_to_string(path.join("cache"))?, "local");
+    fs::remove_file(path.join("cache"))?;
+    invoke(&["remove", "topic", "sandbox"], 0)?;
+    assert!(!path.exists());
+    invoke(&["delete-branch", "topic"], 0)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn language_server_read_context_is_scoped_and_bounded() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    fs::write(root.join("lib.rs"), "fn test() {}\n")?;
+    let bin = root.join("rust-analyzer");
+    let script = r#"#!/bin/sh
+set -eu
+read_msg() {
+ IFS= read -r header
+ size=$(printf '%s' "$header" | tr -cd '0-9')
+ IFS= read -r blank
+ value=$(dd bs=1 count="$size" 2>/dev/null)
+}
+respond() {
+ printf 'Content-Length: %s\r\n\r\n%s' "${#1}" "$1"
+}
+read_msg
+respond '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}'
+read_msg
+read_msg
+read_msg
+case "$value" in *'"line":0,"character":3'*) ;; *) exit 1;; esac
+case "$value" in *'textDocument/references'*) ;; *) exit 1;; esac
+base="file://$(pwd -P)"
+respond "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":[{\"uri\":\"$base/lib.rs\",\"range\":{\"start\":{\"line\":0}}},{\"uri\":\"$base/client.rs\",\"range\":{\"start\":{\"line\":2}}},{\"uri\":\"$base/denied.rs\",\"range\":{\"start\":{\"line\":6}}}]}"
+read_msg
+respond '{"jsonrpc":"2.0","id":3,"result":null}'
+read_msg
+"#;
+    fs::write(&bin, script)?;
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?;
+    fs::write(root.join("client.rs"), "\n\ntest();")?;
+    fs::write(root.join("denied.rs"), "")?;
+    fs::create_dir(root.join(".fixo"))?;
+    fs::write(
+        root.join(".fixo/permissions.json"),
+        json!({"rules":[{"decision":"deny","pattern":"Read(denied.rs)"}]}).to_string(),
+    )?;
+    let responses = vec![reply("read_file", json!({"path":"lib.rs"})), message("ok")];
+    let (url, server) = serve(responses)?;
+    let path = std::env::join_paths(std::iter::once(root.to_owned()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))?;
+    let out = run(
+        cli(root).env("PATH", path).env("FIXO_API_URL", url).args([
+            "--model",
+            "test",
+            "--allow-lsp",
+            "inspect symbol",
+        ]),
+        0,
+    )?;
+    server.join().map_err(|_| anyhow::anyhow!("server"))??;
+    let id = out["result"]["session_id"].as_str().context("missing id")?;
+    let log = inline(root, &format!("/log {id}\n/exit\n"))?;
+
+    ensure!(
+        log.contains("client.rs:3") && !log.contains("denied.rs") && !log.contains("lib.rs:1"),
+        "{log}"
+    );
+    fs::write(&bin, "#!/bin/sh\nsleep 20\n")?;
+    let start = std::time::Instant::now();
+    let responses = vec![reply("read_file", json!({"path":"lib.rs"})), message("ok")];
+    let (url, server) = serve(responses)?;
+    let path = std::env::join_paths(std::iter::once(root.to_owned()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))?;
+    let out = run(
+        cli(root).env("PATH", path).env("FIXO_API_URL", url).args([
+            "--model",
+            "test",
+            "--allow-lsp",
+            "inspect symbol",
+        ]),
+        0,
+    )?;
+    server.join().map_err(|_| anyhow::anyhow!("server"))??;
+    let id = out["result"]["session_id"].as_str().context("missing id")?;
+    let log = inline(root, &format!("/log {id}\n/exit\n"))?;
+
+    ensure!(!log.contains("Cross-file references") && start.elapsed().as_secs() < 8);
     Ok(())
 }

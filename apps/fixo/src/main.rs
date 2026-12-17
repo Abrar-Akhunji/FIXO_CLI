@@ -1,6 +1,7 @@
 //! Native preview. Keep the public fixo binary on v1 until the parity gates pass.
 mod commands;
 mod loops;
+mod worktree;
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use fixo_agent::Request;
@@ -24,7 +25,7 @@ use tokio_util::sync::CancellationToken;
     name = "fixo-rs",
     version,
     about = "FIXO native preview",
-    after_help = "Local commands: doctor, verify --check <command>, migrate [--dry-run|--status|--rollback], sessions, providers, undo <id>. Use --model and FIXO_API_KEY for agent tasks."
+    after_help = "Local commands: doctor, verify --check <command>, migrate [--dry-run|--status|--rollback], sessions, providers, undo <id>, worktree list|create|merge|remove|delete-branch. Use --model and FIXO_API_KEY for agent tasks."
 )]
 struct Args {
     #[arg(short, long)]
@@ -278,6 +279,7 @@ impl Client<'_> {
         mode: AgentMode,
         cancel: &CancellationToken,
         emit: &fixo_core::Publish<'_>,
+        approvals: Option<tokio::sync::mpsc::Sender<fixo_core::EditPrompt>>,
     ) -> Result<RunResult> {
         let routes = self.store.preference("routing")?;
         let tier = self.args.tier.as_deref().unwrap_or("default");
@@ -312,6 +314,7 @@ impl Client<'_> {
         }
         let context = display_text(&context);
         let request = Request {
+            approvals,
             root: self.root,
             context: &context,
             grants: &self.grants(),
@@ -334,6 +337,11 @@ impl Client<'_> {
             context_tokens: self.args.context_tokens as usize,
             workers: self.args.workers,
             repairs: self.args.repair_attempts,
+            investigation_multiplier: if self.settings.max_turns.is_some() {
+                1
+            } else {
+                3
+            },
             max_turns: self.settings.max_turns.unwrap_or(100).min(1000),
             cancel,
         };
@@ -356,7 +364,11 @@ impl Client<'_> {
             || !io::stdout().is_terminal()
             || matches!(env::var("FIXO_UI").as_deref(), Ok("inline" | "readline"));
         let mut screen = fixo_tui::Screen::open(inline)?;
-        screen.push("FIXO Rust preview · /help for commands · edits require --allow-edit");
+        screen.push(if inline {
+            "FIXO Rust preview · /help for commands · edits require --allow-edit"
+        } else {
+            "FIXO Rust preview · /help for commands · review file edits before applying"
+        });
         let mut resume = self.args.resume.clone();
         if let Some(id) = &resume {
             let (id, history) = self.store.session(self.root, id)?;
@@ -388,11 +400,54 @@ impl Client<'_> {
                 continue;
             }
             let (cmd, arg) = input.split_once(' ').unwrap_or((input, ""));
+            if !inline && matches!(cmd, "/sessions" | "/session" | "/resume") && arg.is_empty() {
+                let items = self.store.sessions(self.root)?;
+                let rows = items
+                    .iter()
+                    .map(|v| {
+                        format!(
+                            "{}  {}  {}  {}",
+                            v["label"].as_str().unwrap_or("Untitled"),
+                            v["model"].as_str().unwrap_or_default(),
+                            v["outcome"].as_str().unwrap_or("snapshot"),
+                            v["id"].as_str().unwrap_or_default()
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                if let Some(i) = screen.choose("Resume session", &rows)? {
+                    let id = items[i]["id"].as_str().context("missing id")?;
+                    let (_, history) = self.store.session(self.root, id)?;
+                    screen.clear();
+                    screen.push(&format!("Resumed {id}"));
+                    for m in history.iter().rev().take(40).rev() {
+                        match m {
+                            fixo_core::Message::User { text } => {
+                                screen.push(&display_text(&format!("› {text}")))
+                            }
+                            fixo_core::Message::Assistant { reply } if !reply.text.is_empty() => {
+                                screen.push(&display_text(&reply.text))
+                            }
+                            _ => {}
+                        }
+                    }
+                    resume = Some(id.to_owned());
+                }
+                continue;
+            }
             if cmd == "/model" && arg == "list" {
                 let token = CancellationToken::new();
                 let (_tx, rx) = tokio::sync::mpsc::channel(1);
                 let result = screen.wait(&title, self.models(&token), &token, rx).await?;
                 let text = match result {
+                    Ok(v) if !inline => {
+                        let models: Vec<String> = serde_json::from_value(v["models"].clone())?;
+                        if let Some(i) = screen.choose("Select model", &models)? {
+                            self.settings.model = Some(models[i].clone());
+                            format!("Model   {}", models[i])
+                        } else {
+                            "Model unchanged".into()
+                        }
+                    }
                     Ok(v) => serde_json::to_string_pretty(&v)?,
                     Err(e) => e.to_string(),
                 };
@@ -600,12 +655,19 @@ impl Client<'_> {
             } else {
                 vec![]
             };
+            let prompts = if timer || self.policy.isolate && self.policy.profile != Profile::Devbox
+            {
+                None
+            } else {
+                screen.approvals()
+            };
             let work = self.task(
                 repair.as_deref().unwrap_or(input),
                 if timer { None } else { resume.as_deref() },
                 if timer { AgentMode::Explore } else { mode },
                 &token,
                 &emit,
+                prompts,
             );
             let outcome = screen.wait(&title, work, &token, rx).await?;
             if timer {
@@ -737,6 +799,9 @@ async fn start(args: &Args) -> Result<u8> {
             print_event(e)
         }
     };
+    if args.task.is_empty() && args.words.first().is_some_and(|v| v == "worktree") {
+        return Ok(args.info(worktree::execute(&root, args, &rules, policy, &token).await?));
+    }
     if local == "verify" {
         let mut r =
             fixo_verification::verify(&root, &settings.checks, policy, &token, &emit, || {
@@ -807,6 +872,7 @@ async fn start(args: &Args) -> Result<u8> {
             AgentMode::Build,
             &token,
             &emit,
+            None,
         )
         .await?;
     Ok(args.output(&r))

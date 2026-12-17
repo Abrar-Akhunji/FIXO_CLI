@@ -55,14 +55,14 @@ static TOOLS: &[Entry] = &[
     ),
     entry!(
         "write_file",
-        "Create a text file or replace an already read file.",
+        "Use for new files or full rewrites. For existing files prefer str_replace for one region or apply_patch for multiple regions. Read before editing.",
         true,
         "path",
         "content"
     ),
     entry!(
         "str_replace",
-        "Replace one unique exact substring in a previously read file.",
+        "Default for any in-place edit. Replace a unique exact substring in a previously read file. Use replaceAll for every match.",
         true,
         "path",
         "oldString",
@@ -158,18 +158,57 @@ impl Tools {
             && (!tool.writes || self.mode == AgentMode::Build && !self.edits.is_empty())
     }
     pub fn definitions(&self) -> Vec<Value> {
-        TOOLS.iter().filter(|e|self.visible(e)).map(|e|{
+        self.available(false)
+    }
+    pub fn available(&self, prompt: bool) -> Vec<Value> {
+        TOOLS.iter().filter(|e|self.visible(e)||prompt&&self.mode==AgentMode::Build&&e.writes).map(|e|{
  let mut properties:serde_json::Map<String,Value>=e.fields.iter().map(|k|(k.to_string(),json!({"type":"string"}))).collect();
  for (k,t) in optional(e.name){properties.insert(k.to_string(),json!({"type":t}));}
  json!({"type":"function","function":{"name":e.name,"description":e.about,"parameters":{"type":"object","properties":properties,"required":e.fields,"additionalProperties":false}}})
  }).collect()
     }
+    pub fn unapproved(&self, call: &ToolCall) -> Result<Vec<PathBuf>> {
+        if !TOOLS.iter().any(|e| e.writes && e.name == call.name) {
+            return Ok(vec![]);
+        }
+        ensure!(self.mode == AgentMode::Build, PolicyError::Mode(self.mode));
+        self.rules.authorize(call)?;
+        let field = |key: &str| -> Result<PathBuf> {
+            Ok(PathBuf::from(
+                call.args[key].as_str().context("missing path")?,
+            ))
+        };
+        let mut paths = match call.name.as_str() {
+            "apply_patch" => vec![Workspace::patch_target(
+                call.args["patch"].as_str().context("missing patch")?,
+            )?],
+            "rename_file" => vec![field("from")?, field("to")?],
+            _ => vec![field("path")?],
+        };
+        for path in &paths {
+            self.ws.resolve(path)?;
+            self.ws.ensure_editable(path)?;
+        }
+        paths.retain(|path| !self.edits.contains(path));
+        Ok(paths)
+    }
     pub fn execute(&mut self, call: &ToolCall) -> Result<String> {
+        self.execute_once(call, &[])
+    }
+    pub fn execute_once(&mut self, call: &ToolCall, grants: &[PathBuf]) -> Result<String> {
         let e = TOOLS
             .iter()
             .find(|e| e.name == call.name)
             .context("unsupported tool")?;
-        ensure!(self.visible(e), PolicyError::Mode(self.mode));
+        ensure!(
+            self.visible(e) || !grants.is_empty() && e.writes && self.mode == AgentMode::Build,
+            PolicyError::Mode(self.mode)
+        );
+        let edits = if grants.is_empty() {
+            std::borrow::Cow::Borrowed(self.edits.as_slice())
+        } else {
+            std::borrow::Cow::Owned([self.edits.as_slice(), grants].concat())
+        };
         self.ws.warning = None;
         self.rules.authorize(call)?;
         let a = &call.args;
@@ -199,7 +238,7 @@ impl Tools {
             ensure!(
                 [from, to]
                     .iter()
-                    .all(|path| self.edits.iter().any(|p| p == path)),
+                    .all(|path| edits.iter().any(|p| p == path)),
                 PolicyError::Approval
             );
             self.ws.rename(from, to)?;
@@ -207,11 +246,11 @@ impl Tools {
         }
         if e.name == "apply_patch" {
             self.ws
-                .apply_diff(arg("patch"), &self.edits, a["path"].as_str())?;
+                .apply_diff(arg("patch"), &edits, a["path"].as_str())?;
             return Ok(self.receipt());
         }
         if e.writes {
-            ensure!(self.edits.iter().any(|p| p == path), PolicyError::Approval);
+            ensure!(edits.iter().any(|p| p == path), PolicyError::Approval);
         }
         match e.name {
             "read_file" => {
@@ -393,6 +432,26 @@ mod tests {
         t.ws.undo()?;
         assert_eq!(fs::read_to_string(p)?, "one\ntwo\nthree\n");
         Ok(())
+    }
+    #[test]
+    fn edit_descriptions_steer_surgical_changes() {
+        let description = |name: &str| {
+            TOOLS
+                .iter()
+                .find(|t| t.name == name)
+                .map_or("", |t| t.about)
+        };
+        let write = description("write_file");
+        let replace = description("str_replace");
+        for phrase in ["new files or full rewrites", "str_replace", "apply_patch"] {
+            assert!(write.contains(phrase))
+        }
+        assert!(replace.contains("Default for any in-place edit") && replace.contains("unique"));
+        assert!(
+            TOOLS
+                .iter()
+                .all(|t| !t.about.is_empty() && t.about.chars().count() <= 800)
+        );
     }
     #[test]
     fn dispatch_rechecks_mode_and_exact_grants() -> Result<()> {

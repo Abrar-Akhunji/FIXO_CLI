@@ -8,12 +8,14 @@
   "tool:extract_symbols": {
     "owner": "fixo-tools",
     "state": "partial",
-    "test": "crates/fixo-tools/src/lib.rs"
+    "test": "crates/fixo-context/src/lib.rs",
+    "case": "native_grammars_load"
   },
   "tool:extract_imports": {
     "owner": "fixo-tools",
     "state": "partial",
-    "test": "crates/fixo-tools/src/lib.rs"
+    "test": "crates/fixo-context/src/lib.rs",
+    "case": "native_grammars_load"
   },
   "tool:apply_patch": {
     "owner": "fixo-tools",
@@ -202,8 +204,8 @@
   "command:/sessions": {
     "owner": "fixo-tui",
     "state": "partial",
-    "test": "apps/fixo/tests/native.rs",
-    "case": "native_session_snapshots_and_rewind"
+    "test": "apps/fixo/tests/terminal.rs",
+    "case": "fullscreen_switches_buffers_cancels_picker_and_restores_terminal"
   },
   "command:/resume": {
     "owner": "fixo-tui",
@@ -574,13 +576,13 @@
   },
   "flag:--port": {
     "owner": "fixo",
-    "state": "partial",
+    "state": "corrected",
     "test": "apps/fixo/tests/native.rs",
     "case": "short_flags_and_task_limits"
   },
   "flag:-p": {
     "owner": "fixo",
-    "state": "partial",
+    "state": "corrected",
     "test": "apps/fixo/tests/native.rs",
     "case": "short_flags_and_task_limits"
   },
@@ -693,8 +695,8 @@
   "test:src/__tests__/activity-line.test.ts": {
     "owner": "parity",
     "state": "partial",
-    "test": "apps/fixo/tests/native.rs",
-    "case": "model_discovery_and_cache_scope"
+    "test": "crates/fixo-tui/src/activity.rs",
+    "case": "animation_tracks_state_and_stops_on_cancel"
   },
   "test:src/__tests__/agent-client.test.ts": {
     "owner": "parity",
@@ -746,8 +748,9 @@
   },
   "test:src/__tests__/command-safety-bypass.test.ts": {
     "owner": "parity",
-    "state": "pending",
-    "test": null
+    "state": "partial",
+    "test": "crates/fixo-agent/src/jobs.rs",
+    "case": "no_shell_syntax_can_extend_an_exact_grant"
   },
   "test:src/__tests__/compaction-guard.test.ts": {
     "owner": "parity",
@@ -804,8 +807,9 @@
   },
   "test:src/__tests__/dashboard.test.ts": {
     "owner": "parity",
-    "state": "pending",
-    "test": null
+    "state": "partial",
+    "test": "crates/fixo-tui/src/activity.rs",
+    "case": "animation_tracks_state_and_stops_on_cancel"
   },
   "test:src/__tests__/direct-mode-bootstrap.test.ts": {
     "owner": "parity",
@@ -880,8 +884,9 @@
   },
   "test:src/__tests__/investigation-budget.test.ts": {
     "owner": "parity",
-    "state": "pending",
-    "test": null
+    "state": "replaced",
+    "test": "crates/fixo-agent/src/budget.rs",
+    "case": "investigation_allowance_ends_at_mutation"
   },
   "test:src/__tests__/large-file-gate.test.ts": {
     "owner": "parity",
@@ -891,8 +896,9 @@
   },
   "test:src/__tests__/loading-animation.test.ts": {
     "owner": "parity",
-    "state": "pending",
-    "test": null
+    "state": "replaced",
+    "test": "crates/fixo-tui/src/activity.rs",
+    "case": "animation_tracks_state_and_stops_on_cancel"
   },
   "test:src/__tests__/loop-command.test.ts": {
     "owner": "parity",
@@ -914,8 +920,9 @@
   },
   "test:src/__tests__/lsp-context-assembly.test.ts": {
     "owner": "parity",
-    "state": "pending",
-    "test": null
+    "state": "replaced",
+    "test": "apps/fixo/tests/native.rs",
+    "case": "language_server_read_context_is_scoped_and_bounded"
   },
   "test:src/__tests__/lsp-pre-save.test.ts": {
     "owner": "parity",
@@ -937,8 +944,9 @@
   },
   "test:src/__tests__/markdown-stream.test.ts": {
     "owner": "parity",
-    "state": "pending",
-    "test": null
+    "state": "partial",
+    "test": "crates/fixo-tui/src/markdown.rs",
+    "case": "markdown_keeps_code_literal_and_shows_link_destinations"
   },
   "test:src/__tests__/mcp-registry.test.ts": {
     "owner": "parity",
@@ -1099,17 +1107,19 @@
     "owner": "parity",
     "state": "partial",
     "test": "crates/fixo-workspace/src/lib.rs",
-    "case": "protected_paths"
+    "case": "self_protection_applies_only_inside_fixo"
   },
   "test:src/__tests__/semantic-loop-trap.test.ts": {
     "owner": "parity",
-    "state": "pending",
-    "test": null
+    "state": "partial",
+    "test": "crates/fixo-agent/src/budget.rs",
+    "case": "semantic_access_window_uses_normalized_paths_and_resets_on_progress"
   },
   "test:src/__tests__/session-dialog.test.ts": {
     "owner": "parity",
-    "state": "pending",
-    "test": null
+    "state": "partial",
+    "test": "crates/fixo-tui/src/dialog.rs",
+    "case": "picker_search_and_scroll_always_map_to_original_rows"
   },
   "test:src/__tests__/session-resume.test.ts": {
     "owner": "parity",
@@ -1119,8 +1129,9 @@
   },
   "test:src/__tests__/session-screen.test.ts": {
     "owner": "parity",
-    "state": "pending",
-    "test": null
+    "state": "partial",
+    "test": "apps/fixo/tests/terminal.rs",
+    "case": "fullscreen_switches_buffers_cancels_picker_and_restores_terminal"
   },
   "test:src/__tests__/session-snapshots.test.ts": {
     "owner": "parity",
@@ -1136,13 +1147,15 @@
   },
   "test:src/__tests__/sprint2-stability.test.ts": {
     "owner": "parity",
-    "state": "pending",
-    "test": null
+    "state": "partial",
+    "test": "crates/fixo-agent/src/lib.rs",
+    "case": "plan_intent_is_separate_from_review_and_execution"
   },
   "test:src/__tests__/sprint3-ux.test.ts": {
     "owner": "parity",
-    "state": "pending",
-    "test": null
+    "state": "partial",
+    "test": "apps/fixo/tests/terminal.rs",
+    "case": "fullscreen_edits_require_deliberate_local_approval"
   },
   "test:src/__tests__/staging.test.ts": {
     "owner": "parity",
@@ -1176,8 +1189,9 @@
   },
   "test:src/__tests__/task-router.test.ts": {
     "owner": "parity",
-    "state": "pending",
-    "test": null
+    "state": "partial",
+    "test": "crates/fixo-agent/src/lib.rs",
+    "case": "plan_intent_is_separate_from_review_and_execution"
   },
   "test:src/__tests__/telemetry.test.ts": {
     "owner": "parity",
@@ -1199,8 +1213,9 @@
   },
   "test:src/__tests__/tool-descriptions.test.ts": {
     "owner": "parity",
-    "state": "pending",
-    "test": null
+    "state": "partial",
+    "test": "crates/fixo-tools/src/lib.rs",
+    "case": "edit_descriptions_steer_surgical_changes"
   },
   "test:src/__tests__/tool-filtering.test.ts": {
     "owner": "parity",
@@ -1239,7 +1254,8 @@
   },
   "test:src/__tests__/worktree.test.ts": {
     "owner": "parity",
-    "state": "pending",
-    "test": null
+    "state": "replaced",
+    "test": "apps/fixo/tests/native.rs",
+    "case": "explicit_worktree_lifecycle_preserves_dirty_and_ignored_files"
   }
 }

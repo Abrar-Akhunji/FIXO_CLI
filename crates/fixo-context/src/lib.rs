@@ -16,6 +16,69 @@ fn grammar(ext: &str) -> Option<Language> {
         _ => return None,
     })
 }
+/// Start positions for language server requests use UTF-16 code units.
+/// Tree-sitter reports byte offsets, including for names after non-ASCII text.
+pub fn declarations(path: &Path, source: &str) -> Result<Vec<(String, u32, u32)>> {
+    let Some(lang) = grammar(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default(),
+    ) else {
+        return Ok(vec![]);
+    };
+    let mut parser = Parser::new();
+    parser.set_language(&lang)?;
+    let tree = parser.parse(source, None).context("parse interrupted")?;
+    let mut result = vec![];
+    let mut stack = vec![tree.root_node()];
+    while let Some(n) = stack.pop() {
+        if let Some(name) = n.child_by_field_name("name")
+            && matches!(
+                n.kind(),
+                "class_definition"
+                    | "function_definition"
+                    | "function_item"
+                    | "struct_item"
+                    | "trait_item"
+                    | "type_item"
+                    | "function_declaration"
+                    | "class_declaration"
+                    | "enum_item"
+                    | "method_declaration"
+                    | "interface_declaration"
+                    | "type_spec"
+                    | "variable_declarator"
+                    | "type_alias_declaration"
+            )
+        {
+            let pos = name.start_position();
+            let text = name.utf8_text(source.as_bytes())?;
+            if text.len() <= 120 && !text.chars().any(char::is_whitespace) {
+                let prefix = &source[name.start_byte() - pos.column..name.start_byte()];
+                result.push((
+                    text.to_owned(),
+                    pos.row as u32,
+                    prefix.encode_utf16().count() as u32,
+                ));
+                if result.len() == 4 {
+                    break;
+                }
+            }
+        }
+        for idx in (0..n.named_child_count()).rev() {
+            if let Some(c) = n.named_child(idx) {
+                stack.push(c)
+            }
+        }
+    }
+    Ok(result)
+}
+#[test]
+fn declaration_offsets_use_utf16() -> Result<()> {
+    let items = declarations(Path::new("lib.rs"), "/*🙂*/ fn hello() {}\nfn next() {}")?;
+    assert_eq!(items, [("hello".into(), 0, 10), ("next".into(), 1, 3)]);
+    Ok(())
+}
 pub fn outline(path: &Path, source: &str, imports: bool) -> Result<Vec<String>> {
     let mut result = vec![];
     let Some(lang) = grammar(

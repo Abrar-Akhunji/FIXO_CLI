@@ -1,6 +1,68 @@
 //! Bound the provider projection. Stored messages remain unchanged, and a tool
 //! request and its results are never split across a context boundary.
 use super::*;
+use fixo_core::ToolCall;
+use std::collections::VecDeque;
+/// A supplied --max-turns remains an absolute ceiling. A read-only
+/// investigation may use the larger configured allowance until the first
+/// action that could have effects.
+pub(super) fn investigating(calls: &[ToolCall]) -> bool {
+    calls.iter().all(|call| {
+        matches!(
+            call.name.as_str(),
+            "read_file"
+                | "list_dir"
+                | "search_code"
+                | "glob_files"
+                | "extract_symbols"
+                | "extract_imports"
+                | "todo_read"
+        )
+    })
+}
+pub(super) fn ceiling(hard: u32, multiplier: u32, mutated: bool, calls: &[ToolCall]) -> usize {
+    if !mutated && investigating(calls) {
+        hard.saturating_mul(multiplier.clamp(1, 10)) as usize
+    } else {
+        hard as usize
+    }
+}
+#[derive(Default)]
+pub(super) struct Visits(VecDeque<PathBuf>);
+impl Visits {
+    pub fn record(&mut self, call: &ToolCall) -> Result<bool> {
+        if !matches!(
+            call.name.as_str(),
+            "read_file"
+                | "extract_imports"
+                | "extract_symbols"
+                | "write_file"
+                | "str_replace"
+                | "insert_after"
+                | "replace_range"
+                | "delete_file"
+        ) {
+            return Ok(false);
+        }
+        let Some(s) = call.args["path"].as_str() else {
+            return Ok(false);
+        };
+        let path = Path::new(s)
+            .components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir))
+            .collect::<PathBuf>();
+        if self.0.len() == 8 {
+            self.0.pop_front();
+        }
+        let count = self.0.iter().filter(|p| **p == path).count() + 1;
+        self.0.push_back(path);
+        ensure!(count < 6, "repeated file access without progress");
+        Ok(count >= 3)
+    }
+    pub fn progress(&mut self) {
+        self.0.clear()
+    }
+}
 pub const MAX_BYTES: usize = 1_000_000;
 
 pub fn project(history: &[Message], limit: usize) -> Result<Vec<Message>> {
@@ -130,6 +192,66 @@ pub fn compact(store: &Store, root: &Path, id: &str) -> Result<String> {
 mod tests {
     use super::*;
     use fixo_core::{Reply, ToolCall};
+    #[test]
+    fn investigation_allowance_ends_at_mutation() {
+        let call = |name: &str| ToolCall {
+            id: "x".into(),
+            name: name.into(),
+            args: serde_json::json!({}),
+        };
+        for name in [
+            "read_file",
+            "list_dir",
+            "extract_symbols",
+            "extract_imports",
+            "glob_files",
+            "search_code",
+        ] {
+            assert_eq!(ceiling(100, 3, false, &[call(name)]), 300);
+            assert_eq!(ceiling(100, 3, true, &[call(name)]), 100);
+        }
+        for name in [
+            "write_file",
+            "rename_file",
+            "delete_file",
+            "replace_range",
+            "apply_patch",
+            "str_replace",
+            "insert_after",
+            "run_command",
+            "run_command_async",
+            "commit_changes",
+            "push_branch",
+            "create_branch",
+            "create_pull_request",
+            "unknown",
+        ] {
+            assert_eq!(
+                ceiling(100, 3, false, &[call("read_file"), call(name)]),
+                100
+            );
+        }
+    }
+    #[test]
+    fn semantic_access_window_uses_normalized_paths_and_resets_on_progress() -> Result<()> {
+        let mut visits = Visits::default();
+        let make = |p: &str| ToolCall {
+            id: "x".into(),
+            name: "read_file".into(),
+            args: serde_json::json!({"path":p}),
+        };
+        for (i, name) in ["a", "./a", "a", "b", "a", "a"].iter().enumerate() {
+            assert_eq!(visits.record(&make(name))?, matches!(i, 2 | 4 | 5));
+        }
+        assert!(visits.record(&make("a")).is_err());
+        visits.progress();
+        assert!(!visits.record(&make("a"))?);
+        for i in 0..12 {
+            assert!(!visits.record(&make(&format!("f{i}")))?)
+        }
+        assert!(!visits.record(&make("a"))?);
+        Ok(())
+    }
     #[test]
     fn respects_token_limits_without_changing_original() -> Result<()> {
         let history = vec![

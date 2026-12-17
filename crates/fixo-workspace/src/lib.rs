@@ -19,7 +19,8 @@ pub fn allowed(path: &Path) -> bool {
             Component::CurDir => true,
             Component::Normal(n) => {
                 let s = n.to_string_lossy().to_lowercase();
-                !s.starts_with('.')
+                !s.chars().any(char::is_control)
+                    && !s.starts_with('.')
                     && !s.contains([':', '\\', '\0'])
                     && !s.ends_with([' ', '.'])
                     && !matches!(
@@ -84,6 +85,37 @@ impl Workspace {
             reads: HashMap::new(),
             changes: BTreeMap::new(),
         })
+    }
+    pub fn platform(&self) -> bool {
+        (self.root.join("src/workspace-guard.ts").is_file()
+            && self.root.join("package.json").is_file())
+            || (self.root.join("crates/fixo-workspace/src/lib.rs").is_file()
+                && self.root.join("apps/fixo/Cargo.toml").is_file())
+    }
+    pub fn ensure_editable(&self, path: &Path) -> Result<()> {
+        if !self.platform() {
+            return Ok(());
+        }
+        for c in path.components() {
+            let name = c.as_os_str().to_string_lossy().to_lowercase();
+            ensure!(
+                !matches!(
+                    name.as_str(),
+                    "src"
+                        | "dist"
+                        | "crates"
+                        | "apps"
+                        | "xtask"
+                        | "package.json"
+                        | "package-lock.json"
+                        | "cargo.toml"
+                        | "cargo.lock"
+                        | "rust-toolchain.toml"
+                ) && !(name.starts_with("tsconfig") && name.ends_with(".json")),
+                "protected FIXO runtime path"
+            );
+        }
+        Ok(())
     }
     pub fn root(&self) -> &Path {
         &self.root
@@ -150,6 +182,7 @@ impl Workspace {
         Ok(items)
     }
     pub fn write(&mut self, path: &Path, content: &str) -> Result<()> {
+        self.ensure_editable(path)?;
         ensure!(
             content.len() <= 500_000 && !content.contains('\0'),
             "invalid text or too large"
@@ -227,6 +260,7 @@ impl Workspace {
         Ok(())
     }
     pub fn delete(&mut self, path: &Path) -> Result<()> {
+        self.ensure_editable(path)?;
         let before = self.current(path)?;
         let file = self.resolve(path)?;
         let original_mode = mode(&file)?;
@@ -245,6 +279,8 @@ impl Workspace {
         Ok(())
     }
     pub fn rename(&mut self, from: &Path, to: &Path) -> Result<()> {
+        self.ensure_editable(from)?;
+        self.ensure_editable(to)?;
         let source = self.resolve(from)?;
         let target = self.resolve(to)?;
         ensure!(!target.try_exists()?, "rename destination exists");
@@ -425,6 +461,24 @@ impl Workspace {
 }
 /// Hash the non-ignored source tree. A partial scan must never count as evidence.
 pub fn tree_id(root: &Path) -> Result<String> {
+    scan(root, None)
+}
+/// Copy the exact set of files covered by verification into a new private directory.
+pub fn snapshot(root: &Path, destination: &Path) -> Result<String> {
+    let dest = destination.canonicalize()?;
+    let root = root.canonicalize()?;
+    ensure!(
+        dest.is_dir() && !dest.starts_with(&root) && fs::read_dir(&dest)?.next().is_none(),
+        "snapshot requires an empty destination outside the project"
+    );
+    let id = scan(&root, Some(&dest))?;
+    ensure!(
+        tree_id(&root)? == id && tree_id(&dest)? == id,
+        "workspace changed during snapshot"
+    );
+    Ok(id)
+}
+fn scan(root: &Path, dest: Option<&Path>) -> Result<String> {
     let mut hasher = Sha256::new();
     let mut remaining = 256_000_000usize;
     let mut walker = ignore::WalkBuilder::new(root);
@@ -448,6 +502,12 @@ pub fn tree_id(root: &Path) -> Result<String> {
         remaining = remaining
             .checked_sub(bytes.len())
             .context("workspace exceeds verification budget")?;
+        if let Some(base) = dest {
+            let file = base.join(rel);
+            fs::create_dir_all(file.parent().context("missing directory")?)?;
+            let mut f = fs::File::create_new(&file)?;
+            f.write_all(&bytes)?;
+        }
         hasher.update(rel.as_os_str().as_encoded_bytes());
         hasher.update([0]);
         hasher.update(Sha256::digest(&bytes));
@@ -505,6 +565,37 @@ mod tests {
         ws.delete(a)?;
         ws.undo()?;
         assert_eq!(ws.read(a)?, "original\n");
+        Ok(())
+    }
+    #[test]
+    fn self_protection_applies_only_inside_fixo() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut ws = Workspace::new(tmp.path())?;
+        let p = Path::new("src/a");
+        ws.write(p, "ok")?;
+        fs::write(tmp.path().join("src/workspace-guard.ts"), "")?;
+        fs::write(tmp.path().join("package.json"), "{}")?;
+        assert!(ws.write(p, "blocked").is_err());
+        assert!(ws.delete(p).is_err());
+        assert!(ws.rename(p, Path::new("b")).is_err());
+        assert!(ws.write(Path::new("xtask/a"), "x").is_err());
+        ws.write(Path::new("notes/a"), "ok")?;
+        Ok(())
+    }
+    #[test]
+    fn isolated_snapshot_preserves_visible_source_and_omits_ignored_data() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dest = tempfile::tempdir()?;
+        fs::create_dir(root.path().join("src"))?;
+        fs::write(root.path().join("src/main.rs"), "fn main(){}")?;
+        fs::write(root.path().join(".env"), "private")?;
+        fs::write(root.path().join(".gitignore"), "cache.txt\n")?;
+        fs::write(root.path().join("cache.txt"), "x")?;
+        assert_eq!(snapshot(root.path(), dest.path())?, tree_id(root.path())?);
+        assert!(dest.path().join("src/main.rs").is_file());
+        assert!(!dest.path().join(".env").exists());
+        assert!(!dest.path().join("cache.txt").exists());
+        assert!(snapshot(root.path(), dest.path()).is_err());
         Ok(())
     }
     #[test]

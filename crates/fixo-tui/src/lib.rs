@@ -1,4 +1,7 @@
 //! Terminal ownership lives here. The agent sends events and never writes stdout.
+mod activity;
+mod dialog;
+mod markdown;
 use anyhow::Result;
 use crossterm::{
     event::{
@@ -21,6 +24,7 @@ use std::{
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 fn restore() {
@@ -56,10 +60,16 @@ impl Editor {
         self.at += text.len();
     }
     fn left(&mut self) {
-        self.at = self.value.floor_char_boundary(self.at.saturating_sub(1));
+        self.at = self.value[..self.at]
+            .grapheme_indices(true)
+            .next_back()
+            .map_or(0, |p| p.0);
     }
     fn right(&mut self) {
-        self.at = self.value.ceil_char_boundary(self.at + 1);
+        self.at += self.value[self.at..]
+            .graphemes(true)
+            .next()
+            .map_or(0, str::len);
     }
     fn backspace(&mut self) {
         let end = self.at;
@@ -67,9 +77,10 @@ impl Editor {
         self.value.drain(self.at..end);
     }
     fn delete(&mut self) {
-        if self.at < self.value.len() {
-            self.value.remove(self.at);
-        }
+        let at = self.at;
+        self.right();
+        self.value.drain(at..self.at);
+        self.at = at;
     }
     fn set(&mut self, text: String) {
         self.at = text.len();
@@ -81,6 +92,7 @@ impl Editor {
     }
 }
 pub struct Screen {
+    prompts: Option<tokio::sync::mpsc::Receiver<fixo_core::EditPrompt>>,
     terminal: Option<Terminal<CrosstermBackend<Stdout>>>,
     _guard: Option<Guard>,
     log: String,
@@ -95,6 +107,7 @@ pub struct Screen {
 impl Screen {
     pub fn open(inline: bool) -> Result<Self> {
         let mut s = Self {
+            prompts: None,
             terminal: None,
             _guard: None,
             log: String::new(),
@@ -194,10 +207,11 @@ impl Screen {
         self.log.push('\n');
         self.scroll = 0;
         if self.log.len() > 160_000 {
-            self.log.drain(..self.log.ceil_char_boundary(40_000));
+            self.log
+                .drain(..self.log.ceil_char_boundary(self.log.len() - 120_000));
         }
     }
-    fn draw(&mut self, title: &str, status: &str) -> Result<()> {
+    fn draw(&mut self, title: &str, status: &str, preview: &str) -> Result<()> {
         let Some(t) = self.terminal.as_mut() else {
             return Ok(());
         };
@@ -218,24 +232,50 @@ impl Screen {
                 Paragraph::new(format!(" FIXO   {title}")).style(accent),
                 head,
             );
-            let rows = wrap(&self.log, body.width as usize);
+            let mut rows = wrap(&self.log, body.width.saturating_sub(2) as usize);
+            rows.extend(wrap(preview, body.width.saturating_sub(2) as usize));
+            self.scroll = self
+                .scroll
+                .min(rows.len().saturating_sub(body.height as usize));
             let end = rows.len().saturating_sub(
                 self.scroll
                     .min(rows.len().saturating_sub(body.height as usize)),
             );
+            let start = end.saturating_sub(body.height as usize);
+            let code = rows[..start]
+                .iter()
+                .filter(|r| r.trim_start().starts_with("```"))
+                .count()
+                % 2
+                == 1;
             f.render_widget(
-                Paragraph::new(rows[end.saturating_sub(body.height as usize)..end].join("\n")),
+                Paragraph::new(markdown::render(
+                    &rows[start..end],
+                    code,
+                    body.width as usize,
+                )),
                 body,
             );
+            if rows.len() > body.height as usize && body.width > 1 {
+                use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
+                let mut rail = ScrollbarState::new(rows.len())
+                    .position(start)
+                    .viewport_content_length(body.height as usize);
+                f.render_stateful_widget(
+                    Scrollbar::new(ScrollbarOrientation::VerticalRight),
+                    body,
+                    &mut rail,
+                )
+            }
             f.render_widget(Paragraph::new(format!(" {status}")).style(accent), footer);
             let line = self.input.display();
             let input = wrap(&line, prompt.width as usize);
-            f.render_widget(
-                Paragraph::new(
-                    input[input.len().saturating_sub(prompt.height as usize)..].join("\n"),
-                ),
-                prompt,
-            );
+            let cursor = input
+                .iter()
+                .position(|row| row.contains('▏'))
+                .unwrap_or_default();
+            let start = (cursor + 1).saturating_sub(prompt.height as usize);
+            f.render_widget(Paragraph::new(input[start..].join("\n")), prompt);
         })?;
         Ok(())
     }
@@ -261,6 +301,7 @@ impl Screen {
             self.draw(
                 title,
                 "/help    Alt+Enter newline    ↑ history    Ctrl+C quit",
+                "",
             )?;
             if let Some(end) = deadline
                 && !event::poll(end.saturating_duration_since(std::time::Instant::now()))?
@@ -323,6 +364,12 @@ impl Screen {
             }
         }
     }
+    pub fn approvals(&mut self) -> Option<tokio::sync::mpsc::Sender<fixo_core::EditPrompt>> {
+        self.terminal.as_ref()?;
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        self.prompts = Some(rx);
+        Some(tx)
+    }
     pub async fn wait<T>(
         &mut self,
         title: &str,
@@ -332,25 +379,21 @@ impl Screen {
     ) -> Result<T> {
         tokio::pin!(future);
         let mut interval = tokio::time::interval(Duration::from_millis(50));
-        let mut status = String::from("Thinking…");
+        let mut activity = activity::Activity::default();
         let started = std::time::Instant::now();
         loop {
             tokio::select! {
             result=&mut future=>return Ok(result),
             _=tokio::signal::ctrl_c(),if self.terminal.is_none()&&!cancel.is_cancelled()=>cancel.cancel(),
             _=interval.tick()=>{
-            while let Ok(e)=events.try_recv(){
-            match e{
-            Event::ToolStarted{name,..}=>status=format!("Running {name}"),
-            Event::Retry{attempt,delay_ms}=>status=format!("Retry {attempt} in {}",fixo_core::duration(delay_ms)),
-            Event::Checking{..}=>status="Verifying…".into(),
-            Event::Text{..}=>status="Receiving response…".into(),
-            _=>{}
-            }
+            while let Ok(e)=events.try_recv(){activity.apply(e);}
+            if let Some(prompt)=self.prompts.as_mut().and_then(|rx|rx.try_recv().ok()){
+            let choice=self.review(&prompt,cancel)?;
+            (prompt.decide)(choice);
             }
             if self.terminal.is_some(){
             if event::poll(Duration::ZERO)?&&let event::Event::Key(k)=event::read()?&&(k.code==KeyCode::Esc||(k.code==KeyCode::Char('c')&&k.modifiers.contains(KeyModifiers::CONTROL))){cancel.cancel();}
-            self.draw(title,&format!("{status}    {}    Esc to cancel",fixo_core::duration(started.elapsed().as_millis() as u64)))?;
+            self.draw(title,&activity.status(started.elapsed(),cancel.is_cancelled()),&activity.preview)?;
             }
             }
             }
@@ -362,8 +405,8 @@ fn wrap(text: &str, width: usize) -> Vec<&str> {
     for line in text.lines() {
         let mut start = 0;
         let mut cols = 0;
-        for (i, c) in line.char_indices() {
-            let size = UnicodeWidthStr::width(c.encode_utf8(&mut [0; 4]));
+        for (i, c) in line.grapheme_indices(true) {
+            let size = UnicodeWidthStr::width(c);
             if i > start && cols + size > width {
                 lines.push(&line[start..i]);
                 start = i;
@@ -396,4 +439,7 @@ fn editing_preserves_unicode_boundaries() {
     editor.left();
     editor.backspace();
     assert_eq!(editor.at, 0);
+    editor.insert("👩🏽‍💻");
+    editor.backspace();
+    assert_eq!(editor.value, "ab");
 }

@@ -1,0 +1,186 @@
+//! Drive the actual binary with a pseudo terminal. No host terminal, external network,
+//! credentials, or external test application is required.
+#![cfg(any(target_os = "macos", target_os = "linux"))]
+use anyhow::{Result, bail, ensure};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
+    termios::{Winsize, tcgetattr, tcsetwinsize},
+};
+use std::{
+    fs::{File, OpenOptions},
+    io::{Read, Write},
+    process::{Child, Command},
+    time::{Duration, Instant},
+};
+struct Process(Child);
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+fn receive(master: &mut File, expected: &str) -> Result<String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut seen = vec![];
+    while Instant::now() < deadline {
+        let mut p = [PollFd::new(master, PollFlags::IN)];
+        if poll(
+            &mut p,
+            Some(&Timespec {
+                tv_sec: 0,
+                tv_nsec: 100_000_000,
+            }),
+        )? == 0
+        {
+            continue;
+        }
+        let mut buf = [0u8; 8192];
+        let n = master.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        seen.extend_from_slice(&buf[..n]);
+        if String::from_utf8_lossy(&seen).contains(expected) {
+            return Ok(String::from_utf8_lossy(&seen).into_owned());
+        }
+    }
+    bail!(
+        "did not receive {expected:?}, last output {:?}",
+        String::from_utf8_lossy(&seen[seen.len().saturating_sub(450)..])
+    )
+}
+#[test]
+fn fullscreen_switches_buffers_cancels_picker_and_restores_terminal() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let mut master = File::from(openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)?);
+    grantpt(&master)?;
+    unlockpt(&master)?;
+    let path = ptsname(&master, Vec::new())?;
+    let slave = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path.to_str()?)?;
+    let before = tcgetattr(&slave)?;
+    tcsetwinsize(
+        &slave,
+        Winsize {
+            ws_row: 26,
+            ws_col: 100,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        },
+    )?;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fixo-rs"));
+    let mut child = Process(
+        cmd.current_dir(root)
+            .env("FIXO_HOME", root.join(".state"))
+            .env_remove("FIXO_UI")
+            .env("TERM", "xterm-256color")
+            .args(["--check", "sleep 10"])
+            .stdin(slave.try_clone()?)
+            .stdout(slave.try_clone()?)
+            .stderr(slave.try_clone()?)
+            .spawn()?,
+    );
+    let opening = receive(&mut master, "Alt+Enter")?;
+    ensure!(opening.contains("\x1b[?1049h"), "missing alternate buffer");
+    master.write_all(b"/sessions\r")?;
+    receive(&mut master, "close")?;
+    master.write_all(b"\x1b")?;
+    receive(&mut master, "Alt+Enter")?;
+    master.write_all(b"\x1b[200~/remember pty-note\x1b[201~")?;
+    receive(&mut master, "pty-note")?;
+    master.write_all(b"\r")?;
+    receive(&mut master, "locally")?;
+    master.write_all(b"/test\r")?;
+    receive(&mut master, "Verifying")?;
+    master.write_all(b"\x1b")?;
+    receive(&mut master, "cancelled")?;
+    master.write_all(b"/exit\r")?;
+    receive(&mut master, "\x1b[?1049l")?;
+    let start = Instant::now();
+    while child.0.try_wait()?.is_none() {
+        ensure!(
+            start.elapsed() < Duration::from_secs(3),
+            "terminal did not exit"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    ensure!(child.0.wait()?.success(), "nonzero exit");
+    let after = tcgetattr(&slave)?;
+    assert_eq!(before.local_modes, after.local_modes);
+    assert_eq!(before.input_modes, after.input_modes);
+    Ok(())
+}
+mod common;
+#[test]
+fn fullscreen_edits_require_deliberate_local_approval() -> Result<()> {
+    use common::{message, reply, serve};
+    use serde_json::json;
+    for (keys, approved) in [
+        (&b"\r"[..], false),
+        (&b"\x1b[B\r"[..], true),
+        (&b"\x1b[B\x1b[B\r"[..], true),
+    ] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let (endpoint, server) = serve(vec![
+            reply(
+                "write_file",
+                json!({"path":"review.txt","content":"controlled"}),
+            ),
+            message("finished"),
+        ])?;
+        let mut master = File::from(openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)?);
+        grantpt(&master)?;
+        unlockpt(&master)?;
+        let path = ptsname(&master, Vec::new())?;
+        let slave = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.to_str()?)?;
+        tcsetwinsize(
+            &slave,
+            Winsize {
+                ws_row: 26,
+                ws_col: 100,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            },
+        )?;
+        let mut child = Process(
+            Command::new(env!("CARGO_BIN_EXE_fixo-rs"))
+                .current_dir(root)
+                .env("FIXO_HOME", root.join(".state"))
+                .env_remove("FIXO_UI")
+                .env_remove("FIXO_API_KEY")
+                .env("FIXO_API_URL", endpoint)
+                .env("NO_PROXY", "127.0.0.1")
+                .env("TERM", "xterm-256color")
+                .args(["--check", "true", "--model", "test", "--provider", "openai"])
+                .stdin(slave.try_clone()?)
+                .stdout(slave.try_clone()?)
+                .stderr(slave.try_clone()?)
+                .spawn()?,
+        );
+        receive(&mut master, "Alt+Enter")?;
+        master.write_all(b"create a note\r")?;
+        receive(&mut master, "review.txt")?;
+        ensure!(!root.join("review.txt").exists());
+        master.write_all(keys)?;
+        receive(
+            &mut master,
+            if approved { "finished" } else { "tool failed" },
+        )?;
+        ensure!(root.join("review.txt").exists() == approved);
+        master.write_all(b"/exit\r")?;
+        receive(&mut master, "\x1b[?1049l")?;
+        ensure!(child.0.wait()?.success());
+        server
+            .join()
+            .map_err(|_| anyhow::anyhow!("fixture failed"))??;
+    }
+    Ok(())
+}

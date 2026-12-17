@@ -48,6 +48,20 @@ pub enum Profile {
     Strict,
     ReadOnly,
 }
+/// An interactive decision is scoped to a single request. It never enters the
+/// serialized event stream, transcripts, background tasks or stored settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditChoice {
+    Deny,
+    Once,
+    ThisTask,
+}
+pub struct EditPrompt {
+    pub operation: String,
+    pub paths: Vec<PathBuf>,
+    pub preview: String,
+    pub decide: Box<dyn FnOnce(EditChoice) + Send>,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckResult {
     pub command: String,

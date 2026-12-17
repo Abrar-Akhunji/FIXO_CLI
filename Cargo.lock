@@ -578,6 +578,7 @@ dependencies = [
  "fixo-tui",
  "fixo-verification",
  "fixo-workspace",
+ "rustix 1.1.6",
  "serde_json",
  "tempfile",
  "tokio",
@@ -689,10 +690,12 @@ version = "2.0.0-alpha.1"
 dependencies = [
  "anyhow",
  "fixo-core",
+ "fixo-workspace",
  "rustix 1.1.6",
  "tempfile",
  "tokio",
  "tokio-util",
+ "uuid",
  "windows-sys 0.61.2",
 ]
 
@@ -750,10 +753,12 @@ dependencies = [
  "anyhow",
  "crossterm",
  "fixo-core",
+ "fixo-telemetry",
  "ratatui",
  "tempfile",
  "tokio",
  "tokio-util",
+ "unicode-segmentation",
  "unicode-width 0.2.0",
 ]
 

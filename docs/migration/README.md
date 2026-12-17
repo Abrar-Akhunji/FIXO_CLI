@@ -14,7 +14,7 @@ target/release/fixo-rs verify --check "cargo check --workspace --locked" --json
 target/release/fixo-rs migrate --dry-run
 ```
 
-On Windows the output filename ends in `.exe`. The host build has been exercised on Apple Silicon. Windows isolation, native Windows execution and Linux sandbox testing are outstanding.
+On Windows the output filename ends in `.exe`. The host build has been exercised on Apple Silicon. The sandbox crate, including its tests, has been compile-checked for Windows x64, Windows ARM64 and Linux x64. Native Windows and Linux testing remains outstanding.
 
 For a model-backed experiment, set `FIXO_PROVIDER`, `FIXO_MODEL` and `FIXO_API_KEY` in your environment. Use a separate `FIXO_HOME` for experiments. A custom OpenAI-compatible endpoint can be selected with `FIXO_API_URL`. Requests use HTTPS except for loopback servers. Selecting an endpoint override disables automatic provider credential lookup.
 
@@ -30,9 +30,9 @@ fixo-rs undo SESSION_ID
 Use the full executable path if it is outside PATH. Supply the actual revision returned by the plan viewer. You can start the terminal with no arguments or request scrolling mode with `--inline`.
 
 - The model can read ordinary project files and send their content to the chosen provider. Hidden files and selected sensitive names are filtered. Treat the preview as suitable only for trusted test projects.
-- File edits require a repeatable `--allow-edit` exact relative filename. The grant lasts for the invocation. A rename needs both paths. Use `--syntax-check block` to reject parser errors before writing. The default warns. `--yes` does not expand access.
+- Use `--allow-edit` for each exact relative filename you authorize for the invocation. A rename needs both paths. In full-screen BUILD, an edit without a grant opens a review with Deny selected. You can approve once or allow the same operation on the displayed paths for this task. Use Page Up and Page Down for the bounded preview. Scheduled tasks, workers, pipelines and inline mode cannot prompt. Executing a saved plan still requires explicit file grants. Use `--syntax-check block` to reject parser errors before writing. The default warns. `--yes` does not expand access.
 - `--check` authorizes a shell command that runs with the current user's permissions by default. Use only commands and repositories you trust. `--trust-project` also enables project-supplied checks. Do not authorize changes to the programs or test scripts that you are relying on for verification.
-- `--sandbox-profile strict` requests OS isolation for check processes. On macOS and Linux this uses platform executables. The Windows sandbox remains unavailable and requests fail explicitly. The preview has no comprehensive isolation guarantee.
+- `--sandbox-profile strict` requests OS isolation for check processes. On macOS and Linux this uses platform executables. On Windows, shell processes start in a kill-on-close Job Object. Isolation adds a unique AppContainer with no network capability and a temporary copy of the fingerprinted files. Devbox can modify that copy. Shell writes there are discarded. Strict and read-only request read and execute access. Projects that depend on hidden configuration, ignored build inputs or the original checkout path can behave differently. Setup errors fail the command. This backend still needs real Windows acceptance testing. The preview has no comprehensive isolation guarantee.
 - Ordinary task runs use SQLite under the v2 state directory. It contains local conversations, tool results and undo data, potentially including source code. The terminal, JSON and JSONL modes share one completion evaluator.
 - A failed, stale or missing required check returns exit 1. A completed answer, persisted plan or checked edit returns 0. Only explicit and configured checks count. Repository fingerprinting omits ignored, hidden and selected protected paths. Green checks establish only the behavior covered by those checks.
 - `--json` prints one schema-1 result. `--jsonl` emits lifecycle and tool events plus the final result. Raw text fragments are withheld from JSONL to avoid splitting sensitive tokens across events.
@@ -48,6 +48,9 @@ Use the full executable path if it is outside PATH. Supply the actual revision r
 - `/test` runs approved checks. `/fix-tests` offers failing output to the model with the existing edit grants. `--repair-attempts N` permits up to three rounds after failed edit verification. Prior failures are retained separately from the final checks. `--workers N` allows up to three one-level delegations. Only read-only workers can run in the background. Child edits use the parent's ledger and final checks.
 - `/loop 30s PROMPT` schedules read-only prompts for this terminal session, with a five second minimum. Use `/loop list` and `/loop stop all`. These prompts can consume provider credits. `/edit ID` loads a bracketed paste into the composer. `/telemetry on` stores up to 1000 local outcome and count samples. It never posts them to a server.
 
+- With `--allow-lsp`, up to three BUILD file reads can include a list of references in other files. The optional lookup has a 1.5 second deadline per file. It uses up to four declarations and omits hidden paths, denied files and results outside the workspace. Explicit LSP tools have their own timeout.
+- Use `--trust-project worktree list` to inspect local checkouts. `worktree create BRANCH [BASE [NAME]]` creates a clean sibling checkout. `worktree merge BRANCH [NAME]` only fast-forwards, `worktree remove BRANCH [NAME]` refuses even ignored files and `worktree delete-branch BRANCH` requires a merged branch. Supply `--trust-project` on every call. No model output creates, merges, or removes a checkout. These operations require a trusted repository and run outside OS isolation.
+
 ## Explicit grants
 
 Treat these as execution permissions for a trusted workspace. Interactive invocations retain their flags across prompts. Do not combine untrusted workspaces with external program access.
@@ -62,7 +65,7 @@ Treat these as execution permissions for a trusted workspace. Interactive invoca
 | `--trust-project --allow-hook ID` | Run a named pre- or post-tool hook from .fixo/hooks.json with JSON input. Modified arguments pass through authorization again. Delegation is disabled when hook grants are present. |
 | `--allow-url URL`, `--allow-search QUERY` | Fetch exactly the HTTPS URL or send the exact query to DuckDuckGo. Redirects are disabled. Results are bounded UTF-8 text and may contain HTML. |
 
-Imported bash and edit denials plus restrictive .fixo/permissions.json and v2/permissions.json rules can reduce tool access. Legacy allow rules do not grant new capabilities. OS isolation disables external servers, web tools, hooks and Git grants. Shell checks can still run under the requested backend. The CLI currently has no interactive approval dialog for expanding grants mid-run.
+Imported bash and edit denials plus restrictive .fixo/permissions.json and v2/permissions.json rules can reduce tool access. Legacy allow rules do not grant new capabilities. OS isolation disables external servers, web tools, hooks and Git grants. Shell checks can still run under the requested backend. The full-screen review grants file operations only. Shell commands are matched byte for byte after argument assembly. Approving a shell command in guard mode authorizes all effects of that command, including writes outside the project.
 
 ## Migration and rollback
 
@@ -97,7 +100,7 @@ The [compatibility inventory](parity.json) tracks the v1 definitions, command en
 
 ### Work before cutover
 
-1. Close the remaining permission, crash recovery, credential migration, sandbox and native process control gaps. Include Windows AppContainer and Job Objects, native CI and real filesystem isolation tests.
-2. Complete the remaining behavior gaps. These include durable background work, Git worktree isolation, dependency scheduling for workers, full LSP diagnostics before save, provider failover, streaming recovery, ranked repository maps, web result extraction and migration of existing extensions. Reconcile all prior suites with native negative controls.
+1. Close the remaining permission, crash recovery, credential migration, sandbox and native process control gaps. Run the Windows AppContainer and Job Object tests on both native architectures and exercise Linux namespace isolation.
+2. Complete the remaining behavior gaps. These include durable background work, automatic worker worktree isolation, dependency scheduling for workers, full LSP diagnostics before save, provider failover, streaming recovery, ranked repository maps, web result extraction and migration of existing extensions. Reconcile all prior suites with native negative controls.
 3. Finish terminal command parity, dialogs, history management, inline accessibility and interactive acceptance. Compare full runs with the frozen reference including negative controls and real-provider tests.
 4. Run the dependency audits, cross-platform benchmarks and independent accuracy evaluation. Validate packaging, signatures, installers and rollback before switching npm aliases or retiring TypeScript. No publication or deployment is performed by the preview workflow.

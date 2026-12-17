@@ -1,6 +1,10 @@
 //! Only commands explicitly approved by the user enter this executor.
+#[cfg(windows)]
+mod windows;
 use anyhow::{Context, Result, ensure};
-use fixo_core::{CheckResult, PolicyError, Profile};
+#[cfg(not(windows))]
+use fixo_core::PolicyError;
+use fixo_core::{CheckResult, Profile};
 use std::sync::{Arc, Mutex};
 use std::{
     path::Path,
@@ -34,6 +38,11 @@ pub struct Policy {
     pub isolate: bool,
     pub profile: Profile,
 }
+#[cfg(windows)]
+pub fn backend() -> Option<&'static str> {
+    Some("AppContainer")
+}
+#[cfg(not(windows))]
 pub fn backend() -> Option<&'static str> {
     #[cfg(target_os = "linux")]
     if Path::new("/usr/bin/bwrap").is_file() {
@@ -46,6 +55,7 @@ pub fn backend() -> Option<&'static str> {
     None
 }
 impl Policy {
+    #[cfg(not(windows))]
     fn shell(&self, root: &Path, command: &str) -> Result<Command> {
         ensure!(!command.trim().is_empty(), "empty command");
         let mut c = if self.isolate {
@@ -183,11 +193,18 @@ impl Policy {
         cancel: &CancellationToken,
         output: Output,
     ) -> CheckResult {
-        let cmd = root
-            .canonicalize()
-            .map_err(anyhow::Error::from)
-            .and_then(|p| self.shell(&p, command));
-        Self::collect(cmd, command, limit, cancel, output).await
+        #[cfg(windows)]
+        {
+            windows::run(self, root, command, limit, cancel, output).await
+        }
+        #[cfg(not(windows))]
+        {
+            let cmd = root
+                .canonicalize()
+                .map_err(anyhow::Error::from)
+                .and_then(|p| self.shell(&p, command));
+            Self::collect(cmd, command, limit, cancel, output).await
+        }
     }
     async fn collect(
         cmd: Result<Command>,

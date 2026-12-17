@@ -275,6 +275,29 @@ async fn lsp(root: &Path, policy: Policy, call: &ToolCall) -> Result<String> {
             .is_some_and(|s| character <= s.trim_end_matches('\r').encode_utf16().count() as u64),
         "position outside file"
     );
+    let (mut client, uri) = open_document(&ws, policy, path, &content).await?;
+    let mut params =
+        json!({"textDocument":{"uri":uri.as_str()},"position":{"line":line,"character":character}});
+    let method = match call.name.as_str() {
+        "lsp_goto_definition" => "textDocument/definition",
+        "lsp_find_references" => {
+            params["context"] = json!({"includeDeclaration":true});
+            "textDocument/references"
+        }
+        _ => "textDocument/hover",
+    };
+    let result = client.request(method, params).await?;
+    let _ = client.request("shutdown", Value::Null).await;
+    let _ = client.notify("exit", Value::Null).await;
+    Ok(result.to_string())
+}
+async fn open_document(
+    ws: &Workspace,
+    policy: Policy,
+    path: &Path,
+    content: &str,
+) -> Result<(Rpc, reqwest::Url)> {
+    let root = ws.root();
     let (lang, cmd, stdio) = match path.extension().and_then(|e| e.to_str()) {
         Some("ts" | "tsx" | "mts" | "cts") => ("typescript", "typescript-language-server", true),
         Some("js" | "jsx" | "mjs" | "cjs") => ("javascript", "typescript-language-server", true),
@@ -296,18 +319,116 @@ async fn lsp(root: &Path, policy: Policy, call: &ToolCall) -> Result<String> {
     client.request("initialize",json!({"processId":std::process::id(),"rootUri":root_uri.as_str(),"capabilities":{},"workspaceFolders":[{"uri":root_uri.as_str(),"name":"workspace"}]})).await?;
     client.notify("initialized", json!({})).await?;
     client.notify("textDocument/didOpen",json!({"textDocument":{"uri":uri.as_str(),"languageId":lang,"version":1,"text":content}})).await?;
-    let mut params =
-        json!({"textDocument":{"uri":uri.as_str()},"position":{"line":line,"character":character}});
-    let method = match call.name.as_str() {
-        "lsp_goto_definition" => "textDocument/definition",
-        "lsp_find_references" => {
-            params["context"] = json!({"includeDeclaration":true});
-            "textDocument/references"
-        }
-        _ => "textDocument/hover",
+
+    Ok((client, uri))
+}
+
+fn locations(ws: &Workspace, path: &Path, result: &Value) -> Vec<(PathBuf, u32)> {
+    let Some(rows) = result.as_array() else {
+        return vec![];
     };
-    let result = client.request(method, params).await?;
-    let _ = client.request("shutdown", Value::Null).await;
-    let _ = client.notify("exit", Value::Null).await;
-    Ok(result.to_string())
+    let Ok(origin) = ws.resolve(path) else {
+        return vec![];
+    };
+    rows.iter()
+        .take(128)
+        .filter_map(|loc| {
+            let uri = reqwest::Url::parse(loc["uri"].as_str()?).ok()?;
+            if uri.scheme() != "file"
+                || uri.host_str().is_some()
+                || uri.query().is_some()
+                || uri.fragment().is_some()
+            {
+                return None;
+            }
+            let file = uri.to_file_path().ok()?;
+            let relative = file.strip_prefix(ws.root()).ok()?;
+            let resolved = ws.resolve(relative).ok()?;
+            if resolved == origin || !resolved.is_file() {
+                return None;
+            }
+            let line = u32::try_from(loc["range"]["start"]["line"].as_u64()?)
+                .ok()?
+                .checked_add(1)?;
+            Some((relative.to_owned(), line))
+        })
+        .take(12)
+        .collect()
+}
+impl Extensions {
+    /// Optional context has a separate total deadline. Missing servers, cold
+    /// starts and unsupported languages must never break a successful file read.
+    pub async fn references(
+        &self,
+        root: &Path,
+        policy: Policy,
+        path: &Path,
+        targets: &[(String, u32, u32)],
+        cancel: &CancellationToken,
+    ) -> Vec<(String, PathBuf, u32)> {
+        if !self.grants.lsp || targets.is_empty() || policy.isolate || cancel.is_cancelled() {
+            return vec![];
+        }
+        let mut rows = std::collections::BTreeSet::new();
+        let work = async {
+            let ws = Workspace::new(root)?;
+            let content = ws.inspect(path)?;
+            let (mut client, uri) = open_document(&ws, policy, path, &content).await?;
+            for (symbol, line, character) in targets.iter().take(4) {
+                let params = json!({"textDocument":{"uri":uri.as_str()},"position":{"line":line,"character":character},"context":{"includeDeclaration":false}});
+                let result = client.request("textDocument/references", params).await?;
+                for (p, n) in locations(&ws, path, &result) {
+                    rows.insert((symbol.clone(), p, n));
+                }
+            }
+            let _ = client.request("shutdown", Value::Null).await;
+            let _ = client.notify("exit", Value::Null).await;
+            Ok::<(), anyhow::Error>(())
+        };
+        tokio::select! {biased;_=cancel.cancelled()=>return vec![],_=tokio::time::timeout(Duration::from_millis(1500),work)=>{}}
+        rows.into_iter().take(12).collect()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn references_exclude_origin_protected_and_unrelated_uris() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path().join("repo");
+        fs::create_dir(&root)?;
+        let ws = Workspace::new(&root)?;
+        let mut rows = vec![];
+        for path in ["src.rs", "user.rs", ".env", "../outside.rs"] {
+            let absolute = ws.root().join(path);
+            fs::write(&absolute, "")?;
+            let url =
+                reqwest::Url::from_file_path(&absolute).map_err(|_| anyhow::anyhow!("file URI"))?;
+            rows.push(json!({"uri":url.as_str(),"range":{"start":{"line":1}}}));
+        }
+        rows.push(json!({"uri":"https://example.invalid","range":{"start":{"line":0}}}));
+        assert_eq!(
+            locations(&ws, Path::new("src.rs"), &json!(rows)),
+            [(PathBuf::from("user.rs"), 2)]
+        );
+        Ok(())
+    }
+    #[tokio::test]
+    async fn unavailable_context_is_optional() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let p = Path::new("absent.rs");
+        let token = CancellationToken::new();
+        let mut host = Extensions::default();
+        for enabled in [false, true] {
+            host.grants.lsp = enabled;
+            for targets in [vec![], vec![("f".into(), 0, 3)]] {
+                assert!(
+                    host.references(t.path(), Policy::default(), p, &targets, &token)
+                        .await
+                        .is_empty()
+                );
+            }
+        }
+        Ok(())
+    }
 }

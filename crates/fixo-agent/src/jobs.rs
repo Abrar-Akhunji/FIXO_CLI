@@ -138,20 +138,7 @@ impl Jobs {
         let name = call.name.as_str();
         let arg = |k: &str| args[k].as_str().unwrap_or_default();
         if matches!(name, "run_command" | "run_command_async") {
-            ensure!(
-                matches!(arg("cwd"), "" | "."),
-                "commands are approved only at the workspace root"
-            );
-            let mut command = if name == "run_command" {
-                arg("command")
-            } else {
-                arg("cmd")
-            }
-            .to_owned();
-            for s in args["args"].as_array().into_iter().flatten() {
-                command.push(' ');
-                command.push_str(s.as_str().context("invalid argument")?);
-            }
+            let command = req.rules.command(call)?;
             let index = self
                 .grants
                 .iter()
@@ -247,6 +234,7 @@ mod tests {
         let token = CancellationToken::new();
         let grants = ["echo hello".into()];
         let req = Request {
+            approvals: None,
             root: &root,
             context: "",
             grants: &Default::default(),
@@ -264,6 +252,7 @@ mod tests {
             repairs: 0,
             syntax_check: "warn",
             context_tokens: 64000,
+            investigation_multiplier: 1,
             max_turns: 10,
             cancel: &token,
         };
@@ -304,6 +293,7 @@ mod tests {
         let token = CancellationToken::new();
         let grants = ["sleep 30".into()];
         let req = Request {
+            approvals: None,
             root: &root,
             context: "",
             grants: &Default::default(),
@@ -321,6 +311,7 @@ mod tests {
             repairs: 0,
             syntax_check: "warn",
             context_tokens: 64000,
+            investigation_multiplier: 1,
             max_turns: 10,
             cancel: &token,
         };
@@ -335,6 +326,69 @@ mod tests {
             .await?;
         assert!(result.contains("cancelled"));
         assert!(!jobs.finish().await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn no_shell_syntax_can_extend_an_exact_grant() -> Result<()> {
+        let root = std::env::current_dir()?;
+        let token = CancellationToken::new();
+        let grants = ["echo hello".into()];
+        let req = Request {
+            approvals: None,
+            root: &root,
+            context: "",
+            grants: &Default::default(),
+            rules: &Default::default(),
+            git: &Default::default(),
+            task: "",
+            model: "",
+            resume: None,
+            mode: AgentMode::Build,
+            edits: &[],
+            commands: &grants,
+            checks: &[],
+            policy: Policy::default(),
+            workers: 0,
+            repairs: 0,
+            syntax_check: "warn",
+            context_tokens: 64000,
+            investigation_multiplier: 1,
+            max_turns: 10,
+            cancel: &token,
+        };
+        let mut jobs = Jobs::new(&grants);
+
+        for payload in [
+            " > a",
+            " >> file",
+            " | tee output",
+            " ; sed -i old src/x",
+            " && mv a b",
+            "\ncat > ../escape",
+            " | python -c 'exit()'",
+            " | node -e 'exit()'",
+            " <<EOF\nvalue\nEOF",
+        ] {
+            for attempt in [
+                call(
+                    "run_command",
+                    json!({"command":format!("echo hello{payload}")}),
+                ),
+                call(
+                    "run_command_async",
+                    json!({"cmd":"echo","args":[format!("hello{payload}")]}),
+                ),
+            ] {
+                assert!(jobs.execute(&req, &attempt).await.is_err());
+            }
+        }
+        assert!(!jobs.invoked);
+        assert!(
+            jobs.execute(&req, &call("run_command", json!({"command":"echo hello"})))
+                .await?
+                .contains("hello")
+        );
         Ok(())
     }
 }
