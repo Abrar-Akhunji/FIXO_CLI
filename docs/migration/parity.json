@@ -1,0 +1,1072 @@
+{
+  "tool:read_file": {
+    "owner": "fixo-tools",
+    "state": "partial",
+    "test": "crates/fixo-tools/src/lib.rs"
+  },
+  "tool:extract_symbols": {
+    "owner": "fixo-tools",
+    "state": "partial",
+    "test": "crates/fixo-tools/src/lib.rs"
+  },
+  "tool:extract_imports": {
+    "owner": "fixo-tools",
+    "state": "partial",
+    "test": "crates/fixo-tools/src/lib.rs"
+  },
+  "tool:apply_patch": {
+    "owner": "fixo-tools",
+    "state": "partial",
+    "test": "crates/fixo-tools/src/lib.rs"
+  },
+  "tool:replace_range": {
+    "owner": "fixo-tools",
+    "state": "partial",
+    "test": "crates/fixo-tools/src/lib.rs"
+  },
+  "tool:insert_after": {
+    "owner": "fixo-tools",
+    "state": "partial",
+    "test": "crates/fixo-tools/src/lib.rs"
+  },
+  "tool:rename_file": {
+    "owner": "fixo-tools",
+    "state": "pending",
+    "test": null
+  },
+  "tool:write_file": {
+    "owner": "fixo-tools",
+    "state": "partial",
+    "test": "crates/fixo-tools/src/lib.rs"
+  },
+  "tool:run_command": {
+    "owner": "fixo-tools",
+    "state": "pending",
+    "test": null
+  },
+  "tool:run_command_async": {
+    "owner": "fixo-tools",
+    "state": "pending",
+    "test": null
+  },
+  "tool:poll_command_status": {
+    "owner": "fixo-tools",
+    "state": "pending",
+    "test": null
+  },
+  "tool:get_command_output": {
+    "owner": "fixo-tools",
+    "state": "pending",
+    "test": null
+  },
+  "tool:kill_command": {
+    "owner": "fixo-tools",
+    "state": "pending",
+    "test": null
+  },
+  "tool:search_code": {
+    "owner": "fixo-tools",
+    "state": "partial",
+    "test": "crates/fixo-tools/src/lib.rs"
+  },
+  "tool:list_dir": {
+    "owner": "fixo-tools",
+    "state": "partial",
+    "test": "crates/fixo-tools/src/lib.rs"
+  },
+  "tool:delete_file": {
+    "owner": "fixo-tools",
+    "state": "pending",
+    "test": null
+  },
+  "tool:create_branch": {
+    "owner": "fixo-tools",
+    "state": "pending",
+    "test": null
+  },
+  "tool:commit_changes": {
+    "owner": "fixo-tools",
+    "state": "pending",
+    "test": null
+  },
+  "tool:push_branch": {
+    "owner": "fixo-tools",
+    "state": "pending",
+    "test": null
+  },
+  "tool:create_pull_request": {
+    "owner": "fixo-tools",
+    "state": "pending",
+    "test": null
+  },
+  "tool:lsp_goto_definition": {
+    "owner": "fixo-tools",
+    "state": "pending",
+    "test": null
+  },
+  "tool:lsp_find_references": {
+    "owner": "fixo-tools",
+    "state": "pending",
+    "test": null
+  },
+  "tool:lsp_hover": {
+    "owner": "fixo-tools",
+    "state": "pending",
+    "test": null
+  },
+  "tool:web_fetch": {
+    "owner": "fixo-tools",
+    "state": "pending",
+    "test": null
+  },
+  "tool:web_search": {
+    "owner": "fixo-tools",
+    "state": "pending",
+    "test": null
+  },
+  "tool:str_replace": {
+    "owner": "fixo-tools",
+    "state": "partial",
+    "test": "crates/fixo-tools/src/lib.rs"
+  },
+  "tool:todo_read": {
+    "owner": "fixo-tools",
+    "state": "pending",
+    "test": null
+  },
+  "tool:todo_write": {
+    "owner": "fixo-tools",
+    "state": "pending",
+    "test": null
+  },
+  "tool:glob_files": {
+    "owner": "fixo-tools",
+    "state": "partial",
+    "test": "crates/fixo-tools/src/lib.rs"
+  },
+  "tool:ask_user_question": {
+    "owner": "fixo-tools",
+    "state": "pending",
+    "test": null
+  },
+  "tool:spawn_subagent": {
+    "owner": "fixo-tools",
+    "state": "pending",
+    "test": null
+  },
+  "tool:enter_plan_mode": {
+    "owner": "fixo-tools",
+    "state": "pending",
+    "test": null
+  },
+  "tool:exit_plan_mode": {
+    "owner": "fixo-tools",
+    "state": "pending",
+    "test": null
+  },
+  "command:/session": {
+    "owner": "fixo-tui",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "command:/sessions": {
+    "owner": "fixo-tui",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "command:/resume": {
+    "owner": "fixo-tui",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "command:/continue": {
+    "owner": "fixo-tui",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "command:/new": {
+    "owner": "fixo-tui",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "command:/rewind": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/rename": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/snapshot": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/model": {
+    "owner": "fixo-tui",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "command:/providers": {
+    "owner": "fixo-tui",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "command:/model-routing": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/select": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/unselect": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/diff": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/undo": {
+    "owner": "fixo-tui",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "command:/image": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/mode": {
+    "owner": "fixo-tui",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "command:/trust": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/review": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/test": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/fix-tests": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/fix-ci": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/plan": {
+    "owner": "fixo-tui",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "command:/view-plan": {
+    "owner": "fixo-tui",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "command:/run-plan": {
+    "owner": "fixo-tui",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "command:/log": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/stats": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/runs": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/show-run": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/memory": {
+    "owner": "fixo-tui",
+    "state": "partial",
+    "test": "crates/fixo-storage/src/memory.rs"
+  },
+  "command:/remember": {
+    "owner": "fixo-tui",
+    "state": "partial",
+    "test": "crates/fixo-storage/src/memory.rs"
+  },
+  "command:/forget": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/doctor": {
+    "owner": "fixo-tui",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "command:/index": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/find": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/explain": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/skills": {
+    "owner": "fixo-tui",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "command:/telemetry": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/todo": {
+    "owner": "fixo-tui",
+    "state": "partial",
+    "test": "crates/fixo-storage/src/memory.rs"
+  },
+  "command:/mcp": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/compact": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/clear": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/variant": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/theme": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/loop": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/usage": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/context-window": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/context": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/exit": {
+    "owner": "fixo-tui",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "command:/quit": {
+    "owner": "fixo-tui",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "command:/help": {
+    "owner": "fixo-tui",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "command:/view": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/edit": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "command:/pastes": {
+    "owner": "fixo-tui",
+    "state": "pending",
+    "test": null
+  },
+  "flag:--help": {
+    "owner": "fixo",
+    "state": "preserved",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "flag:-h": {
+    "owner": "fixo",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "flag:--version": {
+    "owner": "fixo",
+    "state": "preserved",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "flag:-V": {
+    "owner": "fixo",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "flag:--verbose": {
+    "owner": "fixo",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "flag:-v": {
+    "owner": "fixo",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "flag:--yes": {
+    "owner": "fixo",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "flag:-y": {
+    "owner": "fixo",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "flag:--model": {
+    "owner": "fixo",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "flag:-m": {
+    "owner": "fixo",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "flag:--port": {
+    "owner": "fixo",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "flag:-p": {
+    "owner": "fixo",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "flag:--resume": {
+    "owner": "fixo",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "flag:-r": {
+    "owner": "fixo",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "flag:--max-turns": {
+    "owner": "fixo",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "flag:--task": {
+    "owner": "fixo",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "flag:-t": {
+    "owner": "fixo",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "flag:--sandbox-mode": {
+    "owner": "fixo",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "flag:--diagnose": {
+    "owner": "fixo",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "provider:openai": {
+    "owner": "fixo-providers",
+    "state": "partial",
+    "test": "crates/fixo-providers/src/lib.rs"
+  },
+  "provider:anthropic": {
+    "owner": "fixo-providers",
+    "state": "partial",
+    "test": "crates/fixo-providers/src/lib.rs"
+  },
+  "provider:google": {
+    "owner": "fixo-providers",
+    "state": "partial",
+    "test": "crates/fixo-providers/src/lib.rs"
+  },
+  "provider:groq": {
+    "owner": "fixo-providers",
+    "state": "partial",
+    "test": "crates/fixo-providers/src/lib.rs"
+  },
+  "provider:mistral": {
+    "owner": "fixo-providers",
+    "state": "partial",
+    "test": "crates/fixo-providers/src/lib.rs"
+  },
+  "provider:cohere": {
+    "owner": "fixo-providers",
+    "state": "partial",
+    "test": "crates/fixo-providers/src/lib.rs"
+  },
+  "provider:openrouter": {
+    "owner": "fixo-providers",
+    "state": "partial",
+    "test": "crates/fixo-providers/src/lib.rs"
+  },
+  "provider:nvidia": {
+    "owner": "fixo-providers",
+    "state": "partial",
+    "test": "crates/fixo-providers/src/lib.rs"
+  },
+  "provider:cerebras": {
+    "owner": "fixo-providers",
+    "state": "partial",
+    "test": "crates/fixo-providers/src/lib.rs"
+  },
+  "provider:sambanova": {
+    "owner": "fixo-providers",
+    "state": "partial",
+    "test": "crates/fixo-providers/src/lib.rs"
+  },
+  "provider:github": {
+    "owner": "fixo-providers",
+    "state": "partial",
+    "test": "crates/fixo-providers/src/lib.rs"
+  },
+  "provider:xai": {
+    "owner": "fixo-providers",
+    "state": "partial",
+    "test": "crates/fixo-providers/src/lib.rs"
+  },
+  "provider:zen": {
+    "owner": "fixo-providers",
+    "state": "partial",
+    "test": "crates/fixo-providers/src/lib.rs"
+  },
+  "test:src/__tests__/activity-line.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/agent-client.test.ts": {
+    "owner": "parity",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "test:src/__tests__/agent-pool-failure.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/api-url-regression.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/auto-verifier.test.ts": {
+    "owner": "parity",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "test:src/__tests__/background-awareness.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/background-jobs-enhancements.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/background-jobs.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/command-parser.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/command-safety-bypass.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/compaction-guard.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/completion-contract.test.ts": {
+    "owner": "parity",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "test:src/__tests__/completion-guard.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/composer-input.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/config-tool-budget.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/context-budget.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/conversation-enforce-budget.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/conversation-manager.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/credential-vault.test.ts": {
+    "owner": "parity",
+    "state": "partial",
+    "test": "crates/fixo-storage/src/credentials.rs"
+  },
+  "test:src/__tests__/dashboard.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/direct-mode-bootstrap.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/direct-mode-config.test.ts": {
+    "owner": "parity",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "test:src/__tests__/duration-format.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/execution-safety.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/file-writing-rules.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/fixo-md-loader.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/fixo-md-watcher.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/git-discard-scope.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/glob-files.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/hook-system.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/hunk-tracker.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/integration-stream-recovery.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/investigation-budget.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/large-file-gate.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/loading-animation.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/loop-command.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/loop-mitigation.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/loop-trap.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/lsp-context-assembly.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/lsp-pre-save.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/lsp-preflight.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/lsp.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/markdown-stream.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/mcp-registry.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/model-routing.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/multimodal.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/orchestration-integration.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/os-sandbox.test.ts": {
+    "owner": "parity",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "test:src/__tests__/parser-wasm-present.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/permission-policy.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/permission-rules.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/plan-mode-gating.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/plan-workflow.test.ts": {
+    "owner": "parity",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "test:src/__tests__/predictive-gate.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/project-memory.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/project-rules.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/provider-cooldown.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/provider-selection-routing.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/providers-manager-fetch.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/redaction.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/reliable-search.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/replacer.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/repo-map-caps.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/repo-map-treesitter.test.ts": {
+    "owner": "parity",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "test:src/__tests__/retry.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/role-mask.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/runtime.test.ts": {
+    "owner": "parity",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "test:src/__tests__/sandbox-mode.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/sandbox-profiles.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/self-protection.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/semantic-loop-trap.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/session-dialog.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/session-resume.test.ts": {
+    "owner": "parity",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "test:src/__tests__/session-screen.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/session-snapshots.test.ts": {
+    "owner": "parity",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "test:src/__tests__/single-agent.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/sprint2-stability.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/sprint3-ux.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/staging.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/state-dir.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/stream-glue.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/subagent-isolation.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/surgical-replace.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/task-router.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/telemetry.test.ts": {
+    "owner": "parity",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "test:src/__tests__/todo-tools.test.ts": {
+    "owner": "parity",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "test:src/__tests__/tokenizer.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/tool-descriptions.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/tool-filtering.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/tool-outcome.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/truncation-manager.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/ui-primitives.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/usage-context.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  },
+  "test:src/__tests__/workspace-guard.test.ts": {
+    "owner": "parity",
+    "state": "partial",
+    "test": "apps/fixo/tests/native.rs"
+  },
+  "test:src/__tests__/worktree.test.ts": {
+    "owner": "parity",
+    "state": "pending",
+    "test": null
+  }
+}

@@ -25,3 +25,6 @@ graphify-out/
 
 # Third-party reference checkouts. Do not commit.
 inspiration/
+
+# Rust workspace build output
+/target/

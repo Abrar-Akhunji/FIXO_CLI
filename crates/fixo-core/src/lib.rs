@@ -1,0 +1,198 @@
+//! Values shared by all front ends. Only the evaluator can mark a mutation verified.
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum AgentMode {
+    #[default]
+    Build,
+    Plan,
+    Explore,
+    Scout,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskOutcome {
+    Answered,
+    PlanSaved,
+    Changed,
+    Checked,
+    NeedsInput,
+    Blocked,
+    Cancelled,
+    Failed,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationStatus {
+    Passed,
+    Failed,
+    Unverified,
+    Stale,
+    NotApplicable,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PermissionDecision {
+    Allow,
+    Ask,
+    Deny,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Profile {
+    #[default]
+    Devbox,
+    Strict,
+    ReadOnly,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckResult {
+    pub command: String,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub duration_ms: u64,
+    pub error: Option<String>,
+    pub output: String,
+}
+impl CheckResult {
+    pub fn passed(&self) -> bool {
+        self.exit_code == Some(0) && !self.timed_out && !self.cancelled && self.error.is_none()
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunResult {
+    pub outcome: TaskOutcome,
+    pub verification: VerificationStatus,
+    pub response: String,
+    pub reason: Option<String>,
+    pub session_id: Option<String>,
+    pub modified: Vec<PathBuf>,
+    pub checks: Vec<CheckResult>,
+    pub evidence_id: Option<String>,
+}
+impl RunResult {
+    pub fn new(outcome: TaskOutcome, response: impl Into<String>) -> Self {
+        Self {
+            outcome,
+            verification: if outcome == TaskOutcome::Changed {
+                VerificationStatus::Unverified
+            } else {
+                VerificationStatus::NotApplicable
+            },
+            response: response.into(),
+            reason: None,
+            session_id: None,
+            modified: vec![],
+            checks: vec![],
+            evidence_id: None,
+        }
+    }
+    pub fn exit_code(&self) -> u8 {
+        if self.outcome == TaskOutcome::Cancelled {
+            return 130;
+        }
+        if self.reason.is_some() || self.checks.iter().any(|c| !c.passed()) {
+            return 1;
+        }
+        match self.outcome {
+            TaskOutcome::Answered | TaskOutcome::PlanSaved
+                if self.modified.is_empty()
+                    && self.verification == VerificationStatus::NotApplicable =>
+            {
+                0
+            }
+            TaskOutcome::Changed | TaskOutcome::Checked
+                if self.verification == VerificationStatus::Passed
+                    && !self.checks.is_empty()
+                    && self.evidence_id.is_some() =>
+            {
+                0
+            }
+            _ => 1,
+        }
+    }
+    pub fn status_line(&self) -> String {
+        if self.exit_code() == 0 {
+            return if self.outcome == TaskOutcome::PlanSaved {
+                "plan-only"
+            } else {
+                "done"
+            }
+            .into();
+        }
+        let reason = self
+            .reason
+            .as_deref()
+            .unwrap_or(match (self.outcome, self.verification) {
+                (TaskOutcome::Cancelled, _) => "cancelled",
+                (TaskOutcome::NeedsInput, _) => "needs input",
+                (_, VerificationStatus::Failed) => "verification failed",
+                (_, VerificationStatus::Stale) => "stale verification",
+                (TaskOutcome::Changed | TaskOutcome::Checked, _) => "unverified",
+                _ => "task failed",
+            });
+        format!("incomplete: {reason}")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub args: Value,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Reply {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub calls: Vec<ToolCall>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "lowercase")]
+pub enum Message {
+    User { text: String },
+    Assistant { reply: Reply },
+    Tool { id: String, text: String },
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    Started { mode: AgentMode },
+    Text { delta: String },
+    ToolStarted { id: String, name: String },
+    ToolFinished { id: String, ok: bool },
+    Checking { command: String },
+    Finished { result: RunResult },
+}
+pub type Publish<'a> = dyn Fn(Event) + Send + Sync + 'a;
+
+#[derive(Debug, thiserror::Error)]
+pub enum PolicyError {
+    #[error("operation denied by {0:?} mode")]
+    Mode(AgentMode),
+    #[error("path outside the authorized workspace or protected")]
+    Path,
+    #[error("explicit approval required")]
+    Approval,
+    #[error("requested sandbox unavailable on this host")]
+    SandboxUnavailable,
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn impossible_completion_states_fail_closed() {
+        let mut r = RunResult::new(TaskOutcome::Changed, "done");
+        assert_eq!(r.status_line(), "incomplete: unverified");
+        r.verification = VerificationStatus::Passed;
+        assert_eq!(r.exit_code(), 1);
+        r.outcome = TaskOutcome::Answered;
+        r.modified.push("new".into());
+        assert_eq!(r.exit_code(), 1);
+    }
+}

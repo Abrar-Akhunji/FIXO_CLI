@@ -1,0 +1,41 @@
+name: Native preview
+
+on:
+  pull_request:
+  push:
+    branches: [main, codex/rust-rewrite]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use pinned toolchain
+        run: rustup show active-toolchain
+      - run: cargo fmt --all -- --check
+      - run: cargo check --locked --workspace --all-targets
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: cargo run --locked -p xtask -- parity
+      - run: cargo build --release --locked -p fixo
+      - name: Measure startup
+        shell: bash
+        run: |
+          binary=target/release/fixo-rs
+          if [[ "$RUNNER_OS" = "Windows" ]]; then binary="$binary.exe"; fi
+          cargo run --locked -p xtask -- startup "$binary"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fixo-rs-preview-${{ matrix.runner }}
+          if-no-files-found: error
+          path: |
+            target/release/fixo-rs
+            target/release/fixo-rs.exe

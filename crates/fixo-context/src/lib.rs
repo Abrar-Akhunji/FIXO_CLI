@@ -1,0 +1,94 @@
+//! Native source inspection. Construct a parser per request so grammar state never leaks.
+use anyhow::{Context, Result};
+use std::path::Path;
+use tree_sitter::{Language, Parser};
+
+fn grammar(ext: &str) -> Option<Language> {
+    Some(match ext {
+        "ts" | "mts" | "cts" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        "tsx" => tree_sitter_typescript::LANGUAGE_TSX.into(),
+        "js" | "jsx" | "cjs" | "mjs" => tree_sitter_javascript::LANGUAGE.into(),
+        "rs" => tree_sitter_rust::LANGUAGE.into(),
+        "py" => tree_sitter_python::LANGUAGE.into(),
+        "go" => tree_sitter_go::LANGUAGE.into(),
+        "sh" | "bash" => tree_sitter_bash::LANGUAGE.into(),
+        _ => return None,
+    })
+}
+pub fn outline(path: &Path, source: &str, imports: bool) -> Result<Vec<String>> {
+    let mut result = vec![];
+    let Some(lang) = grammar(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default(),
+    ) else {
+        let re = regex::Regex::new(if imports {
+            r"^\s*(import|use|include|require|from)\b"
+        } else {
+            r"^\s*(pub |export )?(class|fn|function|def|struct|enum|interface|type|func)\b"
+        })?;
+        for (i, line) in source
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| re.is_match(l))
+            .take(250)
+        {
+            result.push(format!(
+                "{} {}",
+                i + 1,
+                line.chars().take(160).collect::<String>()
+            ))
+        }
+        return Ok(result);
+    };
+    let mut parser = Parser::new();
+    parser.set_language(&lang)?;
+    let tree = parser.parse(source, None).context("parse interrupted")?;
+    let mut stack = vec![tree.root_node()];
+    while let Some(n) = stack.pop() {
+        let kind = n.kind();
+        let is_import = matches!(
+            kind,
+            "use_declaration"
+                | "import_declaration"
+                | "import_statement"
+                | "import_from_statement"
+                | "extern_crate_declaration"
+        );
+        let is_item = kind.ends_with("_definition")
+            || kind.ends_with("_declaration")
+            || kind.ends_with("_item")
+            || kind == "variable_declarator";
+        if imports && is_import
+            || !imports && is_item && !is_import && n.child_by_field_name("name").is_some()
+        {
+            let selected = n.child_by_field_name("name").unwrap_or(n);
+            let text = selected
+                .utf8_text(source.as_bytes())?
+                .chars()
+                .take(200)
+                .collect::<String>();
+            result.push(format!("{} {kind} {text}", n.start_position().row + 1));
+            if result.len() == 250 {
+                break;
+            }
+        }
+        for idx in (0..n.named_child_count()).rev() {
+            if let Some(c) = n.named_child(idx) {
+                stack.push(c)
+            }
+        }
+    }
+    Ok(result)
+}
+#[test]
+fn native_grammars_load() -> Result<()> {
+    for ext in ["ts", "tsx", "js", "go", "rs", "py", "sh"] {
+        let mut p = Parser::new();
+        p.set_language(&grammar(ext).context("missing grammar")?)?;
+    }
+    let source = "use std::io;\npub fn hello() {}";
+    assert!(outline(Path::new("src.rs"), source, false)?[0].contains("hello"));
+    assert!(outline(Path::new("src.rs"), source, true)?[0].contains("std::io"));
+    Ok(())
+}

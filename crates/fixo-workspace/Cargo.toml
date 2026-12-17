@@ -1,0 +1,24 @@
+[package]
+name = "fixo-workspace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+fixo-core.workspace = true
+anyhow.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ignore.workspace = true
+regex.workspace = true
+diffy.workspace = true
