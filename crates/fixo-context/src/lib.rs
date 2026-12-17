@@ -1,4 +1,5 @@
 //! Native source inspection. Construct a parser per request so grammar state never leaks.
+pub mod tokens;
 use anyhow::{Context, Result};
 use std::path::Path;
 use tree_sitter::{Language, Parser};
@@ -90,5 +91,54 @@ fn native_grammars_load() -> Result<()> {
     let source = "use std::io;\npub fn hello() {}";
     assert!(outline(Path::new("src.rs"), source, false)?[0].contains("hello"));
     assert!(outline(Path::new("src.rs"), source, true)?[0].contains("std::io"));
+    Ok(())
+}
+pub fn check_syntax(path: &Path, source: &str) -> Result<Option<String>> {
+    let Some(lang) = grammar(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default(),
+    ) else {
+        return Ok(None);
+    };
+    let mut parser = Parser::new();
+    parser.set_language(&lang)?;
+    let tree = parser.parse(source, None).context("parse interrupted")?;
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if node.is_missing() || node.is_error() {
+            let p = node.start_position();
+            return Ok(Some(format!(
+                "{}:{}:{}  unexpected or missing {}",
+                path.display(),
+                p.row + 1,
+                p.column + 1,
+                node.kind()
+            )));
+        }
+        if node.has_error() {
+            for n in (0..node.child_count()).rev() {
+                if let Some(child) = node.child(n) {
+                    stack.push(child)
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+#[cfg(test)]
+#[test]
+fn syntax_preflight_understands_strings_and_comments() -> Result<()> {
+    let path = Path::new("file.ts");
+    for source in [
+        "const x = 4;",
+        "function f(){return '{';}",
+        "/* ( { */ const x = 1;",
+    ] {
+        assert!(check_syntax(path, source)?.is_none(), "{source}")
+    }
+    for source in ["function f(){", "f(", "const x = 'open", "/* unclosed"] {
+        assert!(check_syntax(path, source)?.is_some(), "{source}")
+    }
     Ok(())
 }

@@ -13,6 +13,7 @@ workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+fixo-integrations.workspace = true
 fixo-sandbox.workspace = true
 fixo-core.workspace = true
 fixo-context.workspace = true

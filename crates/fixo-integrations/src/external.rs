@@ -1,0 +1,313 @@
+//! Explicit user grants control startup and tool discovery. Untrusted project
+//! configuration may neither override a global executable nor enable a tool.
+use super::rpc::Rpc;
+use anyhow::{Context, Result, bail, ensure};
+use fixo_core::ToolCall;
+use fixo_sandbox::Policy;
+use fixo_workspace::Workspace;
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Default, Clone)]
+pub struct Grants {
+    pub home: PathBuf,
+    pub trusted: bool,
+    pub mcp: Vec<String>,
+    pub hooks: Vec<String>,
+    pub lsp: bool,
+    pub urls: Vec<String>,
+    pub searches: Vec<String>,
+}
+impl Grants {
+    pub fn launches_process(&self) -> bool {
+        self.lsp || !self.mcp.is_empty() || !self.hooks.is_empty()
+    }
+    pub fn servers(&self, root: &Path) -> Result<BTreeMap<String, Value>> {
+        fn load(path: &Path) -> Result<Value> {
+            if !path.try_exists()? {
+                return Ok(Value::Null);
+            }
+            ensure!(
+                !path.parent().is_some_and(Path::is_symlink)
+                    && path.symlink_metadata()?.is_file()
+                    && path.metadata()?.len() <= 1024 * 1024,
+                "invalid server config"
+            );
+            let bytes = fs::read(path)?;
+            if path.extension().is_some_and(|s| s == "json") {
+                Ok(serde_json::from_slice(&bytes)?)
+            } else {
+                Ok(serde_yaml_ng::from_slice(&bytes)?)
+            }
+        }
+        let global = if std::env::var_os("FIXO_HOME").is_none()
+            && let Some(dir) = dirs::home_dir()
+        {
+            load(&dir.join(".freellmapi/mcp.json"))?
+        } else {
+            Value::Null
+        };
+        let mut project = Value::Null;
+        if self.trusted {
+            for name in [".fixo.yml", ".fixo.yaml"] {
+                if root.join(name).exists() {
+                    project = load(&root.join(name))?;
+                    break;
+                }
+            }
+        }
+        super::merge_servers(
+            &global,
+            &project,
+            &load(&self.home.join("v2/mcp.json"))?,
+            self.trusted,
+        )
+    }
+}
+
+#[derive(Default)]
+pub struct Extensions {
+    servers: BTreeMap<String, Rpc>,
+    tools: BTreeMap<String, (String, String, Value)>,
+    grants: Grants,
+}
+fn name_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+fn definition(name: &str, description: &str, params: Value) -> Value {
+    json!({"type":"function","function":{"name":name,"description":description,"parameters":params}})
+}
+async fn bounded<T>(cancel: &CancellationToken, f: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::select! {biased;_=cancel.cancelled()=>bail!("cancelled"),r=tokio::time::timeout(Duration::from_secs(30),f)=>r.context("extension timed out")?}
+}
+impl Extensions {
+    pub async fn open(
+        root: &Path,
+        policy: Policy,
+        grants: &Grants,
+        cancel: &CancellationToken,
+    ) -> Result<Self> {
+        if policy.isolate {
+            ensure!(
+                !grants.launches_process() && grants.urls.is_empty() && grants.searches.is_empty(),
+                "external integrations unavailable in isolation"
+            )
+        }
+        let mut host = Self {
+            grants: grants.clone(),
+            ..Default::default()
+        };
+        if !grants.mcp.is_empty() {
+            bounded(cancel, host.connect(root, policy)).await?;
+        }
+        Ok(host)
+    }
+    async fn connect(&mut self, root: &Path, policy: Policy) -> Result<()> {
+        let configs = self.grants.servers(root)?;
+        ensure!(self.grants.mcp.len() <= 32, "too many MCP grants");
+        let mut wanted = BTreeMap::<&str, Vec<&str>>::new();
+        for grant in &self.grants.mcp {
+            let (server, tool) = grant
+                .split_once(':')
+                .context("use --allow-mcp SERVER:TOOL")?;
+            ensure!(
+                name_ok(server) && name_ok(tool),
+                "invalid server or tool name"
+            );
+            wanted.entry(server).or_default().push(tool);
+        }
+        for (server, names) in wanted {
+            let config = configs.get(server).context("unknown MCP server")?;
+            ensure!(
+                config["type"].as_str().is_none_or(|t| t == "stdio"),
+                "only stdio MCP servers supported"
+            );
+            ensure!(
+                config
+                    .get("env")
+                    .is_none_or(|env| env.as_object().is_some_and(|m| m.is_empty())),
+                "server environment overrides are disabled"
+            );
+            let command = config["command"].as_str().context("missing MCP command")?;
+            let args: Vec<String> = config
+                .get("args")
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()?
+                .unwrap_or_default();
+            let mut client = Rpc::new(policy.server(root, command, &args)?, false)?;
+            let init=client.request("initialize",json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"fixo","version":env!("CARGO_PKG_VERSION")}})).await?;
+            ensure!(
+                init["capabilities"]["tools"].is_object(),
+                "MCP server has no tools"
+            );
+            client
+                .notify("notifications/initialized", json!({}))
+                .await?;
+            let mut cursor = json!({});
+            let mut found = vec![];
+            for _ in 0..16 {
+                let result = client.request("tools/list", cursor).await?;
+                for tool in result["tools"].as_array().context("invalid tool list")? {
+                    let name = tool["name"].as_str().context("missing tool name")?;
+                    if !names.contains(&name) {
+                        continue;
+                    }
+                    let alias = format!("mcp_local_{server}_{name}");
+                    ensure!(
+                        alias.len() <= 64 && !self.tools.contains_key(&alias),
+                        "invalid or duplicate MCP alias"
+                    );
+                    let schema = tool["inputSchema"].clone();
+                    ensure!(
+                        schema["type"] == "object" && schema.to_string().len() <= 16_384,
+                        "unsupported MCP schema"
+                    );
+                    let desc = tool["description"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .chars()
+                        .take(1000)
+                        .collect::<String>();
+                    self.tools.insert(
+                        alias.clone(),
+                        (
+                            server.into(),
+                            name.into(),
+                            definition(&alias, &desc, schema),
+                        ),
+                    );
+                    found.push(name.to_owned());
+                }
+                if let Some(next) = result["nextCursor"].as_str() {
+                    cursor = json!({"cursor":next});
+                } else {
+                    break;
+                }
+            }
+            ensure!(
+                names.iter().all(|s| found.iter().any(|v| v == s)),
+                "MCP grant refers to an unavailable tool"
+            );
+            self.servers.insert(server.into(), client);
+        }
+        Ok(())
+    }
+    pub fn extend(&self, defs: &mut Vec<Value>) {
+        defs.extend(self.tools.values().map(|(_, _, d)| d.clone()));
+        if self.grants.lsp {
+            for name in ["lsp_goto_definition", "lsp_find_references", "lsp_hover"] {
+                defs.push(definition(name,"Query the project's language server with zero-based line and UTF-16 character.",json!({"type":"object","properties":{"path":{"type":"string"},"line":{"type":"integer"},"character":{"type":"integer"}},"required":["path","line","character"],"additionalProperties":false})));
+            }
+        }
+        for (name, key, allowed, desc) in [
+            (
+                "web_fetch",
+                "url",
+                &self.grants.urls,
+                "Fetch an approved HTTPS URL.",
+            ),
+            (
+                "web_search",
+                "query",
+                &self.grants.searches,
+                "Search for an approved query.",
+            ),
+        ] {
+            if !allowed.is_empty() {
+                defs.push(definition(name,desc,json!({"type":"object","properties":{(key):{"type":"string","enum":allowed}},"required":[key],"additionalProperties":false})))
+            }
+        }
+    }
+    pub async fn execute(
+        &mut self,
+        root: &Path,
+        policy: Policy,
+        call: &ToolCall,
+        cancel: &CancellationToken,
+    ) -> Result<String> {
+        bounded(cancel, async {
+            ensure!(
+                !policy.isolate,
+                "external integration unavailable under isolation"
+            );
+            ensure!(call.args.is_object(), "expected tool arguments");
+            if let Some((server, original, _)) = self.tools.get(&call.name) {
+                let client = self
+                    .servers
+                    .get_mut(server)
+                    .context("MCP server unavailable")?;
+                let result = client
+                    .request("tools/call", json!({"name":original,"arguments":call.args}))
+                    .await?;
+                ensure!(result["isError"] != true, "MCP tool returned an error");
+                return Ok(result.to_string());
+            }
+            match call.name.as_str() {
+                "lsp_goto_definition" | "lsp_find_references" | "lsp_hover" if self.grants.lsp => {
+                    lsp(root, policy, call).await
+                }
+                "web_fetch" | "web_search" => super::net::execute(&self.grants, call).await,
+                _ => bail!("extension not granted"),
+            }
+        })
+        .await
+    }
+}
+async fn lsp(root: &Path, policy: Policy, call: &ToolCall) -> Result<String> {
+    let args = &call.args;
+    let ws = Workspace::new(root)?;
+    let path = Path::new(args["path"].as_str().context("missing path")?);
+    let content = ws.inspect(path)?;
+    let line = args["line"].as_u64().context("missing line")?;
+    let character = args["character"].as_u64().context("missing character")?;
+    ensure!(
+        content
+            .split('\n')
+            .nth(line as usize)
+            .is_some_and(|s| character <= s.trim_end_matches('\r').encode_utf16().count() as u64),
+        "position outside file"
+    );
+    let (lang, cmd, stdio) = match path.extension().and_then(|e| e.to_str()) {
+        Some("ts" | "tsx" | "mts" | "cts") => ("typescript", "typescript-language-server", true),
+        Some("js" | "jsx" | "mjs" | "cjs") => ("javascript", "typescript-language-server", true),
+        Some("py") => ("python", "pyright-langserver", true),
+        Some("go") => ("go", "gopls", false),
+        Some("rs") => ("rust", "rust-analyzer", false),
+        _ => bail!("unsupported language"),
+    };
+    let root_uri = reqwest::Url::from_directory_path(ws.root())
+        .map_err(|_| anyhow::anyhow!("invalid root URI"))?;
+    let uri = reqwest::Url::from_file_path(ws.resolve(path)?)
+        .map_err(|_| anyhow::anyhow!("invalid file URI"))?;
+    let argv = if stdio {
+        vec!["--stdio".to_string()]
+    } else {
+        vec![]
+    };
+    let mut client = Rpc::new(policy.server(root, cmd, &argv)?, true)?;
+    client.request("initialize",json!({"processId":std::process::id(),"rootUri":root_uri.as_str(),"capabilities":{},"workspaceFolders":[{"uri":root_uri.as_str(),"name":"workspace"}]})).await?;
+    client.notify("initialized", json!({})).await?;
+    client.notify("textDocument/didOpen",json!({"textDocument":{"uri":uri.as_str(),"languageId":lang,"version":1,"text":content}})).await?;
+    let mut params =
+        json!({"textDocument":{"uri":uri.as_str()},"position":{"line":line,"character":character}});
+    let method = match call.name.as_str() {
+        "lsp_goto_definition" => "textDocument/definition",
+        "lsp_find_references" => {
+            params["context"] = json!({"includeDeclaration":true});
+            "textDocument/references"
+        }
+        _ => "textDocument/hover",
+    };
+    let result = client.request(method, params).await?;
+    let _ = client.request("shutdown", Value::Null).await;
+    let _ = client.notify("exit", Value::Null).await;
+    Ok(result.to_string())
+}

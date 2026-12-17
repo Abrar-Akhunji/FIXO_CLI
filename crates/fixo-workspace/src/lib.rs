@@ -1,5 +1,5 @@
 //! Restrict model access to regular workspace files. No user shell is involved.
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use fixo_core::PolicyError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -44,12 +44,30 @@ pub fn allowed(path: &Path) -> bool {
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Change {
     pub before: Option<String>,
-    pub after_hash: String,
+    pub after_hash: Option<String>,
+    #[serde(default)]
+    pub original_mode: Option<u32>,
 }
+pub type WriteCheck = fn(&Path, &str) -> Result<Option<String>>;
 pub struct Workspace {
+    pub write_check: Option<WriteCheck>,
+    pub block_invalid: bool,
+    pub warning: Option<String>,
     root: PathBuf,
     reads: HashMap<PathBuf, String>,
     pub changes: BTreeMap<PathBuf, Change>,
+}
+fn mode(file: &Path) -> Result<Option<u32>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Ok(Some(file.metadata()?.permissions().mode() & 0o777))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Ok(None)
+    }
 }
 impl Workspace {
     pub fn new(root: &Path) -> Result<Self> {
@@ -59,6 +77,9 @@ impl Workspace {
             "choose a project directory"
         );
         Ok(Self {
+            write_check: None,
+            block_invalid: false,
+            warning: None,
             root,
             reads: HashMap::new(),
             changes: BTreeMap::new(),
@@ -67,7 +88,7 @@ impl Workspace {
     pub fn root(&self) -> &Path {
         &self.root
     }
-    fn resolve(&self, path: &Path) -> Result<PathBuf> {
+    pub fn resolve(&self, path: &Path) -> Result<PathBuf> {
         ensure!(allowed(path), PolicyError::Path);
         let mut current = self.root.clone();
         for part in path.components() {
@@ -94,7 +115,7 @@ impl Workspace {
         }
         Ok(current)
     }
-    pub fn read(&mut self, path: &Path) -> Result<String> {
+    pub fn inspect(&self, path: &Path) -> Result<String> {
         let file = self.resolve(path)?;
         ensure!(
             file.is_file() && file.metadata()?.len() <= 500_000,
@@ -102,7 +123,18 @@ impl Workspace {
         );
         let s = fs::read_to_string(file)?;
         ensure!(!s.contains('\0'), "binary file");
-        self.reads.insert(path.into(), digest(s.as_bytes()));
+        Ok(s)
+    }
+    pub fn read(&mut self, path: &Path) -> Result<String> {
+        let s = self.inspect(path)?;
+        let hash = digest(s.as_bytes());
+        if let Some(old) = self.changes.get(path) {
+            ensure!(
+                old.after_hash.as_ref() == Some(&hash),
+                "file changed outside this run"
+            );
+        }
+        self.reads.insert(path.into(), hash);
         Ok(s)
     }
     pub fn list(&self, path: &Path) -> Result<Vec<PathBuf>> {
@@ -124,6 +156,11 @@ impl Workspace {
         );
         let file = self.resolve(path)?;
         let parent = file.parent().context("missing parent")?;
+        let original_mode = if file.try_exists()? {
+            mode(&file)?
+        } else {
+            None
+        };
         let before = if file.try_exists()? {
             let seen = self
                 .reads
@@ -146,6 +183,16 @@ impl Workspace {
             );
             None
         };
+        self.warning = None;
+        if let Some(check) = self.write_check
+            && let Some(warning) = check(path, content)?
+        {
+            ensure!(
+                !self.block_invalid,
+                "syntax check failed before writing: {warning}"
+            );
+            self.warning = Some(warning)
+        }
         if !parent.exists() {
             fs::create_dir_all(parent)?;
         }
@@ -170,11 +217,62 @@ impl Workspace {
         self.reads.insert(path.into(), hash.clone());
         let record = self.changes.entry(path.into()).or_insert(Change {
             before,
-            after_hash: String::new(),
+            original_mode,
+            after_hash: None,
         });
-        record.after_hash = hash;
+        record.after_hash = Some(hash);
         if record.before.as_deref() == Some(content) {
             self.changes.remove(path);
+        }
+        Ok(())
+    }
+    pub fn delete(&mut self, path: &Path) -> Result<()> {
+        let before = self.current(path)?;
+        let file = self.resolve(path)?;
+        let original_mode = mode(&file)?;
+        ensure!(fs::read(&file)? == before.as_bytes(), "concurrent change");
+        fs::remove_file(&file)?;
+        self.reads.remove(path);
+        let record = self.changes.entry(path.into()).or_insert(Change {
+            before: Some(before),
+            original_mode,
+            after_hash: None,
+        });
+        record.after_hash = None;
+        if record.before.is_none() {
+            self.changes.remove(path);
+        }
+        Ok(())
+    }
+    pub fn rename(&mut self, from: &Path, to: &Path) -> Result<()> {
+        let source = self.resolve(from)?;
+        let target = self.resolve(to)?;
+        ensure!(!target.try_exists()?, "rename destination exists");
+        let content = self.current(from)?;
+        let parent = target.parent().context("missing parent")?;
+        fs::create_dir_all(parent)?;
+        ensure!(self.resolve(to)? == target, PolicyError::Path);
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.write_all(content.as_bytes())?;
+        tmp.as_file()
+            .set_permissions(source.metadata()?.permissions())?;
+        tmp.as_file().sync_all()?;
+        tmp.persist_noclobber(&target)?;
+        let hash = digest(content.as_bytes());
+        self.reads.insert(to.into(), hash.clone());
+        let entry = self.changes.entry(to.into()).or_insert(Change {
+            before: None,
+            original_mode: None,
+            after_hash: None,
+        });
+        entry.after_hash = Some(hash);
+        if entry.before.as_deref() == Some(&content) {
+            self.changes.remove(to);
+        }
+        if let Err(e) = self.delete(from) {
+            self.delete(to)
+                .context("source changed and destination could not be rolled back")?;
+            return Err(e);
         }
         Ok(())
     }
@@ -195,24 +293,98 @@ impl Workspace {
     }
     pub fn current(&self, path: &Path) -> Result<String> {
         let hash = self.reads.get(path).context("read before editing")?;
-        let s = fs::read_to_string(self.resolve(path)?)?;
+        let file = self.resolve(path)?;
+        ensure!(
+            file.is_file() && file.metadata()?.len() <= 500_000,
+            "unsupported target"
+        );
+        let s = fs::read_to_string(file)?;
         ensure!(&digest(s.as_bytes()) == hash, "stale edit");
         Ok(s)
+    }
+    pub fn patch_target(diff: &str) -> Result<PathBuf> {
+        let patch = diffy::Patch::from_str(diff)?;
+        let original = patch.original().context("missing original filename")?;
+        let modified = patch.modified().context("missing modified filename")?;
+        let old = original.strip_prefix("a/").unwrap_or(original);
+        let new = modified.strip_prefix("b/").unwrap_or(modified);
+        ensure!(old == new, "patch filenames must agree");
+        Ok(PathBuf::from(old))
+    }
+    pub fn apply_diff(
+        &mut self,
+        diff: &str,
+        grants: &[PathBuf],
+        specified: Option<&str>,
+    ) -> Result<()> {
+        let target = Self::patch_target(diff)?;
+        let path = target.as_path();
+        ensure!(
+            specified.is_none_or(|s| Path::new(s) == path),
+            "patch filenames must agree"
+        );
+        ensure!(grants.iter().any(|p| p == path), PolicyError::Approval);
+        self.patch(path, diff)
     }
     pub fn patch(&mut self, path: &Path, patch: &str) -> Result<()> {
         let current = self.current(path)?;
         let patch = diffy::Patch::from_str(patch)?;
         self.write(path, &diffy::apply(&current, &patch)?)
     }
+    fn check(&self, path: &Path, change: &Change) -> Result<()> {
+        let file = self.resolve(path)?;
+        match &change.after_hash {
+            Some(expected) => ensure!(
+                file.is_file()
+                    && file.metadata()?.len() <= 500_000
+                    && digest(&fs::read(&file)?) == *expected,
+                "changed after edit: {}",
+                path.display()
+            ),
+            None => ensure!(
+                !file.try_exists()?,
+                "recreated after deletion: {}",
+                path.display()
+            ),
+        }
+        Ok(())
+    }
+    pub fn diff(&self) -> Result<String> {
+        self.fingerprint()?;
+        let mut text = String::new();
+        for (p, c) in &self.changes {
+            let after = if c.after_hash.is_some() {
+                fs::read_to_string(self.resolve(p)?)?
+            } else {
+                String::new()
+            };
+            let label = p.display();
+            let mut opts = diffy::DiffOptions::new();
+            opts.set_original_filename(if c.before.is_some() {
+                format!("a/{label}")
+            } else {
+                "/dev/null".into()
+            });
+            opts.set_modified_filename(if c.after_hash.is_some() {
+                format!("b/{label}")
+            } else {
+                "/dev/null".into()
+            });
+            text.push_str(
+                &opts
+                    .create_patch(c.before.as_deref().unwrap_or(""), &after)
+                    .to_string(),
+            );
+        }
+        Ok(text)
+    }
     pub fn fingerprint(&self) -> Result<String> {
         let mut hasher = Sha256::new();
         for (p, c) in &self.changes {
-            let hash = digest(&fs::read(self.resolve(p)?)?);
-            if hash != c.after_hash {
-                bail!("changed after edit: {}", p.display())
-            }
+            self.check(p, c)?;
             hasher.update(p.as_os_str().as_encoded_bytes());
-            hasher.update(hash.as_bytes());
+            hasher.update([0]);
+            hasher.update(c.after_hash.as_deref().unwrap_or("deleted").as_bytes());
         }
         Ok(format!("{:x}", hasher.finalize()))
     }
@@ -220,18 +392,28 @@ impl Workspace {
         self.fingerprint()?;
         for (path, change) in &self.changes {
             let file = self.resolve(path)?;
-            ensure!(
-                digest(&fs::read(&file)?) == change.after_hash,
-                "conflicting change"
-            );
+            self.check(path, change)?;
             match &change.before {
                 Some(old) => {
                     let mut temp =
                         tempfile::NamedTempFile::new_in(file.parent().context("missing parent")?)?;
                     temp.write_all(old.as_bytes())?;
-                    temp.as_file()
-                        .set_permissions(file.metadata()?.permissions())?;
-                    temp.persist(file)?;
+                    #[cfg(unix)]
+                    if let Some(mode) = change.original_mode {
+                        use std::os::unix::fs::PermissionsExt;
+                        temp.as_file()
+                            .set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+                    } else if file.exists() {
+                        temp.as_file()
+                            .set_permissions(file.metadata()?.permissions())?;
+                    }
+                    temp.as_file().sync_all()?;
+                    self.check(path, change)?;
+                    if change.after_hash.is_some() {
+                        temp.persist(file)?;
+                    } else {
+                        temp.persist_noclobber(file)?;
+                    }
                 }
                 None => fs::remove_file(file)?,
             }
@@ -291,7 +473,38 @@ mod tests {
         fs::write(tmp.path().join(p), "external")?;
         assert!(ws.undo().is_err());
         assert!(ws.write(p, "overwrite").is_err());
-        assert_eq!(ws.read(p)?, "external");
+        assert!(ws.read(p).is_err());
+        assert_eq!(fs::read_to_string(tmp.path().join(p))?, "external");
+        Ok(())
+    }
+    #[test]
+    fn rename_delete_undo_and_preflight() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut ws = Workspace::new(tmp.path())?;
+        let a = Path::new("a");
+        let b = Path::new("sub/b");
+        fs::write(tmp.path().join(a), "original\n")?;
+        assert!(ws.delete(a).is_err());
+        ws.read(a)?;
+        ws.write(a, "changed\n")?;
+        ws.rename(a, b)?;
+        assert!(ws.diff()?.contains("-original"));
+        let saved = serde_json::to_string(&ws.changes)?;
+        ws.changes = serde_json::from_str(&saved)?;
+        fs::write(tmp.path().join(a), "elsewhere")?;
+        assert!(ws.undo().is_err());
+        assert_eq!(ws.read(b)?, "changed\n");
+        fs::remove_file(tmp.path().join(a))?;
+        ws.undo()?;
+        assert_eq!(ws.read(a)?, "original\n");
+        assert!(!tmp.path().join(b).exists());
+        ws.write(b, "keep")?;
+        assert!(ws.rename(a, b).is_err());
+        ws.delete(b)?;
+        assert!(ws.changes.is_empty());
+        ws.delete(a)?;
+        ws.undo()?;
+        assert_eq!(ws.read(a)?, "original\n");
         Ok(())
     }
     #[test]

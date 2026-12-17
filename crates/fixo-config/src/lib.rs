@@ -149,3 +149,45 @@ mod tests {
         Ok(())
     }
 }
+/// Project-supplied instructions participate only after explicit trust. Re-read
+/// each turn so edits and deletions take effect without a background watcher.
+pub fn project_instructions(home: &Path, cwd: &Path, trusted: bool) -> String {
+    let mut paths = vec![];
+    if trusted {
+        let hidden = cwd.join(".fixo");
+        if !hidden.is_symlink() {
+            paths.push((hidden.join("FIXO.md"), "project-fixo"));
+        }
+        paths.push((cwd.join("FIXO.md"), "project-cwd"));
+    }
+    paths.push((home.join("FIXO.md"), "user"));
+    for (p, source) in paths {
+        if p.symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= 64 * 1024)
+            && let Ok(s) = fs::read_to_string(&p)
+            && !s.trim().is_empty()
+        {
+            return format!(
+                "<project-instructions source=\"{source}\">\n{s}\n</project-instructions>"
+            );
+        }
+    }
+    String::new()
+}
+#[cfg(test)]
+#[test]
+fn instructions_reload_trust_and_priority() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let home = t.path();
+    let cwd = home.join("work");
+    fs::create_dir_all(cwd.join(".fixo"))?;
+    assert!(project_instructions(home, &cwd, true).is_empty());
+    fs::write(home.join("FIXO.md"), "user only")?;
+    fs::write(cwd.join("FIXO.md"), "repo")?;
+    fs::write(cwd.join(".fixo/FIXO.md"), "specific")?;
+    assert!(project_instructions(home, &cwd, false).contains("user only"));
+    assert!(project_instructions(home, &cwd, true).contains("specific"));
+    fs::remove_file(cwd.join(".fixo/FIXO.md"))?;
+    assert!(project_instructions(home, &cwd, true).contains("repo"));
+    Ok(())
+}

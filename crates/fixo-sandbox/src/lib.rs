@@ -1,6 +1,7 @@
 //! Only commands explicitly approved by the user enter this executor.
 use anyhow::{Context, Result, ensure};
 use fixo_core::{CheckResult, PolicyError, Profile};
+use std::sync::{Arc, Mutex};
 use std::{
     path::Path,
     process::Stdio,
@@ -10,6 +11,22 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::Command,
 };
+#[derive(Clone, Default)]
+pub struct Output(Arc<Mutex<Vec<u8>>>);
+impl Output {
+    pub fn read(&self, offset: usize) -> (String, usize) {
+        let data = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            String::from_utf8_lossy(&data[offset.min(data.len())..]).into_owned(),
+            data.len(),
+        )
+    }
+    fn push(&self, bytes: &[u8]) {
+        let mut data = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let keep = bytes.len().min(65536 - data.len());
+        data.extend_from_slice(&bytes[..keep]);
+    }
+}
 use tokio_util::sync::CancellationToken;
 
 #[derive(Default, Clone, Copy)]
@@ -81,8 +98,11 @@ impl Policy {
             c.arg("-c");
             c
         };
-        c.arg(command)
-            .current_dir(root)
+        c.arg(command);
+        Ok(Self::prepare(c, root))
+    }
+    fn prepare(mut c: Command, root: &Path) -> Command {
+        c.current_dir(root)
             .kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -108,7 +128,42 @@ impl Policy {
         c.env("CI", "1");
         #[cfg(unix)]
         c.process_group(0);
-        Ok(c)
+        c
+    }
+    /// Fixed host programs receive an argv vector. Repository or model strings
+    /// never become shell expressions.
+    pub async fn program(
+        self,
+        root: &Path,
+        program: &str,
+        argv: &[&str],
+        cancel: &CancellationToken,
+    ) -> Result<String> {
+        ensure!(
+            !self.isolate && matches!(program, "git" | "gh"),
+            "program unavailable under this policy"
+        );
+        let mut c = Command::new(program);
+        c.args(argv);
+        let mut c = Self::prepare(c, &root.canonicalize()?);
+        c.env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .env("GH_PROMPT_DISABLED", "1");
+        let result = Self::collect(
+            Ok(c),
+            program,
+            Duration::from_secs(120),
+            cancel,
+            Output::default(),
+        )
+        .await;
+        ensure!(
+            result.passed(),
+            "{program} failed: {} {}",
+            result.error.unwrap_or_default(),
+            result.output
+        );
+        Ok(result.output)
     }
     pub async fn run(
         self,
@@ -116,6 +171,30 @@ impl Policy {
         command: &str,
         limit: Duration,
         cancel: &CancellationToken,
+    ) -> CheckResult {
+        self.run_stream(root, command, limit, cancel, Output::default())
+            .await
+    }
+    pub async fn run_stream(
+        self,
+        root: &Path,
+        command: &str,
+        limit: Duration,
+        cancel: &CancellationToken,
+        output: Output,
+    ) -> CheckResult {
+        let cmd = root
+            .canonicalize()
+            .map_err(anyhow::Error::from)
+            .and_then(|p| self.shell(&p, command));
+        Self::collect(cmd, command, limit, cancel, output).await
+    }
+    async fn collect(
+        cmd: Result<Command>,
+        command: &str,
+        limit: Duration,
+        cancel: &CancellationToken,
+        output: Output,
     ) -> CheckResult {
         let start = Instant::now();
         let mut res = CheckResult {
@@ -130,12 +209,7 @@ impl Policy {
         if res.cancelled {
             return res;
         }
-        let mut child = match root
-            .canonicalize()
-            .map_err(anyhow::Error::from)
-            .and_then(|p| self.shell(&p, command))
-            .and_then(|mut cmd| Ok(cmd.spawn()?))
-        {
+        let mut child = match cmd.and_then(|mut cmd| Ok(cmd.spawn()?)) {
             Ok(c) => c,
             Err(e) => {
                 res.error = Some(e.to_string());
@@ -149,7 +223,11 @@ impl Policy {
             .id()
             .and_then(|id| rustix::process::Pid::from_raw(id as i32));
         let wait = async {
-            let (status, out, err) = tokio::join!(child.wait(), capture(stdout), capture(stderr));
+            let (status, out, err) = tokio::join!(
+                child.wait(),
+                capture(stdout, &output),
+                capture(stderr, &output)
+            );
             (status, out, err)
         };
         tokio::select! {
@@ -172,7 +250,7 @@ impl Policy {
         res
     }
 }
-async fn capture<R: AsyncRead + Unpin>(stream: Option<R>) -> String {
+async fn capture<R: AsyncRead + Unpin>(stream: Option<R>, output: &Output) -> String {
     let Some(mut stream) = stream else {
         return String::new();
     };
@@ -182,10 +260,75 @@ async fn capture<R: AsyncRead + Unpin>(stream: Option<R>) -> String {
         if n == 0 {
             break;
         }
+        output.push(&buf[..n]);
         let keep = n.min(65536 - result.len());
         result.extend_from_slice(&buf[..keep]);
     }
     String::from_utf8_lossy(&result).into_owned()
+}
+/// A duplex subprocess for a host-approved language or tool server. This is
+/// never called for a model-supplied executable. Refuse unsupported isolation.
+pub struct Server(tokio::process::Child);
+impl Policy {
+    pub fn server(self, root: &Path, program: &str, args: &[String]) -> Result<Server> {
+        ensure!(
+            !self.isolate,
+            "external servers unavailable under OS isolation"
+        );
+        ensure!(!program.trim().is_empty(), "missing server executable");
+        let mut c = Command::new(program);
+        c.args(args)
+            .current_dir(root.canonicalize()?)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        for key in [
+            "PATH",
+            "SystemRoot",
+            "PATHEXT",
+            "HOME",
+            "USERPROFILE",
+            "TMPDIR",
+            "LANG",
+            "TEMP",
+            "TMP",
+        ] {
+            if let Some(v) = std::env::var_os(key) {
+                c.env(key, v);
+            }
+        }
+        #[cfg(unix)]
+        c.process_group(0);
+        Ok(Server(c.spawn().context("launching configured server")?))
+    }
+}
+impl Server {
+    pub async fn wait(&mut self) -> Result<()> {
+        let status = self.0.wait().await?;
+        ensure!(status.success(), "extension failed with status {status}");
+        Ok(())
+    }
+    pub fn take_io(&mut self) -> Result<(tokio::process::ChildStdin, tokio::process::ChildStdout)> {
+        Ok((
+            self.0.stdin.take().context("server stdin")?,
+            self.0.stdout.take().context("server stdout")?,
+        ))
+    }
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self
+            .0
+            .id()
+            .and_then(|id| rustix::process::Pid::from_raw(id as i32))
+        {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+        let _ = self.0.start_kill();
+    }
 }
 #[cfg(test)]
 mod tests {

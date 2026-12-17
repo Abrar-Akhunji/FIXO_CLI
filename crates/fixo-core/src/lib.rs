@@ -71,6 +71,10 @@ pub struct RunResult {
     pub reason: Option<String>,
     pub session_id: Option<String>,
     pub modified: Vec<PathBuf>,
+    #[serde(default)]
+    pub usage: Usage,
+    #[serde(default)]
+    pub previous_checks: Vec<Vec<CheckResult>>,
     pub checks: Vec<CheckResult>,
     pub evidence_id: Option<String>,
 }
@@ -87,6 +91,8 @@ impl RunResult {
             reason: None,
             session_id: None,
             modified: vec![],
+            usage: Usage::default(),
+            previous_checks: vec![],
             checks: vec![],
             evidence_id: None,
         }
@@ -145,8 +151,29 @@ pub struct ToolCall {
     pub name: String,
     pub args: Value,
 }
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub reported_requests: u64,
+    pub requests: u64,
+    pub retries: u64,
+}
+impl Usage {
+    pub fn add(&mut self, other: Self) {
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.reported_requests = self
+            .reported_requests
+            .saturating_add(other.reported_requests);
+        self.requests = self.requests.saturating_add(other.requests);
+        self.retries = self.retries.saturating_add(other.retries);
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Reply {
+    #[serde(default)]
+    pub usage: Usage,
     #[serde(default)]
     pub text: String,
     #[serde(default)]
@@ -163,6 +190,7 @@ pub enum Message {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     Started { mode: AgentMode },
+    Retry { attempt: u8, delay_ms: u64 },
     Text { delta: String },
     ToolStarted { id: String, name: String },
     ToolFinished { id: String, ok: bool },
@@ -182,8 +210,40 @@ pub enum PolicyError {
     #[error("requested sandbox unavailable on this host")]
     SandboxUnavailable,
 }
+pub fn duration(ms: u64) -> String {
+    if ms < 1000 {
+        return format!("{ms}ms");
+    }
+    let total = ms.saturating_add(500) / 1000;
+    let (h, m, s) = (total / 3600, total / 60 % 60, total % 60);
+    match (h, m, s) {
+        (0, 0, _) => format!("{s}s"),
+        (0, _, 0) => format!("{m}m"),
+        (0, _, _) => format!("{m}m {s}s"),
+        (_, 0, _) => format!("{h}h"),
+        _ => format!("{h}h {m}m"),
+    }
+}
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn elapsed_format() {
+        for (n, label) in [
+            (0, "0ms"),
+            (250, "250ms"),
+            (999, "999ms"),
+            (1000, "1s"),
+            (59499, "59s"),
+            (60000, "1m"),
+            (134000, "2m 14s"),
+            (120000, "2m"),
+            (3600000, "1h"),
+            (3750000, "1h 2m"),
+            (7320000, "2h 2m"),
+        ] {
+            assert_eq!(super::duration(n), label);
+        }
+    }
     use super::*;
     #[test]
     fn impossible_completion_states_fail_closed() {

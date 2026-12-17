@@ -1,14 +1,17 @@
 //! One registry controls both model visibility and dispatch. Never trust an
 //! incoming name just because it was present in an earlier model request.
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
+mod rules;
+mod search;
+pub use rules::Rules;
+pub mod index;
 use anyhow::{Context, Result, bail, ensure};
 use fixo_core::{AgentMode, PolicyError, ToolCall};
 use fixo_workspace::{Workspace, allowed};
 use serde_json::{Value, json};
-use std::{
-    collections::BTreeSet,
-    fs,
-    path::{Path, PathBuf},
-};
 
 struct Entry {
     name: &'static str,
@@ -28,9 +31,8 @@ static TOOLS: &[Entry] = &[
     ),
     entry!(
         "list_dir",
-        "List a workspace directory. Use . for root.",
+        "List a workspace directory. Defaults to root.",
         false,
-        "path"
     ),
     entry!(
         "extract_symbols",
@@ -41,7 +43,7 @@ static TOOLS: &[Entry] = &[
     entry!("extract_imports", "List import statements.", false, "path"),
     entry!(
         "search_code",
-        "Search for literal text in non-ignored project files.",
+        "Search for text or regex in non-ignored project files.",
         false,
         "query"
     ),
@@ -87,13 +89,47 @@ static TOOLS: &[Entry] = &[
         "apply_patch",
         "Apply a single unified diff to a previously read file.",
         true,
-        "path",
         "patch"
     ),
+    entry!(
+        "rename_file",
+        "Move a previously read file to a new approved filename without overwriting.",
+        true,
+        "from",
+        "to"
+    ),
+    entry!(
+        "delete_file",
+        "Delete a previously read approved file.",
+        true,
+        "path"
+    ),
 ];
+fn optional(name: &str) -> &'static [(&'static str, &'static str)] {
+    match name {
+        "list_dir" | "apply_patch" => &[("path", "string")],
+        "str_replace" => &[("replaceAll", "boolean"), ("expectUnique", "boolean")],
+        "search_code" => &[
+            ("path", "string"),
+            ("file_pattern", "string"),
+            ("literal", "boolean"),
+        ],
+        "glob_files" => &[
+            ("cwd", "string"),
+            ("ignore", "string"),
+            ("maxResults", "integer"),
+            ("includeHidden", "boolean"),
+            ("followSymlinks", "boolean"),
+        ],
+        _ => &[],
+    }
+}
 pub struct Tools {
     pub ws: Workspace,
+    pub conversation: Option<(String, usize, usize)>,
+    pub rules: Rules,
     pub inspected: BTreeSet<PathBuf>,
+    maps: std::collections::BTreeMap<PathBuf, String>,
     mode: AgentMode,
     edits: Vec<PathBuf>,
 }
@@ -105,9 +141,14 @@ impl Tools {
                 "use exact relative filenames for --allow-edit"
             );
         }
+        let mut ws = Workspace::new(root)?;
+        ws.write_check = Some(fixo_context::check_syntax);
         Ok(Self {
-            ws: Workspace::new(root)?,
+            conversation: None,
+            rules: Rules::default(),
+            ws,
             inspected: BTreeSet::new(),
+            maps: Default::default(),
             mode,
             edits,
         })
@@ -118,7 +159,8 @@ impl Tools {
     }
     pub fn definitions(&self) -> Vec<Value> {
         TOOLS.iter().filter(|e|self.visible(e)).map(|e|{
- let properties:serde_json::Map<String,Value>=e.fields.iter().map(|k|(k.to_string(),json!({"type":"string"}))).collect();
+ let mut properties:serde_json::Map<String,Value>=e.fields.iter().map(|k|(k.to_string(),json!({"type":"string"}))).collect();
+ for (k,t) in optional(e.name){properties.insert(k.to_string(),json!({"type":t}));}
  json!({"type":"function","function":{"name":e.name,"description":e.about,"parameters":{"type":"object","properties":properties,"required":e.fields,"additionalProperties":false}}})
  }).collect()
     }
@@ -128,42 +170,96 @@ impl Tools {
             .find(|e| e.name == call.name)
             .context("unsupported tool")?;
         ensure!(self.visible(e), PolicyError::Mode(self.mode));
+        self.ws.warning = None;
+        self.rules.authorize(call)?;
         let a = &call.args;
+        let obj = a.as_object().context("object expected")?;
         ensure!(
-            a.as_object().is_some_and(|obj| obj.len() == e.fields.len())
-                && e.fields.iter().all(|key| a[*key].is_string()),
-            "invalid tool arguments"
+            e.fields.iter().all(|key| a[*key].is_string()),
+            "missing tool argument"
         );
+        for (k, v) in obj {
+            if e.fields.contains(&k.as_str()) {
+                continue;
+            }
+            let valid = optional(e.name).iter().any(|(key, t)| {
+                *key == k
+                    && match *t {
+                        "boolean" => v.is_boolean(),
+                        "integer" => v.is_u64(),
+                        _ => v.is_string(),
+                    }
+            });
+            ensure!(valid, "invalid tool argument {k}");
+        }
         let arg = |k: &str| a[k].as_str().unwrap_or_default();
-        let path = Path::new(arg("path"));
+        let path = Path::new(a["path"].as_str().unwrap_or("."));
+        if e.name == "rename_file" {
+            let (from, to) = (Path::new(arg("from")), Path::new(arg("to")));
+            ensure!(
+                [from, to]
+                    .iter()
+                    .all(|path| self.edits.iter().any(|p| p == path)),
+                PolicyError::Approval
+            );
+            self.ws.rename(from, to)?;
+            return Ok("ok".into());
+        }
+        if e.name == "apply_patch" {
+            self.ws
+                .apply_diff(arg("patch"), &self.edits, a["path"].as_str())?;
+            return Ok(self.receipt());
+        }
         if e.writes {
             ensure!(self.edits.iter().any(|p| p == path), PolicyError::Approval);
         }
         match e.name {
             "read_file" => {
+                let text = self.ws.inspect(path)?;
+                if (text.len() > 15 * 1024 || text.lines().count() > 350)
+                    && self.maps.get(path) != Some(&fixo_workspace::digest(text.as_bytes()))
+                {
+                    return Ok("[Context-Budget Guard] Call extract_symbols or extract_imports before reading this large file.".into());
+                }
+                if let Some((model, current, limit)) = &self.conversation
+                    && text.len() + current > *limit
+                    && fixo_context::tokens::count(model, &text) + current > *limit
+                {
+                    return Ok("[Context-Budget Guard] This file exceeds the remaining context. Use extract_symbols, extract_imports or search_code.".into());
+                }
                 let text = self.ws.read(path)?;
                 self.inspected.insert(path.into());
                 return Ok(text);
             }
             "list_dir" => return Ok(serde_json::to_string(&self.ws.list(path)?)?),
             "extract_symbols" | "extract_imports" => {
-                let content = self.ws.read(path)?;
-                return Ok(
-                    fixo_context::outline(path, &content, e.name == "extract_imports")?.join("\n"),
-                );
+                self.rules.check("read_file", arg("path"))?;
+                let content = self.ws.inspect(path)?;
+                let outline = fixo_context::outline(path, &content, e.name == "extract_imports")?;
+                self.maps
+                    .insert(path.into(), fixo_workspace::digest(content.as_bytes()));
+                return Ok(outline.join("\n"));
             }
-            "glob_files" => return search(self.ws.root(), None, Some(arg("pattern"))),
-            "search_code" => return search(self.ws.root(), Some(arg("query")), None),
+            "glob_files" | "search_code" => return search::find(&self.ws, &self.rules, a),
+            "delete_file" => self.ws.delete(path)?,
             "write_file" => self.ws.write(path, arg("content"))?,
-            "str_replace" => self
-                .ws
-                .replace(path, arg("oldString"), arg("newString"), false)?,
+            "str_replace" => {
+                let old = arg("oldString");
+                let new = arg("newString");
+                if a["expectUnique"] == false && a["replaceAll"] != true {
+                    let s = self.ws.current(path)?;
+                    ensure!(!old.is_empty() && s.contains(old), "target missing");
+                    self.ws.write(path, &s.replacen(old, new, 1))?;
+                } else {
+                    self.ws.replace(path, old, new, a["replaceAll"] == true)?;
+                }
+            }
             "insert_after" => {
                 let anchor = arg("anchor");
                 self.ws
                     .replace(path, anchor, &format!("{anchor}{}", arg("content")), false)?
             }
-            "apply_patch" => self.ws.patch(path, arg("patch"))?,
+
             "replace_range" => {
                 ensure!(self.inspected.contains(path), "read before editing");
                 let start: usize = arg("startLine").parse()?;
@@ -184,70 +280,120 @@ impl Tools {
             }
             _ => bail!("unknown tool"),
         }
-        Ok("ok".into())
+        Ok(self.receipt())
     }
-}
-fn search(root: &Path, needle: Option<&str>, glob: Option<&str>) -> Result<String> {
-    let mut builder = ignore::WalkBuilder::new(root);
-    if let Some(pattern) = glob {
-        ensure!(!pattern.starts_with('!'), "negative glob not supported");
-        let mut globs = ignore::overrides::OverrideBuilder::new(root);
-        globs.add(pattern)?;
-        builder.overrides(globs.build()?);
-    }
-    builder
-        .require_git(false)
-        .max_filesize(Some(500_000))
-        .follow_links(false)
-        .sort_by_file_path(|a, b| a.cmp(b));
-    let mut hits = Vec::new();
-    let mut remaining = 16_000_000usize;
-    for item in builder.build().take(25_000).flatten() {
-        let path = item.path();
-        let rel = path.strip_prefix(root)?;
-        if !allowed(rel) || !item.file_type().is_some_and(|t| t.is_file()) {
-            continue;
-        }
-        if let Some(q) = needle {
-            ensure!(!q.trim().is_empty(), "empty search");
-            if !path.canonicalize()?.starts_with(root) {
-                continue;
-            }
-            let len = item.metadata()?.len() as usize;
-            if len > remaining {
-                hits.push("search budget reached".into());
-                break;
-            }
-            remaining -= len;
-            let Ok(text) = fs::read_to_string(path) else {
-                continue;
-            };
-            for (n, line) in text
-                .lines()
-                .enumerate()
-                .filter(|(_, line)| line.contains(q))
-                .take(100 - hits.len())
-            {
-                hits.push(format!(
-                    "{}:{}: {}",
-                    rel.display(),
-                    n + 1,
-                    line.chars().take(200).collect::<String>()
-                ));
-            }
+    fn receipt(&mut self) -> String {
+        if let Some(w) = self.ws.warning.take() {
+            format!("Written with syntax warning: {w}")
         } else {
-            hits.push(rel.display().to_string())
-        }
-        if hits.len() >= 100 {
-            break;
+            "ok".into()
         }
     }
-    Ok(hits.join("\n"))
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    fn call(name: &str, args: Value) -> ToolCall {
+        ToolCall {
+            id: "1".into(),
+            name: name.into(),
+            args,
+        }
+    }
+    #[test]
+    fn large_file_guard_requires_fresh_map_then_read() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let path = root.join("source.rs");
+        let mut tools = Tools::new(root, AgentMode::Build, vec!["source.rs".into()])?;
+        let args = json!({"path":"source.rs"});
+        let read = call("read_file", args.clone());
+        let outline = call("extract_symbols", args.clone());
+        for large in ["fn a(){}\n".repeat(351), " ".repeat(15 * 1024 + 1)] {
+            fs::write(&path, &large)?;
+            assert!(tools.execute(&read)?.contains("Context-Budget Guard"));
+            tools.execute(&outline)?;
+            assert!(tools.execute(&call("delete_file", args.clone())).is_err());
+            assert_eq!(tools.execute(&read)?, large);
+        }
+        Ok(())
+    }
+    #[test]
+    fn edits_with_legacy_arguments_and_grants() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut t = Tools::new(dir.path(), AgentMode::Build, vec!["a".into(), "b".into()])?;
+        fs::write(dir.path().join("a"), "x x\n")?;
+        t.execute(&call("read_file", json!({"path":"a"})))?;
+        let mut args = json!({"path":"a","oldString":"x","newString":"y"});
+        assert!(t.execute(&call("str_replace", args.clone())).is_err());
+        args["replaceAll"] = json!(true);
+        t.execute(&call("str_replace", args))?;
+        let patch = "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-y y\n+ok\n";
+        t.execute(&call("apply_patch", json!({"patch":patch})))?;
+        assert!(
+            t.execute(&call("rename_file", json!({"from":"a","to":"c"})))
+                .is_err()
+        );
+        t.execute(&call("rename_file", json!({"from":"a","to":"b"})))?;
+        assert_eq!(fs::read_to_string(dir.path().join("b"))?, "ok\n");
+        t.execute(&call("delete_file", json!({"path":"b"})))?;
+        t.ws.undo()?;
+        assert_eq!(fs::read_to_string(dir.path().join("a"))?, "x x\n");
+        Ok(())
+    }
+    #[test]
+    fn preflight_can_block_before_writing_or_report_warnings() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let path = root.join("a.ts");
+        fs::write(&path, "const x = 2;")?;
+        let mut tools = Tools::new(root, AgentMode::Build, vec!["a.ts".into()])?;
+        let read = call("read_file", json!({"path":"a.ts"}));
+        tools.conversation = Some(("test".into(), 1023, 1024));
+        assert!(tools.execute(&read)?.contains("Budget Guard"));
+        tools.conversation = None;
+        tools.execute(&read)?;
+        let invalid = call(
+            "write_file",
+            json!({"path":"a.ts","content":"function f(){"}),
+        );
+        tools.ws.block_invalid = true;
+        assert!(tools.execute(&invalid).is_err());
+        assert!(tools.ws.changes.is_empty());
+        assert_eq!(fs::read_to_string(&path)?, "const x = 2;");
+        tools.ws.block_invalid = false;
+        assert!(tools.execute(&invalid)?.contains("syntax warning"));
+        assert_eq!(fs::read_to_string(path)?, "function f(){");
+        Ok(())
+    }
+    #[test]
+    fn line_edits_are_bounded_and_undoable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let p = dir.path().join("file");
+        fs::write(&p, "one\ntwo\nthree\n")?;
+        let mut t = Tools::new(dir.path(), AgentMode::Build, vec!["file".into()])?;
+        let range = |start: &str, end: &str| {
+            call(
+                "replace_range",
+                json!({"path":"file","startLine":start,"endLine":end,"content":"edited"}),
+            )
+        };
+        assert!(t.execute(&range("2", "2")).is_err());
+        t.execute(&call("read_file", json!({"path":"file"})))?;
+        for (s, e) in [("0", "1"), ("1", "4"), ("2", "1"), ("x", "1")] {
+            assert!(t.execute(&range(s, e)).is_err())
+        }
+        t.execute(&range("2", "2"))?;
+        t.execute(&call(
+            "insert_after",
+            json!({"path":"file","anchor":"one","content":"!"}),
+        ))?;
+        assert_eq!(fs::read_to_string(&p)?, "one!\nedited\nthree\n");
+        t.ws.undo()?;
+        assert_eq!(fs::read_to_string(p)?, "one\ntwo\nthree\n");
+        Ok(())
+    }
     #[test]
     fn dispatch_rechecks_mode_and_exact_grants() -> Result<()> {
         let dir = tempfile::tempdir()?;

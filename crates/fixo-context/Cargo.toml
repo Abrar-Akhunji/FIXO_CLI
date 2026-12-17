@@ -13,6 +13,7 @@ workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+tiktoken-rs = "0.12.1"
 fixo-core.workspace = true
 anyhow.workspace = true
 ignore.workspace = true

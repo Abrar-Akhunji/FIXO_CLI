@@ -40,7 +40,7 @@ impl Store {
         ensure!(!dbpath.is_symlink(), "unexpected database link");
         let db = Connection::open(dbpath)?;
         let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        ensure!(version <= 1, "state schema newer than this binary");
+        ensure!(version <= 3, "state schema newer than this binary");
         db.execute_batch("BEGIN IMMEDIATE;
  CREATE TABLE IF NOT EXISTS migrations(name TEXT PRIMARY KEY, state TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS legacy_data(workspace TEXT,kind TEXT,body TEXT NOT NULL,PRIMARY KEY(workspace,kind));
@@ -49,18 +49,54 @@ impl Store {
  CREATE INDEX IF NOT EXISTS session_workspace ON sessions(workspace,updated);
  CREATE TABLE IF NOT EXISTS plans(workspace TEXT PRIMARY KEY, revision INTEGER NOT NULL, content TEXT NOT NULL, files TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS changes(id TEXT PRIMARY KEY,workspace TEXT NOT NULL,body TEXT NOT NULL);
- PRAGMA user_version=1; COMMIT;")?;
+ CREATE TABLE IF NOT EXISTS todos(workspace TEXT PRIMARY KEY,body TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS forgotten(workspace TEXT PRIMARY KEY);
+ CREATE TABLE IF NOT EXISTS labels(id TEXT PRIMARY KEY,label TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS preferences(name TEXT PRIMARY KEY, value TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS metrics(id INTEGER PRIMARY KEY, happened INTEGER DEFAULT (unixepoch()),outcome TEXT NOT NULL, calls INTEGER NOT NULL, checks INTEGER NOT NULL);
+ PRAGMA user_version=3; COMMIT;")?;
         Ok(Self { db })
     }
-    pub fn save(
+    pub fn preference(&self, name: &str) -> Result<Value> {
+        use rusqlite::OptionalExtension;
+        let raw: Option<String> = self
+            .db
+            .query_row("SELECT value FROM preferences WHERE name=?", [name], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(if let Some(s) = raw {
+            serde_json::from_str(&s)?
+        } else {
+            Value::Null
+        })
+    }
+    pub fn set_preference(&self, name: &str, value: &Value) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO preferences VALUES(?,?)",
+            params![name, value.to_string()],
+        )?;
+        Ok(())
+    }
+    pub fn metric_count(&self) -> Result<u64> {
+        Ok(self
+            .db
+            .query_row("SELECT count(*) FROM metrics", [], |r| r.get(0))?)
+    }
+    pub fn begin_run(
         &self,
         cwd: &Path,
         id: &str,
         parent: Option<&str>,
         model: &str,
         history: &[Message],
-        result: &RunResult,
     ) -> Result<()> {
+        let mut interrupted = RunResult::new(
+            fixo_core::TaskOutcome::Failed,
+            "Run did not reach completion. Check the workspace before resuming.",
+        );
+        interrupted.reason = Some("unfinished run".into());
+        interrupted.session_id = Some(id.into());
         self.db.execute(
             "INSERT INTO sessions(id,workspace,parent,model,history,outcome) VALUES(?,?,?,?,?,?)",
             params![
@@ -69,9 +105,41 @@ impl Store {
                 parent,
                 model,
                 serde_json::to_string(history)?,
-                serde_json::to_string(result)?
+                serde_json::to_string(&interrupted)?
             ],
         )?;
+        Ok(())
+    }
+    pub fn checkpoint(&self, cwd: &Path, id: &str, history: &[Message]) -> Result<()> {
+        let changed=self.db.execute("UPDATE sessions SET history=?,updated=unixepoch() WHERE workspace=? AND id=? AND original IS NULL AND json_extract(outcome,'$.reason')='unfinished run'",params![serde_json::to_string(history)?,workspace(cwd)?,id])?;
+        ensure!(changed == 1, "run journal not writable");
+        Ok(())
+    }
+    pub fn finish(
+        &self,
+        cwd: &Path,
+        id: &str,
+        history: &[Message],
+        result: &RunResult,
+    ) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        let changed=tx.execute("UPDATE sessions SET history=?,outcome=?,updated=unixepoch() WHERE workspace=? AND id=? AND original IS NULL AND json_extract(outcome,'$.reason')='unfinished run'",params![serde_json::to_string(history)?,serde_json::to_string(result)?,workspace(cwd)?,id])?;
+        ensure!(changed == 1, "run journal already closed");
+        if self.preference("telemetry")? == true {
+            tx.execute(
+                "INSERT INTO metrics(outcome,calls,checks) VALUES(?,?,?)",
+                params![
+                    serde_json::to_string(&result.outcome)?,
+                    result.usage.requests,
+                    result.checks.len()
+                ],
+            )?;
+            tx.execute(
+                "DELETE FROM metrics WHERE id<=(SELECT max(id)-1000 FROM metrics)",
+                [],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
     pub fn save_changes(&self, cwd: &Path, id: &str, changes: &Value) -> Result<()> {
@@ -114,13 +182,101 @@ impl Store {
             .query_map([workspace(cwd)?], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<String>>>()?)
     }
-    pub fn save_plan(&self, cwd: &Path, content: &str, files: &[PathBuf]) -> Result<i64> {
+    pub fn sessions(&self, cwd: &Path) -> Result<Vec<Value>> {
+        let mut stmt=self.db.prepare("SELECT s.id,s.parent,s.model,s.updated,l.label,json_extract(s.outcome,'$.outcome') FROM sessions s LEFT JOIN labels l ON l.id=s.id WHERE workspace=? ORDER BY updated DESC,s.rowid DESC LIMIT 100")?;
+        let rows=stmt.query_map([workspace(cwd)?],|r|Ok(json!({"id":r.get::<_,String>(0)?,"parent":r.get::<_,Option<String>>(1)?,"model":r.get::<_,Option<String>>(2)?,"updated":r.get::<_,i64>(3)?,"label":r.get::<_,Option<String>>(4)?,"outcome":r.get::<_,Option<String>>(5)?})))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+    pub fn report(&self, cwd: &Path, prefix: &str) -> Result<RunResult> {
+        let (id, _) = self.session(cwd, prefix)?;
+        let text: Option<String> = self.db.query_row(
+            "SELECT outcome FROM sessions WHERE id=? AND workspace=?",
+            params![id, workspace(cwd)?],
+            |r| r.get(0),
+        )?;
+        Ok(serde_json::from_str(
+            &text.context("this snapshot has no run report")?,
+        )?)
+    }
+    pub fn label(&self, cwd: &Path, prefix: &str, label: &str) -> Result<()> {
+        ensure!(
+            !label.trim().is_empty() && label.len() <= 160,
+            "supply a label up to 160 bytes"
+        );
+        let (id, _) = self.session(cwd, prefix)?;
+        self.db.execute(
+            "INSERT OR REPLACE INTO labels VALUES(?,?)",
+            params![id, label.trim()],
+        )?;
+        Ok(())
+    }
+    pub fn snapshot(
+        &self,
+        cwd: &Path,
+        prefix: &str,
+        turns: Option<usize>,
+        label: &str,
+    ) -> Result<String> {
+        let (parent, mut history) = self.session(cwd, prefix)?;
+        if let Some(n) = turns {
+            ensure!(n > 0, "specify a positive turn number");
+            let end = history
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| matches!(m, Message::User { .. }))
+                .nth(n)
+                .context("no later turns to drop")?
+                .0;
+            history.truncate(end);
+        }
+        self.fork(cwd, &parent, &history, label)
+    }
+    pub fn fork(
+        &self,
+        cwd: &Path,
+        parent: &str,
+        history: &[Message],
+        label: &str,
+    ) -> Result<String> {
+        ensure!(label.len() <= 160, "label too long");
+        let tx = self.db.unchecked_transaction()?;
+        let id = new_id();
+        let count=tx.execute("INSERT INTO sessions(id,workspace,parent,model,history) SELECT ?,workspace,id,model,? FROM sessions WHERE id=? AND workspace=?",params![id,serde_json::to_string(history)?,parent,workspace(cwd)?])?;
+        ensure!(count == 1, "unknown parent");
+        if !label.trim().is_empty() {
+            tx.execute("INSERT INTO labels VALUES(?,?)", params![id, label.trim()])?;
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+    pub fn save_plan(
+        &self,
+        cwd: &Path,
+        content: &str,
+        files: &std::collections::BTreeMap<PathBuf, String>,
+    ) -> Result<i64> {
         ensure!(
             !files.is_empty() && !content.trim().is_empty(),
             "source inspection required"
         );
-        let n=self.db.query_row("INSERT INTO plans VALUES(?,1,?,?) ON CONFLICT(workspace) DO UPDATE SET revision=revision+1,content=excluded.content,files=excluded.files RETURNING revision",params![workspace(cwd)?,content,serde_json::to_string(files)?],|r|r.get(0))?;
+        let tx = self.db.unchecked_transaction()?;
+        let n=tx.query_row("INSERT INTO plans VALUES(?,1,?,?) ON CONFLICT(workspace) DO UPDATE SET revision=revision+1,content=excluded.content,files=excluded.files RETURNING revision",params![workspace(cwd)?,content,serde_json::to_string(files)?],|r|r.get(0))?;
+        self.plan_todos(cwd, content, n)?;
+        tx.commit()?;
         Ok(n)
+    }
+    pub fn plan_inputs(
+        &self,
+        cwd: &Path,
+        revision: i64,
+    ) -> Result<std::collections::BTreeMap<PathBuf, String>> {
+        let s: String = self.db.query_row(
+            "SELECT files FROM plans WHERE workspace=? AND revision=?",
+            params![workspace(cwd)?, revision],
+            |r| r.get(0),
+        )?;
+        serde_json::from_str(&s)
+            .context("plan has no inspection hashes, regenerate it before execution")
     }
     pub fn plan(&self, cwd: &Path) -> Result<(i64, String)> {
         Ok(self.db.query_row(
@@ -149,6 +305,10 @@ impl Store {
     }
     pub fn rollback(&self) -> Result<usize> {
         let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM labels WHERE id IN (SELECT id FROM sessions WHERE original IS NOT NULL)",
+            [],
+        )?;
         let count = tx.execute("DELETE FROM sessions WHERE original IS NOT NULL", [])?
             + tx.execute("DELETE FROM legacy_data", [])?;
         tx.execute(
@@ -278,7 +438,7 @@ fn discover(home: &Path) -> Result<Vec<Legacy>> {
                 Some("assistant") => messages.push(Message::Assistant {
                     reply: Reply {
                         text,
-                        calls: vec![],
+                        ..Reply::default()
                     },
                 }),
                 _ => {} // Archive tool/system content but never replay old instructions or actions.
@@ -385,4 +545,41 @@ mod tests {
         );
         Ok(())
     }
+}
+#[cfg(test)]
+#[test]
+fn interrupted_session_keeps_last_complete_group() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let id = new_id();
+    let mut messages = vec![Message::User {
+        text: "start".into(),
+    }];
+    {
+        let db = Store::open(root)?;
+        db.begin_run(root, &id, None, "model", &messages)?;
+        messages.push(Message::Assistant {
+            reply: Reply {
+                text: "working".into(),
+                ..Default::default()
+            },
+        });
+        db.checkpoint(root, &id, &messages)?;
+        db.save_changes(
+            root,
+            &id,
+            &json!({"src":{"before":"before","after_hash":"after"}}),
+        )?;
+    }
+    let db = Store::open(root)?;
+    assert_eq!(db.session(root, &id)?.1.len(), 2);
+    assert_eq!(db.report(root, &id)?.exit_code(), 1);
+    assert_eq!(db.changes(root, &id)?["src"]["before"], "before");
+    assert!(db.checkpoint(&root.join("v2"), &id, &messages).is_err());
+    let result = RunResult::new(fixo_core::TaskOutcome::Cancelled, "cancelled");
+    db.finish(root, &id, &messages, &result)?;
+    assert!(db.checkpoint(root, &id, &messages).is_err());
+    assert!(db.finish(root, &id, &messages, &result).is_err());
+    assert_eq!(db.report(root, &id)?.exit_code(), 130);
+    Ok(())
 }

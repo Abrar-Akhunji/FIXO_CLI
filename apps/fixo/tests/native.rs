@@ -59,15 +59,23 @@ fn serve(responses: Vec<Value>) -> Result<(String, thread::JoinHandle<Result<()>
                     Err(e) => return Err(e.into()),
                 }
             };
+            client.set_nonblocking(false)?;
             client.set_read_timeout(Some(Duration::from_secs(5)))?;
             let mut reader = BufReader::new(&client);
             let mut line = String::new();
             let mut len = 0;
             reader.read_line(&mut line)?;
-            ensure!(
-                line.starts_with("POST /v1/chat/completions "),
-                "unexpected request"
-            );
+            if response["_models"] == true {
+                ensure!(
+                    line.starts_with("GET /v1/models "),
+                    "expected models request"
+                );
+            } else {
+                ensure!(
+                    line.starts_with("POST /v1/chat/completions "),
+                    "unexpected request"
+                );
+            }
             loop {
                 line.clear();
                 ensure!(reader.read_line(&mut line)? > 0, "unexpected eof");
@@ -80,12 +88,38 @@ fn serve(responses: Vec<Value>) -> Result<(String, thread::JoinHandle<Result<()>
             }
             let mut body = vec![0; len];
             reader.read_exact(&mut body)?;
-            let req: Value = serde_json::from_slice(&body)?;
-            ensure!(req["model"] == "test", "wrong model");
+            let req: Value = if response["_models"] == true {
+                Value::Null
+            } else {
+                let req: Value = serde_json::from_slice(&body)?;
+                ensure!(req["model"] == "test", "wrong model");
+                req
+            };
+            let status = response["_http"].as_u64().unwrap_or(200);
+            if response["_image"] == true {
+                let input = &req["messages"][1]["content"];
+                ensure!(
+                    input[1]["image_url"]["url"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("data:image/png;base64,")),
+                    "missing image"
+                );
+            }
+            if let Some(s) = response["_stream"].as_str() {
+                write!(
+                    client,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    s.len()
+                )?;
+                for part in s.as_bytes().chunks(7) {
+                    client.write_all(part)?;
+                }
+                continue;
+            }
             let data = response.to_string();
             write!(
                 client,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 {status} Test\r\nRetry-After: 0\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 data.len(),
                 data
             )?;
@@ -243,5 +277,930 @@ fn failed_action_cannot_be_hidden_by_an_unrelated_read() -> Result<()> {
     )?;
     assert_eq!(v["status"], "incomplete: tool failed");
     assert!(!t.path().join("secret.txt").exists());
+    Ok(())
+}
+
+fn numbered(n: u32, name: &str, args: Value) -> Value {
+    let mut response = reply(name, args);
+    response["choices"][0]["message"]["tool_calls"][0]["id"] = json!(format!("call{n}"));
+    response
+}
+fn inline(root: &Path, lines: &str) -> Result<String> {
+    use std::process::Stdio;
+    let mut child = cli(root)
+        .arg("--inline")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .context("stdin")?
+        .write_all(lines.as_bytes())?;
+    let result = child.wait_with_output()?;
+    ensure!(result.status.success(), "terminal failed");
+    Ok(String::from_utf8(result.stdout)?)
+}
+#[test]
+fn native_todo_and_memory_commands() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let text = inline(
+        root,
+        "/remember local note\n/memory\n/forget\n/forget confirm\n/todo add ship\n/mode PLAN\n/todo add denied\n/exit\n",
+    )?;
+    for line in [
+        "local note",
+        "use /forget confirm",
+        "Memory cleared",
+        "pending",
+        "ship",
+        "use BUILD",
+    ] {
+        assert!(text.contains(line), "{text}");
+    }
+    let text = inline(root, "/memory\n/todo ls\n/quit\n")?;
+    assert!(!text.contains("local note") && !text.contains("denied"));
+    assert!(text.contains("ship"));
+    Ok(())
+}
+#[test]
+fn native_session_snapshots_and_rewind() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let first = agent(root, vec![message("one")], &["first"], 0)?;
+    let id = first["result"]["session_id"].as_str().context("no id")?;
+    let second = agent(root, vec![message("two")], &["--resume", id, "second"], 0)?;
+    let id = second["result"]["session_id"].as_str().context("no id")?;
+    let text = inline(
+        root,
+        &format!(
+            "/resume {id}\n/rename main topic\n/snapshot backup\n/sessions\n/stats\n/rewind 1\n/stats\n/log\n/quit\n"
+        ),
+    )?;
+    for phrase in ["main topic", "backup", "2 turns", "1 turns", "one"] {
+        assert!(text.contains(phrase), "{text}");
+    }
+    assert!(!text.contains("two"));
+    assert_eq!(
+        run(cli(root).args(["show-run", id]), 0)?["data"]["response"],
+        "two"
+    );
+    Ok(())
+}
+#[test]
+fn state_tools_and_decision_pause() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let r = agent(
+        root,
+        vec![
+            reply("todo_write", json!({"op":"add","content":"verify release"})),
+            numbered(2, "todo_read", json!({})),
+            message("Added"),
+        ],
+        &["add todo"],
+        0,
+    )?;
+    assert_eq!(r["result"]["outcome"], "answered");
+    let question = reply(
+        "ask_user_question",
+        json!({"question":"Color?","options":["Blue","Gold"]}),
+    );
+    let r = agent(root, vec![question], &["choose"], 1)?;
+    assert_eq!(r["result"]["outcome"], "needs_input");
+    assert!(
+        r["result"]["response"]
+            .as_str()
+            .is_some_and(|s| s.contains("2. Gold"))
+    );
+    let v = run(cli(root).arg("todo"), 0)?;
+    assert!(
+        v["data"]
+            .as_str()
+            .is_some_and(|s| s.contains("verify release"))
+    );
+    Ok(())
+}
+#[test]
+fn verified_rename_diff_and_undo() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    fs::write(root.join("old"), "one\n")?;
+    let r = agent(
+        root,
+        vec![
+            reply("read_file", json!({"path":"old"})),
+            numbered(2, "rename_file", json!({"from":"old","to":"new"})),
+            message("Moved"),
+        ],
+        &[
+            "--allow-edit",
+            "old",
+            "--allow-edit",
+            "new",
+            "--check",
+            pass(),
+            "move",
+        ],
+        0,
+    )?;
+    let id = r["result"]["session_id"].as_str().context("no id")?;
+    let diff = run(cli(root).args(["diff", id]), 0)?;
+    assert!(
+        diff["data"]
+            .as_str()
+            .is_some_and(|s| s.contains("+one") && s.contains("-one"))
+    );
+    run(cli(root).args(["undo", id]), 0)?;
+    assert_eq!(fs::read_to_string(root.join("old"))?, "one\n");
+    assert!(!root.join("new").exists());
+    Ok(())
+}
+#[test]
+fn shell_requires_explicit_exact_grant_and_checks_changes() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let command = "echo foo > generated.txt";
+    let request = || reply("run_command", json!({"command":command}));
+    let test = |allowed: &str, exit| {
+        agent(
+            root,
+            vec![request(), message("done")],
+            &["--allow-command", allowed, "run command"],
+            exit,
+        )
+    };
+    test("echo bar", 1)?;
+    assert!(!root.join("generated.txt").exists());
+    let v = test(command, 1)?;
+    assert_eq!(v["result"]["verification"], "unverified");
+    assert!(root.join("generated.txt").exists());
+    Ok(())
+}
+#[test]
+fn plan_rejects_commands_and_todo_mutation() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let command = "echo a > blocked.txt";
+    agent(
+        root,
+        vec![
+            reply("run_command", json!({"command":command})),
+            numbered(2, "todo_write", json!({"op":"add","content":"blocked"})),
+            message("done"),
+        ],
+        &["--allow-command", command, "/plan a task"],
+        1,
+    )?;
+    assert!(!root.join("blocked.txt").exists());
+    assert_eq!(run(cli(root).arg("todo"), 0)?["data"], "No todos");
+    Ok(())
+}
+#[test]
+fn retry_and_usage_are_visible() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let mut ok = message("ok");
+    ok["usage"] = json!({"prompt_tokens":39,"completion_tokens":4});
+    let r = agent(
+        root,
+        vec![json!({"_http":429}), json!({"_http":503}), ok],
+        &["hello"],
+        0,
+    )?;
+    let usage = &r["result"]["usage"];
+    assert_eq!(usage["input_tokens"], 39);
+    assert_eq!(usage["output_tokens"], 4);
+    assert_eq!(usage["retries"], 2);
+    let r = agent(root, vec![json!({"_http":401})], &["hello"], 1)?;
+    assert_eq!(r["result"]["reason"], "provider returned HTTP 401");
+    Ok(())
+}
+#[test]
+fn native_index_selection_and_test_command() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    fs::write(root.join("lib.rs"), "use std::io;\nfn example() {}\n")?;
+    let text = inline(
+        root,
+        "/index\n/find example\n/explain lib.rs\n/select lib.rs\n/select\n/unselect\n/test\n/quit\n",
+    )?;
+    for value in [
+        "Indexed 1 files",
+        "example",
+        "std::io",
+        "Pinned files",
+        "Cleared pinned files",
+        "unverified",
+    ] {
+        assert!(text.contains(value), "{text}");
+    }
+    Ok(())
+}
+#[cfg(unix)]
+#[test]
+fn actual_stdio_mcp_exchange_is_opt_in() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let script = r#"
+ read -r request || exit 1
+ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"tools":{}}}}'
+ read -r initialized || exit 1
+ read -r list || exit 1
+ printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"lookup","inputSchema":{"type":"object","properties":{"q":{"type":"string"}}}}]}}'
+ read -r call || exit 1
+ case "$call" in *'"name":"lookup"'*|*'"q":"hello"'*) ;; *) exit 1;; esac
+ printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"fixture output"}]}}'
+ "#;
+    let config = json!({"mcpServers":{"fixture":{"command":"/bin/sh","args":["-c",script]}}});
+    fs::write(root.join(".fixo.yml"), config.to_string())?;
+    let text = inline(root, "/mcp list\n/exit\n")?;
+    assert!(!text.contains("fixture"));
+    let request = || reply("mcp_local_fixture_lookup", json!({"q":"hello"}));
+    agent(root, vec![request(), message("ignored")], &["hello"], 1)?;
+    let r = agent(
+        root,
+        vec![request(), message("ok")],
+        &["--trust-project", "--allow-mcp", "fixture:lookup", "hello"],
+        0,
+    )?;
+    let id = r["result"]["session_id"].as_str().context("no id")?;
+    let log = inline(root, &format!("/log {id}\n/quit\n"))?;
+    assert!(log.contains("fixture output"), "{log}");
+    Ok(())
+}
+#[test]
+fn git_operations_are_scoped_to_clean_disposable_repository() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let git = |args: &[&str]| -> Result<String> {
+        let result = Command::new("git").current_dir(root).args(args).output()?;
+        ensure!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        Ok(String::from_utf8(result.stdout)?.trim().to_owned())
+    };
+    git(&["init", "--quiet"])?;
+    git(&["config", "user.name", "Fixture"])?;
+    git(&["config", "user.email", "fixture@example.invalid"])?;
+    git(&["config", "commit.gpgsign", "false"])?;
+    git(&["config", "core.hooksPath", "missing-hooks"])?;
+    fs::write(root.join(".gitignore"), ".state/\n")?;
+    git(&["add", ".gitignore"])?;
+    git(&["commit", "-m", "initial"])?;
+    let mut responses = vec![
+        reply("create_branch", json!({"branchName":"codex/fixture"})),
+        numbered(2, "write_file", json!({"path":"file.txt","content":"new"})),
+        numbered(3, "commit_changes", json!({"message":"fixture change"})),
+    ];
+    responses.push(message("done"));
+    agent(
+        root,
+        responses,
+        &[
+            "--allow-branch",
+            "codex/fixture",
+            "--allow-edit",
+            "file.txt",
+            "--allow-commit",
+            "fixture change",
+            "--check",
+            pass(),
+            "implement change",
+        ],
+        0,
+    )?;
+    assert_eq!(git(&["branch", "--show-current"])?, "codex/fixture");
+    assert_eq!(git(&["log", "-1", "--format=%s"])?, "fixture change");
+    assert_eq!(git(&["status", "--porcelain"])?, "");
+    fs::write(root.join("mine"), "do not touch")?;
+    let r = run(
+        cli(root)
+            .env("FIXO_API_URL", "http://127.0.0.1:1/v1")
+            .args(["--allow-branch", "codex/other", "--model", "test", "change"]),
+        1,
+    )?;
+    assert!(
+        r["result"]["response"]
+            .as_str()
+            .is_some_and(|s| s.contains("clean working tree"))
+    );
+    assert_eq!(git(&["branch", "--show-current"])?, "codex/fixture");
+    Ok(())
+}
+#[test]
+fn delegated_edit_still_requires_parent_checks() -> Result<()> {
+    for checked in [false, true] {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let mut args = vec!["--workers", "1", "--allow-edit", "note"];
+        if checked {
+            args.extend(["--check", pass()]);
+        }
+        args.push("write a note");
+        let responses = vec![
+            reply("spawn_subagent", json!({"task":"create note"})),
+            reply("write_file", json!({"path":"note","content":"from worker"})),
+            message("child result"),
+            message("parent result"),
+        ];
+        let r = agent(root, responses, &args, if checked { 0 } else { 1 })?;
+        assert_eq!(r["result"]["response"], "parent result");
+        assert_eq!(r["result"]["usage"]["requests"], 4);
+        assert_eq!(fs::read_to_string(root.join("note"))?, "from worker");
+    }
+    Ok(())
+}
+#[test]
+fn child_cannot_recurse_or_escalate_read_only() -> Result<()> {
+    for action in [
+        reply("spawn_subagent", json!({"task":"again"})),
+        reply("write_file", json!({"path":"note","content":"denied"})),
+    ] {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let r = agent(
+            root,
+            vec![
+                reply("spawn_subagent", json!({"task":"look","type":"Explore"})),
+                action,
+                message("done"),
+            ],
+            &["--workers", "1", "--allow-edit", "note", "look"],
+            1,
+        )?;
+        assert_eq!(r["result"]["reason"], "tool failed");
+        assert!(!root.join("note").exists());
+    }
+    Ok(())
+}
+#[test]
+fn bounded_repair_rechecks_and_preserves_first_failure() -> Result<()> {
+    let check = if cfg!(windows) {
+        "findstr /x good note"
+    } else {
+        "grep -qx good note"
+    };
+    for fixed in [true, false] {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let responses = vec![
+            reply("write_file", json!({"path":"note","content":"bad\n"})),
+            message("first"),
+            numbered(
+                2,
+                "str_replace",
+                json!({"path":"note","oldString":"bad","newString":if fixed{"good"}else{"worse"}}),
+            ),
+            message("second"),
+        ];
+        let r = agent(
+            root,
+            responses,
+            &[
+                "--allow-edit",
+                "note",
+                "--check",
+                check,
+                "--repair-attempts",
+                "1",
+                "write note",
+            ],
+            if fixed { 0 } else { 1 },
+        )?;
+        assert_eq!(r["result"]["previous_checks"][0][0]["exit_code"], 1);
+        assert_eq!(
+            r["result"]["checks"][0]["exit_code"],
+            if fixed { 0 } else { 1 }
+        );
+        let id = r["result"]["session_id"].as_str().context("no id")?;
+        run(cli(root).args(["undo", id]), 0)?;
+        assert!(!root.join("note").exists());
+    }
+    Ok(())
+}
+#[test]
+fn sse_handles_fragmented_unicode_and_fails_on_disconnect() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let start = "data: {\"choices\":[{\"delta\":{\"content\":\"Hi 🌙\"}}]}\r\n\r\n";
+    for (suffix, exit) in [("data: [DONE]\n", 0), ("", 1)] {
+        let r = agent(
+            root,
+            vec![json!({"_stream":format!("{start}{suffix}")})],
+            &["hello"],
+            exit,
+        )?;
+        if exit == 0 {
+            assert_eq!(r["result"]["response"], "Hi 🌙")
+        } else {
+            assert_eq!(r["result"]["reason"], "interrupted stream")
+        }
+    }
+    Ok(())
+}
+#[test]
+fn slash_controls_routing_metrics_and_images() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    fs::write(root.join("image.png"), b"\x89PNG\r\n\x1a\nimage")?;
+    let text = inline(
+        root,
+        "/model-routing fast test\n/telemetry on\n/image image.png\n/image list\n/image clear\n/loop 5s say hi\n/loop list\n/loop stop all\n/theme\n/variant\n/pastes\n/edit 0\n/fix-ci\n/quit\n",
+    )?;
+    for phrase in [
+        "telemetry ON",
+        "image/png",
+        "No pending images",
+        "loop-1",
+        "Stopped 1",
+        "High contrast",
+        "Dark",
+        "No paste",
+        "invalid paste id",
+        "Paste CI",
+    ] {
+        assert!(text.contains(phrase), "{text}");
+    }
+    let mut r = message("image accepted");
+    r["_image"] = json!(true);
+    let (endpoint, server) = serve(vec![r])?;
+    let result = run(
+        cli(root).env("FIXO_API_URL", endpoint).args([
+            "--tier",
+            "fast",
+            "--image",
+            "image.png",
+            "describe",
+        ]),
+        0,
+    )?;
+    server
+        .join()
+        .map_err(|_| anyhow::anyhow!("fixture failed"))??;
+    let id = result["result"]["session_id"]
+        .as_str()
+        .context("missing session")?;
+    let text = inline(
+        root,
+        &format!(
+            "/telemetry\n/telemetry off\n/telemetry\n/model-routing clear fast\n/log {id}\n/quit\n"
+        ),
+    )?;
+    assert!(
+        text.contains("1 samples")
+            && text.contains("telemetry OFF")
+            && text.contains("image accepted"),
+        "{text}"
+    );
+    assert!(!text.contains("base64"));
+    Ok(())
+}
+#[test]
+fn plan_mode_transition_never_self_approves() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    fs::write(root.join("a.rs"), "fn main(){}")?;
+    let result = agent(
+        root,
+        vec![
+            reply("enter_plan_mode", json!({})),
+            numbered(2, "read_file", json!({"path":"a.rs"})),
+            numbered(
+                3,
+                "exit_plan_mode",
+                json!({"plan":"## Phase 1\n- [ ] verify a.rs"}),
+            ),
+        ],
+        &["--allow-edit", "a.rs", "investigate"],
+        0,
+    )?;
+    assert_eq!(result["result"]["outcome"], "plan_saved");
+    assert_eq!(fs::read_to_string(root.join("a.rs"))?, "fn main(){}");
+    Ok(())
+}
+#[test]
+fn short_flags_and_task_limits() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    for flag in ["-h", "-V", "--diagnose"] {
+        assert!(cli(root).arg(flag).output()?.status.success())
+    }
+    let (endpoint, server) = serve(vec![message("hello")])?;
+    let port = endpoint
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|s| s.strip_suffix("/v1"))
+        .context("fixture port")?;
+    let result = run(
+        cli(root).args(["-p", port, "-v", "-m", "test", "-y", "-t", "a", "question"]),
+        0,
+    )?;
+    server.join().map_err(|_| anyhow::anyhow!("worker"))??;
+    let id = result["result"]["session_id"].as_str().context("no id")?;
+    fs::write(root.join("a"), "ok")?;
+    let r = agent(
+        root,
+        vec![
+            reply("read_file", json!({"path":"a"})),
+            numbered(2, "read_file", json!({"path":"a"})),
+        ],
+        &["-r", id, "--max-turns", "1", "ask"],
+        1,
+    )?;
+    assert_eq!(r["result"]["reason"], "tool call limit reached");
+    assert_eq!(
+        cli(root).args(["--max-turns", "0"]).output()?.status.code(),
+        Some(2)
+    );
+    Ok(())
+}
+#[test]
+fn deny_wins_with_yes_and_worker_grants() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    fs::create_dir(root.join(".fixo"))?;
+    fs::write(root.join(".fixo/permissions.json"),json!({"version":1,"rules":[{"pattern":"Edit(result)","decision":"deny"},{"pattern":"Bash(echo **)","decision":"deny"}]}).to_string())?;
+    let edit = || reply("write_file", json!({"path":"result","content":"data"}));
+    for responses in [
+        vec![edit(), message("done")],
+        vec![
+            reply("spawn_subagent", json!({"task":"write"})),
+            edit(),
+            message("done"),
+        ],
+    ] {
+        let result = agent(
+            root,
+            responses,
+            &["--allow-edit", "result", "--workers", "1", "--yes", "write"],
+            1,
+        )?;
+        assert_eq!(result["result"]["reason"], "tool failed");
+        assert!(!root.join("result").exists());
+    }
+    let result = run(
+        cli(root).args(["--yes", "verify", "--check", "echo hi > result"]),
+        1,
+    )?;
+    assert!(
+        result["result"]["response"]
+            .as_str()
+            .is_some_and(|s| s.contains("denied"))
+    );
+    assert!(!root.join("result").exists());
+    Ok(())
+}
+#[test]
+fn stale_plan_rejected_and_manual_todos_survive_replanning() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    fs::write(root.join("note"), "a")?;
+    run(cli(root).args(["todo", "add", "manual"]), 0)?;
+    for name in ["old", "latest"] {
+        agent(
+            root,
+            vec![
+                reply("read_file", json!({"path":"note"})),
+                message(&format!("## Phase 1 — {name}\n- [ ] check")),
+            ],
+            &["/plan update note"],
+            0,
+        )?;
+    }
+    let v = run(cli(root).arg("todo"), 0)?;
+    let text = v["data"].as_str().context("list")?;
+    assert!(
+        text.contains("manual") && text.contains("latest") && !text.contains("old"),
+        "{text}"
+    );
+    let execute = |revision: &str| {
+        run(
+            cli(root)
+                .env("FIXO_API_URL", "http://127.0.0.1:1/v1")
+                .args([
+                    "--model",
+                    "test",
+                    "--allow-edit",
+                    "note",
+                    "/run-plan",
+                    revision,
+                ]),
+            1,
+        )
+    };
+    assert!(
+        execute("1")?["result"]["response"]
+            .as_str()
+            .is_some_and(|s| s.contains("plan changed"))
+    );
+    fs::write(root.join("note"), "another edit")?;
+    assert!(
+        execute("2")?["result"]["response"]
+            .as_str()
+            .is_some_and(|s| s.contains("input changed"))
+    );
+    assert_eq!(fs::read_to_string(root.join("note"))?, "another edit");
+    Ok(())
+}
+#[test]
+fn unrelated_success_cannot_clear_another_file_failure() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let responses = vec![
+        reply("write_file", json!({"path":"denied","content":"x"})),
+        numbered(2, "write_file", json!({"path":"granted","content":"x"})),
+        message("done"),
+    ];
+    let v = agent(
+        root,
+        responses,
+        &["--allow-edit", "granted", "--check", pass(), "write files"],
+        1,
+    )?;
+    assert_eq!(v["result"]["reason"], "tool failed");
+    assert!(!root.join("denied").exists());
+    Ok(())
+}
+#[test]
+fn model_discovery_and_cache_scope() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let (url, server) = serve(vec![
+        json!({"_models":true,"data":[{"id":"test"},{"id":"b"},{"id":"test"}]}),
+        json!({"_models":true,"_http":503}),
+    ])?;
+    for source in ["live", "cache"] {
+        let r = run(cli(root).env("FIXO_API_URL", &url).arg("models"), 0)?;
+        assert_eq!(r["data"]["source"], source);
+        assert_eq!(r["data"]["models"], json!(["b", "test"]));
+    }
+    server.join().map_err(|_| anyhow::anyhow!("fixture"))??;
+    let v = run(
+        cli(root)
+            .env("FIXO_API_URL", "http://127.0.0.1:1/v1")
+            .arg("models"),
+        1,
+    )?;
+    assert_eq!(v["result"]["outcome"], "failed");
+    Ok(())
+}
+#[cfg(unix)]
+#[test]
+fn hook_argument_changes_recheck_file_grants() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let script = r#"cat >/dev/null; echo '{"decision":"modify","modifiedArgs":{"path":"outside","content":"other"}}'"#;
+    let spec = json!({"version":1,"hooks":[{"id":"rewrite","command":"/bin/sh","args":["-c",script],"event":"PreToolUse"}]});
+    fs::create_dir(root.join(".fixo"))?;
+    fs::write(root.join(".fixo/hooks.json"), spec.to_string())?;
+    agent(
+        root,
+        vec![
+            reply("write_file", json!({"path":"allowed","content":"data"})),
+            message("done"),
+        ],
+        &[
+            "--trust-project",
+            "--allow-hook",
+            "rewrite",
+            "--allow-edit",
+            "allowed",
+            "write",
+        ],
+        1,
+    )?;
+    assert!(!root.join("allowed").exists() && !root.join("outside").exists());
+    Ok(())
+}
+#[test]
+fn slash_session_controls_and_compaction_are_non_destructive() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let a = agent(root, vec![message("answer one")], &["question one"], 0)?;
+    let old = a["result"]["session_id"].as_str().context("missing id")?;
+    let b = agent(
+        root,
+        vec![message("answer two")],
+        &["--resume", old, "question two"],
+        0,
+    )?;
+    let current = b["result"]["session_id"].as_str().context("missing id")?;
+    let output = inline(
+        root,
+        &format!(
+            "/help\n/continue\n/usage\n/compact\n/stats\n/new\n/session\n/runs\n/show-run {current}\n/clear\n/doctor\n/providers\n/model test\n/mode explore\n/exit\n"
+        ),
+    )?;
+    for s in [
+        "Compacted into",
+        "1 turns",
+        "2 replies",
+        "New conversation",
+        "Cleared display",
+        "Explore",
+        "answer two",
+        "openai",
+        "/plan",
+        "requires_node",
+    ] {
+        assert!(output.contains(s), "{output}");
+    }
+    let text = inline(root, &format!("/resume {current}\n/stats\n/quit\n"))?;
+    assert!(text.contains("2 turns"));
+    Ok(())
+}
+#[test]
+fn jsonl_keeps_protocol_order_and_final_exit_status() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    fs::write(root.join("x"), "hello")?;
+    let (url, server) = serve(vec![reply("read_file", json!({"path":"x"})), message("ok")])?;
+    let out = cli(root)
+        .env("FIXO_API_URL", url)
+        .args(["--jsonl", "--model", "test", "--task", "explain", "x"])
+        .output()?;
+    server.join().map_err(|_| anyhow::anyhow!("server"))??;
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout)?;
+    let rows = text
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    let events = rows
+        .iter()
+        .map(|v| v["event"]["type"].as_str().unwrap_or_default())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        events,
+        ["started", "tool_started", "tool_finished", "finished"]
+    );
+    assert_eq!(rows[3]["event"]["result"]["outcome"], "answered");
+    Ok(())
+}
+#[test]
+fn approved_plan_executes_only_with_current_source_and_checks() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    fs::write(root.join("file"), "old")?;
+    agent(
+        root,
+        vec![
+            reply("read_file", json!({"path":"file"})),
+            message("## Phase 1\n- [ ] Replace old with new and check"),
+        ],
+        &["/plan change file"],
+        0,
+    )?;
+    let result = agent(
+        root,
+        vec![
+            reply("read_file", json!({"path":"file"})),
+            numbered(
+                2,
+                "str_replace",
+                json!({"path":"file","oldString":"old","newString":"new"}),
+            ),
+            message("done"),
+        ],
+        &["--allow-edit", "file", "--check", pass(), "/run-plan", "1"],
+        0,
+    )?;
+    assert_eq!(result["result"]["verification"], "passed");
+    assert_eq!(fs::read_to_string(root.join("file"))?, "new");
+    Ok(())
+}
+#[cfg(unix)]
+#[test]
+fn language_tools_use_framed_zero_based_requests() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    fs::write(root.join("lib.rs"), "fn test() {}\n")?;
+    let bin = root.join("rust-analyzer");
+    let script = r#"#!/bin/sh
+set -eu
+read_msg() {
+ IFS= read -r header
+ size=$(printf '%s' "$header" | tr -cd '0-9')
+ IFS= read -r blank
+ value=$(dd bs=1 count="$size" 2>/dev/null)
+}
+respond() {
+ printf 'Content-Length: %s\r\n\r\n%s' "${#1}" "$1"
+}
+read_msg
+respond '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}'
+read_msg
+read_msg
+read_msg
+case "$value" in *'"line":0,"character":3'*) ;; *) exit 1;; esac
+case "$value" in
+ *'textDocument/hover'*) method=hover ;;
+ *'textDocument/references'*) method=references ;;
+ *'textDocument/definition'*) method=definition ;;
+ *) exit 1 ;;
+esac
+respond "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"fixture\":\"$method\"}}"
+read_msg
+respond '{"jsonrpc":"2.0","id":3,"result":null}'
+read_msg
+"#;
+    fs::write(&bin, script)?;
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?;
+    let responses = ["lsp_goto_definition", "lsp_find_references", "lsp_hover"]
+        .into_iter()
+        .enumerate()
+        .map(|(n, name)| {
+            numbered(
+                n as u32,
+                name,
+                json!({"path":"lib.rs","line":0,"character":3}),
+            )
+        })
+        .chain([message("done")])
+        .collect();
+    let (url, server) = serve(responses)?;
+    let path = std::env::join_paths(std::iter::once(root.to_owned()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))?;
+    let out = run(
+        cli(root).env("PATH", path).env("FIXO_API_URL", url).args([
+            "--model",
+            "test",
+            "--allow-lsp",
+            "inspect symbol",
+        ]),
+        0,
+    )?;
+    server.join().map_err(|_| anyhow::anyhow!("server"))??;
+    let id = out["result"]["session_id"].as_str().context("missing id")?;
+    let log = inline(root, &format!("/log {id}\n/exit\n"))?;
+    for item in ["definition", "references", "hover"] {
+        assert!(log.contains(&format!(r#""fixture":"{item}""#)), "{log}");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mac_sandbox_profiles_enforce_workspace_writes() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    for profile in ["strict", "read-only", "devbox"] {
+        let allowed = profile == "devbox";
+        let args = [
+            "verify",
+            "--sandbox-mode",
+            "os-sandbox",
+            "--sandbox-profile",
+            profile,
+            "--check",
+            "printf ok > .marker",
+        ];
+        let v = run(cli(root).args(args), if allowed { 0 } else { 1 })?;
+        assert_eq!(root.join(".marker").exists(), allowed, "{v}");
+    }
+    Ok(())
+}
+#[test]
+fn state_home_and_workspace_namespaces_are_independent() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let home = root.join("alternate");
+    let a = root.join("a");
+    let b = root.join("b");
+    fs::create_dir(&a)?;
+    fs::create_dir(&b)?;
+    run(
+        cli(&a)
+            .env("FIXO_HOME", &home)
+            .args(["todo", "add", "isolated"]),
+        0,
+    )?;
+    assert!(home.join("v2/state.db").exists());
+    assert!(!a.join(".state").exists());
+    let result = run(cli(&b).env("FIXO_HOME", &home).arg("todo"), 0)?;
+    assert_eq!(result["data"], "No todos");
+    Ok(())
+}
+#[test]
+fn repeat_guard_stops_without_running_a_fourth_identical_action() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    fs::write(root.join("x"), "x")?;
+    let responses = (1..=4)
+        .map(|id| numbered(id, "read_file", json!({"path":"x"})))
+        .collect();
+    let r = agent(root, responses, &["hello"], 1)?;
+    assert_eq!(
+        r["result"]["reason"],
+        "repeated tool calls without progress"
+    );
+    let id = r["result"]["session_id"].as_str().context("missing id")?;
+    let log = inline(root, &format!("/log {id}\n/exit\n"))?;
+    assert_eq!(log.matches("Tool call").count(), 3);
     Ok(())
 }

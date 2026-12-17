@@ -13,6 +13,11 @@ workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+fixo-workspace.workspace = true
+serde_yaml_ng.workspace = true
+dirs.workspace = true
+reqwest.workspace = true
+futures-util.workspace = true
 fixo-core.workspace = true
 fixo-sandbox.workspace = true
 anyhow.workspace = true

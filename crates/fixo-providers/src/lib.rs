@@ -1,10 +1,33 @@
 //! Normalized messages and provider framing. Never retry an ambiguous tool call.
+mod images;
 use anyhow::{Context, Result, bail, ensure};
-use fixo_core::{Event, Message, Publish, Reply, ToolCall};
+use fixo_core::{Event, Message, Publish, Reply, ToolCall, Usage};
 use futures_util::StreamExt;
+pub use images::Attachment;
 use serde_json::{Value, json};
+use std::sync::{LazyLock, Mutex};
+use std::time::Instant;
 use std::{collections::BTreeMap, time::Duration};
 use tokio_util::sync::CancellationToken;
+static COOLDOWNS: LazyLock<Mutex<BTreeMap<String, Instant>>> = LazyLock::new(Default::default);
+fn check_cooldown(url: &str) -> Result<()> {
+    let now = Instant::now();
+    let mut map = COOLDOWNS.lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, deadline| *deadline > now);
+    if let Some(deadline) = map.get(url) {
+        bail!(
+            "Provider in cooldown for {}",
+            fixo_core::duration(deadline.duration_since(now).as_millis() as u64)
+        )
+    }
+    Ok(())
+}
+fn cooldown(url: &str, seconds: u64) {
+    let until = Instant::now() + Duration::from_secs(seconds.clamp(1, 86400));
+    let mut map = COOLDOWNS.lock().unwrap_or_else(|e| e.into_inner());
+    let deadline = map.entry(url.into()).or_insert(until);
+    *deadline = (*deadline).max(until);
+}
 pub const REGISTRY: &[(&str, &str)] = &[
     ("openai", "https://api.openai.com/v1"),
     ("anthropic", "https://api.anthropic.com/v1"),
@@ -24,7 +47,10 @@ pub const REGISTRY: &[(&str, &str)] = &[
     ("zen", "https://opencode.ai/zen/v1"),
     ("proxy", "https://freellm-for-fixo.vercel.app/v1"),
 ];
+#[derive(Clone)]
 pub struct Provider {
+    models_url: String,
+    images: Vec<Attachment>,
     client: reqwest::Client,
     url: String,
     anthropic: bool,
@@ -69,12 +95,81 @@ impl Provider {
             "chat/completions"
         };
         Ok(Self {
+            models_url: format!("{}/models", base.trim_end_matches('/')),
+            images: vec![],
             client,
             url: format!("{}/{route}", base.trim_end_matches('/')),
             anthropic,
             model: model.into(),
             key,
         })
+    }
+    pub fn image_count(&self) -> usize {
+        self.images.len()
+    }
+    pub fn with_images(mut self, images: Vec<Attachment>) -> Self {
+        self.images = images;
+        self
+    }
+    fn authenticate(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if self.anthropic {
+            req.header("x-api-key", &self.key)
+                .header("anthropic-version", "2023-06-01")
+        } else if !self.key.is_empty() {
+            req.bearer_auth(&self.key)
+        } else {
+            req
+        }
+    }
+    pub fn models_url(&self) -> &str {
+        &self.models_url
+    }
+    pub async fn models(&self, cancel: &CancellationToken) -> Result<Vec<String>> {
+        let work = async {
+            let response = self
+                .authenticate(self.client.get(&self.models_url))
+                .timeout(Duration::from_secs(12))
+                .send()
+                .await
+                .context("model discovery request failed")?;
+            ensure!(
+                response.status().is_success(),
+                "model list returned HTTP {}",
+                response.status().as_u16()
+            );
+            let mut stream = response.bytes_stream();
+            let mut bytes = Vec::new();
+            while let Some(part) = stream.next().await {
+                let part = part?;
+                ensure!(
+                    bytes.len() + part.len() <= 8 * 1024 * 1024,
+                    "model list too large"
+                );
+                bytes.extend_from_slice(&part);
+            }
+            let data: Value = serde_json::from_slice(&bytes)?;
+            let rows = data["data"]
+                .as_array()
+                .or_else(|| data["models"].as_array())
+                .or_else(|| data.as_array())
+                .context("invalid model list")?;
+            let mut models = std::collections::BTreeSet::new();
+            for item in rows {
+                if let Some(id) = item["id"]
+                    .as_str()
+                    .or_else(|| item["name"].as_str())
+                    .or_else(|| item.as_str())
+                    && !id.trim().is_empty()
+                    && id.len() <= 256
+                    && !id.chars().any(char::is_control)
+                {
+                    models.insert(id.to_string());
+                }
+            }
+            ensure!(!models.is_empty(), "provider returned no model IDs");
+            Ok(models.into_iter().collect())
+        };
+        tokio::select! {biased;_=cancel.cancelled()=>bail!("cancelled"),r=work=>r}
     }
     pub async fn chat(
         &self,
@@ -85,16 +180,58 @@ impl Provider {
         emit: &Publish<'_>,
     ) -> Result<Reply> {
         let work = async {
-            let body = request(&self.model, system, messages, tools, self.anthropic);
-            let mut req = self.client.post(&self.url).json(&body);
-            if self.anthropic {
-                req = req
-                    .header("x-api-key", &self.key)
-                    .header("anthropic-version", "2023-06-01")
-            } else if !self.key.is_empty() {
-                req = req.bearer_auth(&self.key)
+            check_cooldown(&self.url)?;
+            let mut body = request(&self.model, system, messages, tools, self.anthropic);
+            images::attach(&mut body, &self.images, self.anthropic)?;
+            let req = self.authenticate(self.client.post(&self.url).json(&body));
+            let mut retries = 0u8;
+            let response = loop {
+                let r = req
+                    .try_clone()
+                    .context("cannot rebuild provider request")?
+                    .send()
+                    .await;
+                let delay = match &r {
+                    Ok(resp)
+                        if matches!(resp.status().as_u16(), 408 | 429 | 500 | 502 | 503 | 504) =>
+                    {
+                        let retry = resp.headers().get(reqwest::header::RETRY_AFTER);
+                        if let Some(header) = retry {
+                            header
+                                .to_str()
+                                .ok()
+                                .and_then(|v| v.parse::<u64>().ok())
+                                .filter(|v| *v <= 30)
+                                .map(Duration::from_secs)
+                        } else {
+                            Some(Duration::from_millis(250 << retries))
+                        }
+                    }
+                    Err(e) if e.is_connect() => Some(Duration::from_millis(250 << retries)),
+                    _ => None,
+                };
+                if retries < 2
+                    && let Some(delay) = delay
+                {
+                    retries += 1;
+                    emit(Event::Retry {
+                        attempt: retries,
+                        delay_ms: delay.as_millis() as u64,
+                    });
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                break r.context("provider request failed")?;
+            };
+            if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                let seconds = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(30);
+                cooldown(&self.url, seconds);
             }
-            let response = req.send().await.context("provider request failed")?;
             ensure!(
                 response.status().is_success(),
                 "provider returned HTTP {}",
@@ -125,13 +262,17 @@ impl Provider {
                     buf.drain(..consumed);
                 }
             }
-            if !sse {
-                return parse_json(&serde_json::from_slice(&buf)?, self.anthropic);
-            }
-            if !buf.is_empty() {
-                state.line(std::str::from_utf8(&buf)?, emit)?
-            }
-            state.complete()
+            let mut reply = if !sse {
+                parse_json(&serde_json::from_slice(&buf)?, self.anthropic)?
+            } else {
+                if !buf.is_empty() {
+                    state.line(std::str::from_utf8(&buf)?, emit)?
+                }
+                state.complete()?
+            };
+            reply.usage.requests = 1;
+            reply.usage.retries = retries.into();
+            Ok(reply)
         };
         tokio::select! {biased;_=cancel.cancelled()=>bail!("cancelled"),result=work=>result}
     }
@@ -204,8 +345,30 @@ fn field(v: &Value, key: &str) -> Result<String> {
         .context("missing response field")?
         .to_owned())
 }
+fn record_usage(usage: &mut Usage, v: &Value) {
+    let data = if v["usage"].is_object() {
+        &v["usage"]
+    } else {
+        &v["message"]["usage"]
+    };
+    if let Some(n) = data["input_tokens"]
+        .as_u64()
+        .or_else(|| data["prompt_tokens"].as_u64())
+    {
+        usage.input_tokens = n;
+        usage.reported_requests = 1;
+    }
+    if let Some(n) = data["output_tokens"]
+        .as_u64()
+        .or_else(|| data["completion_tokens"].as_u64())
+    {
+        usage.output_tokens = n;
+        usage.reported_requests = 1;
+    }
+}
 fn parse_json(data: &Value, anthropic: bool) -> Result<Reply> {
     let mut r = Reply::default();
+    record_usage(&mut r.usage, data);
     if anthropic {
         ensure!(
             data["stop_reason"] != "max_tokens",
@@ -255,6 +418,7 @@ fn parse_json(data: &Value, anthropic: bool) -> Result<Reply> {
 }
 #[derive(Default)]
 struct StreamState {
+    usage: Usage,
     text: String,
     parts: BTreeMap<u64, (String, String, String)>,
     finished: bool,
@@ -268,7 +432,9 @@ impl StreamState {
             self.finished = true;
             return Ok(());
         }
+        ensure!(!self.finished, "data after stream completion");
         let v: Value = serde_json::from_str(payload)?;
+        record_usage(&mut self.usage, &v);
         ensure!(v.get("error").is_none(), "provider error in stream");
         let first = &v["choices"][0];
         let stop = first["finish_reason"]
@@ -339,6 +505,7 @@ impl StreamState {
         Ok(Reply {
             text: self.text,
             calls,
+            usage: self.usage,
         })
     }
 }
@@ -364,5 +531,71 @@ mod tests {
     #[test]
     fn catalog_has_every_builtin() {
         assert_eq!(REGISTRY.len(), 14);
+    }
+}
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+    #[test]
+    fn usage_from_both_protocols() -> Result<()> {
+        let data = json!({"choices":[{"message":{"content":"x"}}],"usage":{"prompt_tokens":9,"completion_tokens":3}});
+        let r = parse_json(&data, false)?;
+        assert_eq!((r.usage.input_tokens, r.usage.output_tokens), (9, 3));
+        let mut s = StreamState::default();
+        for event in [
+            json!({"type":"message_start","message":{"usage":{"input_tokens":5,"output_tokens":1}}}),
+            json!({"type":"content_block_delta","delta":{"text":"hello"}}),
+            json!({"type":"message_delta","usage":{"output_tokens":8}}),
+            json!({"type":"message_stop"}),
+        ] {
+            s.line(&format!("data: {event}"), &|_| {})?;
+        }
+        let usage = s.complete()?.usage;
+        assert_eq!(
+            (
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.reported_requests
+            ),
+            (5, 8, 1)
+        );
+        Ok(())
+    }
+}
+#[cfg(test)]
+#[test]
+fn cooldown_is_endpoint_scoped() {
+    let name = "https://provider.invalid/route";
+    assert!(check_cooldown(name).is_ok());
+    cooldown(name, 134);
+    cooldown(name, 1);
+    let text = check_cooldown(name)
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(text.contains("2m 14s"), "{text}");
+    assert!(check_cooldown("https://different.invalid/route").is_ok());
+}
+#[cfg(test)]
+#[test]
+fn catalog_and_endpoint_validation() {
+    assert_eq!(
+        REGISTRY
+            .iter()
+            .find(|(n, _)| *n == "proxy")
+            .map(|(_, url)| *url),
+        Some("https://freellm-for-fixo.vercel.app/v1")
+    );
+    for (name, url) in REGISTRY {
+        assert!(url.starts_with("https://"));
+        assert!(Provider::new(name, None, "test", "synthetic".into()).is_ok());
+    }
+    for bad in [
+        "http://example.org",
+        "https://user:pass@example.org",
+        "https://example.org/?key=secret",
+        "file:///tmp/x",
+    ] {
+        assert!(Provider::new("test", Some(bad), "test", "synthetic".into()).is_err());
     }
 }

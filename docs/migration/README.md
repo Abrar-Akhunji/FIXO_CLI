@@ -1,6 +1,6 @@
 # FIXO native preview
 
-The `codex/rust-rewrite` branch preserves the TypeScript reference at `62a9c30`. The npm CLI stays on v1. The separate Rust executable is an early preview. Use a disposable repository with no private content for initial evaluation.
+The `codex/rust-rewrite` branch preserves the TypeScript reference at `62a9c30`. The npm CLI stays on v1. The separate Rust executable is an early preview. Use a disposable repository with no private content for initial evaluation. The stable cutover remains blocked by the [compatibility inventory](parity.json) and platform testing.
 
 ## Try it
 
@@ -30,12 +30,39 @@ fixo-rs undo SESSION_ID
 Use the full executable path if it is outside PATH. Supply the actual revision returned by the plan viewer. You can start the terminal with no arguments or request scrolling mode with `--inline`.
 
 - The model can read ordinary project files and send their content to the chosen provider. Hidden files and selected sensitive names are filtered. Treat the preview as suitable only for trusted test projects.
-- File edits require a repeatable `--allow-edit` exact relative filename. The grant lasts for the invocation. Agent-requested arbitrary shell commands, Git pushes and JS plugins are unavailable. `--yes` does not expand access.
+- File edits require a repeatable `--allow-edit` exact relative filename. The grant lasts for the invocation. A rename needs both paths. Use `--syntax-check block` to reject parser errors before writing. The default warns. `--yes` does not expand access.
 - `--check` authorizes a shell command that runs with the current user's permissions by default. Use only commands and repositories you trust. `--trust-project` also enables project-supplied checks. Do not authorize changes to the programs or test scripts that you are relying on for verification.
 - `--sandbox-profile strict` requests OS isolation for check processes. On macOS and Linux this uses platform executables. The Windows sandbox remains unavailable and requests fail explicitly. The preview has no comprehensive isolation guarantee.
 - Ordinary task runs use SQLite under the v2 state directory. It contains local conversations, tool results and undo data, potentially including source code. The terminal, JSON and JSONL modes share one completion evaluator.
 - A failed, stale or missing required check returns exit 1. A completed answer, persisted plan or checked edit returns 0. Only explicit and configured checks count. Repository fingerprinting omits ignored, hidden and selected protected paths. Green checks establish only the behavior covered by those checks.
 - `--json` prints one schema-1 result. `--jsonl` emits lifecycle and tool events plus the final result. Raw text fragments are withheld from JSONL to avoid splitting sensitive tokens across events.
+
+## Native workflows
+
+- Run `models` or `/model list` to query the chosen provider. A failed request can fall back to a list cached for less than 24 hours, scoped to the endpoint. The result labels the source. Set a tier with `/model-routing fast MODEL` and select it with `--tier fast`. The explicit model flag wins.
+- Use `/index`, `/find SYMBOL` and `/explain PATH` for a local symbol and import index. The terminal retains the index in memory and reuses unchanged entries. `/select PATH` pins text for subsequent prompts and `/unselect` clears it. `--trust-project` loads project FIXO.md instructions on each task. User-level instructions come from the state root.
+- `/image PATH` or `--image PATH` attaches a project image to the next task. Use `/image list` and `/image clear` to inspect and discard the queue. Each of up to four files can be at most 5 MiB. The client checks file signatures. Image bytes are sent to the provider and omitted from saved transcripts.
+- Run `/plan TASK`, review `/view-plan`, then use `/run-plan REVISION` with explicit edit grants. The host checks the revision and hashes of inspected files. Saving a new plan replaces its generated phase todos and retains manual items. `/todo help` lists local operations. `/forget confirm` clears native workspace notes and hides imported facts. Archived v1 data remains on disk.
+- `/snapshot NAME`, `/rewind TURN` and `/compact` create separate conversation histories. Rewind and compact switch to the new history. `/runs`, `/log ID`, `/show-run ID` and `/usage` expose history, results and provider-reported usage. `/context` estimates conversation tokens. `--context-tokens` defaults to 64000 and excludes the system prompt and tool definitions. Oversized history is projected without altering the original messages.
+- View tracked changes with `diff ID` or `/diff ID`. `/diff` alone shows the Git diff against HEAD. Undo checks expected contents, including the expected absence of deleted paths. It covers native file tools only. External programs, Git commits and remote operations have independent effects. An interrupted session starts with an incomplete result and keeps completed tool groups. A crash between a disk write and its ledger update can still require manual recovery.
+- `/test` runs approved checks. `/fix-tests` offers failing output to the model with the existing edit grants. `--repair-attempts N` permits up to three rounds after failed edit verification. Prior failures are retained separately from the final checks. `--workers N` allows up to three one-level delegations. Only read-only workers can run in the background. Child edits use the parent's ledger and final checks.
+- `/loop 30s PROMPT` schedules read-only prompts for this terminal session, with a five second minimum. Use `/loop list` and `/loop stop all`. These prompts can consume provider credits. `/edit ID` loads a bracketed paste into the composer. `/telemetry on` stores up to 1000 local outcome and count samples. It never posts them to a server.
+
+## Explicit grants
+
+Treat these as execution permissions for a trusted workspace. Interactive invocations retain their flags across prompts. Do not combine untrusted workspaces with external program access.
+
+| Grant | Behavior |
+| --- | --- |
+| `--allow-command TEXT` | One use of the exact shell text at the workspace root per task. Background jobs expose bounded output and are cancelled before completion if unfinished. Commands can change files outside the undo ledger. |
+| `--allow-branch NAME`, `--allow-commit MESSAGE` | Start from a clean Git working tree. Only tracked run edits are selected for the commit. A commit requires passing checks. |
+| `--allow-push REMOTE:BRANCH`, `--allow-pr HEAD:BASE` | Authorize remote effects on an exact branch after checks. The PR uses the installed GitHub CLI and is a draft. Use these only with trusted Git configuration, remotes, hooks and credentials. |
+| `--allow-lsp` | Start installed TypeScript, Pyright, Go or Rust language servers for definition, references and hover. Servers can execute project code. |
+| `--allow-mcp SERVER:TOOL` | Start a configured stdio server and expose the named tool. Server settings come from ~/.freellmapi/mcp.json unless FIXO_HOME is set, then trusted project .fixo.yml or .fixo.yaml and finally v2/mcp.json. Later sources override earlier ones. Server environment overrides are disabled. |
+| `--trust-project --allow-hook ID` | Run a named pre- or post-tool hook from .fixo/hooks.json with JSON input. Modified arguments pass through authorization again. Delegation is disabled when hook grants are present. |
+| `--allow-url URL`, `--allow-search QUERY` | Fetch exactly the HTTPS URL or send the exact query to DuckDuckGo. Redirects are disabled. Results are bounded UTF-8 text and may contain HTML. |
+
+Imported bash and edit denials plus restrictive .fixo/permissions.json and v2/permissions.json rules can reduce tool access. Legacy allow rules do not grant new capabilities. OS isolation disables external servers, web tools, hooks and Git grants. Shell checks can still run under the requested backend. The CLI currently has no interactive approval dialog for expanding grants mid-run.
 
 ## Migration and rollback
 
@@ -57,16 +84,20 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo run --locked -p xtask -- parity
 cargo run --locked -p xtask -- startup target/release/fixo-rs
+cargo run --locked -p xtask -- package-preview
+cargo run --locked -p xtask -- verify-preview
 cargo run --locked -p xtask -- release-gate
 ```
 
+After the release build, `package-preview` produces an unsigned host directory under `target/preview` with an executable, notices, a dependency list and SHA-256 checksums. Checksums detect corruption. They do not establish publisher identity.
+
 The native test fixture binds a loopback socket. No live provider or billing is needed. The startup utility times 20 fresh processes per command, discarding a warm-up. Keep network and model timing separate.
 
-The [compatibility inventory](parity.json) tracks the v1 definitions, command entries, flags, provider names and test files. Its test-file entries represent whole suites. It does not yet track individual cases, every setting or shortcut. `parity` checks the reference inventory and reports pending or partial work. `release-gate` must fail until all entries have acceptance evidence. It is a necessary condition, not certification of the other release gates.
+The [compatibility inventory](parity.json) tracks the v1 definitions, command entries, flags, provider names and test files. Its test-file entries represent whole suites. It does not yet track individual cases, every setting or shortcut. `parity` checks the reference inventory and requires a named native test for each accepted entry. Partial rows indicate work in progress. A named test is evidence for that behavior only. `release-gate` must fail until all entries have acceptance evidence. It is a necessary condition, not certification of the other release gates.
 
 ### Work before cutover
 
 1. Close the remaining permission, crash recovery, credential migration, sandbox and native process control gaps. Include Windows AppContainer and Job Objects, native CI and real filesystem isolation tests.
-2. Complete the tool and integration surface, including background jobs, hooks, Git, MCP execution, LSP, richer context and repository indexing. Add multi-agent scheduling, bounded repairs, durable cancellation, model discovery and streaming recovery.
+2. Complete the remaining behavior gaps. These include durable background work, Git worktree isolation, dependency scheduling for workers, full LSP diagnostics before save, provider failover, streaming recovery, ranked repository maps, web result extraction and migration of existing extensions. Reconcile all prior suites with native negative controls.
 3. Finish terminal command parity, dialogs, history management, inline accessibility and interactive acceptance. Compare full runs with the frozen reference including negative controls and real-provider tests.
 4. Run the dependency audits, cross-platform benchmarks and independent accuracy evaluation. Validate packaging, signatures, installers and rollback before switching npm aliases or retiring TypeScript. No publication or deployment is performed by the preview workflow.

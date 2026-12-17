@@ -78,9 +78,7 @@ impl Store {
     pub fn memory(&self, cwd: &Path) -> Result<Vec<String>> {
         let id = legacy_id(cwd)?;
         let mut facts = std::collections::BTreeSet::new();
-        let mut stmt = self.db.prepare(
-            "SELECT body FROM legacy_data WHERE workspace=? AND kind IN ('facts','file')",
-        )?;
+        let mut stmt=self.db.prepare("SELECT body FROM legacy_data WHERE workspace=? AND kind IN ('facts','file') AND workspace NOT IN (SELECT workspace FROM forgotten)")?;
         for row in stmt.query_map([&id], |r| r.get::<_, String>(0))? {
             let raw: Value = serde_json::from_str(&row?)?;
             for fact in raw["facts"].as_array().context("bad facts")? {
@@ -108,16 +106,112 @@ impl Store {
         )?;
         Ok(())
     }
+    pub fn forget(&self, cwd: &Path) -> Result<()> {
+        let id = legacy_id(cwd)?;
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute("DELETE FROM notes WHERE workspace=?", [&id])?;
+        tx.execute("INSERT OR IGNORE INTO forgotten VALUES(?)", [&id])?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub(super) fn plan_todos(&self, cwd: &Path, body: &str, revision: i64) -> Result<()> {
+        let mut list = self.todos(cwd)?;
+        let items = list["items"].as_array_mut().context("invalid todo list")?;
+        items.retain(|v| !v["id"].as_str().is_some_and(|s| s.starts_with("plan:")));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis() as u64;
+        for (i, title) in body
+            .lines()
+            .map(str::trim)
+            .filter(|s| s.starts_with('#'))
+            .map(|s| s.trim_start_matches('#').trim())
+            .filter(|s| s.to_lowercase().starts_with("phase "))
+            .enumerate()
+        {
+            ensure!(
+                items.len() < 1000 && title.len() <= 4096,
+                "plan exceeds todo capacity"
+            );
+            items.push(json!({"id":format!("plan:{revision}:{}",i+1),"content":title,"createdAt":now,"updatedAt":now,"status":"pending"}));
+        }
+        list["updatedAt"] = json!(now);
+        self.db.execute(
+            "INSERT OR REPLACE INTO todos VALUES(?,?)",
+            params![legacy_id(cwd)?, list.to_string()],
+        )?;
+        Ok(())
+    }
+    pub fn update_todos(&self, cwd: &Path, args: &Value) -> Result<Value> {
+        let id = legacy_id(cwd)?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let mut list = self.todos(cwd)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis() as u64;
+        let items = list["items"].as_array_mut().context("invalid list")?;
+        let arg = |key: &str| -> Result<&str> {
+            args[key]
+                .as_str()
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && v.len() <= 4096)
+                .with_context(|| format!("invalid {key}"))
+        };
+        match arg("op")? {
+            "add" => {
+                ensure!(
+                    items.len() < 1000 && args.get("id").is_none(),
+                    "todo limit reached or unexpected id"
+                );
+                let mut item = json!({"id":new_id(),"content":arg("content")?,"createdAt":now,"updatedAt":now,"status":"pending"});
+                if args.get("blockedBy").is_some() {
+                    item["blockedBy"] = json!(arg("blockedBy")?);
+                }
+                items.push(item);
+            }
+            "set_status" | "remove" => {
+                let id = arg("id")?;
+                let i = items
+                    .iter()
+                    .position(|t| t["id"] == id)
+                    .context("unknown item id")?;
+                if args["op"] == "remove" {
+                    items.remove(i);
+                } else {
+                    let status = arg("status")?;
+                    ensure!(
+                        matches!(status, "pending" | "in_progress" | "done" | "cancelled"),
+                        "invalid status"
+                    );
+                    if status == "in_progress" {
+                        for item in items.iter_mut().filter(|v| v["status"] == "in_progress") {
+                            item["status"] = json!("pending");
+                            item["updatedAt"] = json!(now);
+                        }
+                    }
+                    items[i]["status"] = json!(status);
+                    items[i]["updatedAt"] = json!(now);
+                }
+            }
+            "clear_done" => {
+                items.retain(|item| item["status"] != "done" && item["status"] != "cancelled")
+            }
+            _ => anyhow::bail!("invalid todo operation"),
+        }
+        list["updatedAt"] = json!(now);
+        tx.execute(
+            "INSERT OR REPLACE INTO todos VALUES(?,?)",
+            params![id, list.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(list)
+    }
     pub fn todos(&self, cwd: &Path) -> Result<Value> {
         use rusqlite::OptionalExtension;
-        let value: Option<String> = self
-            .db
-            .query_row(
-                "SELECT body FROM legacy_data WHERE workspace=? AND kind='todos'",
-                [legacy_id(cwd)?],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let value:Option<String>=self.db.query_row("SELECT body FROM todos WHERE workspace=?1 UNION ALL SELECT body FROM legacy_data WHERE workspace=?1 AND kind='todos' LIMIT 1",[legacy_id(cwd)?],|r|r.get(0)).optional()?;
         Ok(if let Some(s) = value {
             serde_json::from_str(&s)?
         } else {
@@ -128,6 +222,37 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn todo_operations_are_atomic_persistent_and_scoped() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let cwd = t.path();
+        let store = Store::open(cwd)?;
+        let add = |s: &str| {
+            store.update_todos(cwd, &json!({"op":"add","content":s,"blockedBy":"review"}))
+        };
+        let first = add("  a  ")?["items"][0].clone();
+        assert_eq!(first["content"], "a");
+        let second = add("b")?["items"][1].clone();
+        let status = |id: &Value, status: &str| {
+            store.update_todos(cwd, &json!({"op":"set_status","status":status,"id":id}))
+        };
+        status(&first["id"], "in_progress")?;
+        let list = status(&second["id"], "in_progress")?;
+        assert_eq!(list["items"][0]["status"], "pending");
+        assert!(status(&json!("missing"), "done").is_err());
+        assert!(status(&first["id"], "bad").is_err());
+        assert!(add(" ").is_err());
+        assert_eq!(Store::open(cwd)?.todos(cwd)?, list);
+        assert_eq!(store.todos(&cwd.join("v2"))?["items"], json!([]));
+        status(&first["id"], "cancelled")?;
+        let kept = store.update_todos(cwd, &json!({"op":"clear_done"}))?;
+        assert_eq!(kept["items"][0]["id"], second["id"]);
+        assert_eq!(
+            store.update_todos(cwd, &json!({"op":"remove","id":second["id"]}))?["items"],
+            json!([])
+        );
+        Ok(())
+    }
     #[test]
     fn import_both_backends_without_changing_sources() -> Result<()> {
         let t = tempfile::tempdir()?;
@@ -155,6 +280,8 @@ mod tests {
         assert_eq!(s.memory(&cwd)?, ["one", "two"]);
         assert!(s.memory(home)?.is_empty());
         assert_eq!(s.todos(&cwd)?["items"][0]["content"], "test");
+        s.forget(&cwd)?;
+        assert!(s.memory(&cwd)?.is_empty());
         s.remember(&cwd, "native")?;
         s.rollback()?;
         assert_eq!(s.memory(&cwd)?, ["native"]);

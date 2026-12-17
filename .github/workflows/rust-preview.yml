@@ -32,10 +32,10 @@ jobs:
           binary=target/release/fixo-rs
           if [[ "$RUNNER_OS" = "Windows" ]]; then binary="$binary.exe"; fi
           cargo run --locked -p xtask -- startup "$binary"
+      - name: Package and verify unsigned host preview
+        run: cargo run --locked --offline -p xtask -- package-preview
       - uses: actions/upload-artifact@v4
         with:
           name: fixo-rs-preview-${{ matrix.runner }}
           if-no-files-found: error
-          path: |
-            target/release/fixo-rs
-            target/release/fixo-rs.exe
+          path: target/preview/

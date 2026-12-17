@@ -39,11 +39,55 @@ impl Drop for Guard {
         restore()
     }
 }
+#[derive(Debug, PartialEq, Eq)]
+pub enum Input {
+    Line(String),
+    Timeout,
+    Closed,
+}
+#[derive(Default)]
+struct Editor {
+    value: String,
+    at: usize,
+}
+impl Editor {
+    fn insert(&mut self, text: &str) {
+        self.value.insert_str(self.at, text);
+        self.at += text.len();
+    }
+    fn left(&mut self) {
+        self.at = self.value.floor_char_boundary(self.at.saturating_sub(1));
+    }
+    fn right(&mut self) {
+        self.at = self.value.ceil_char_boundary(self.at + 1);
+    }
+    fn backspace(&mut self) {
+        let end = self.at;
+        self.left();
+        self.value.drain(self.at..end);
+    }
+    fn delete(&mut self) {
+        if self.at < self.value.len() {
+            self.value.remove(self.at);
+        }
+    }
+    fn set(&mut self, text: String) {
+        self.at = text.len();
+        self.value = text;
+    }
+    fn display(&self) -> String {
+        let (left, right) = self.value.split_at(self.at);
+        format!("› {left}▏{right}")
+    }
+}
 pub struct Screen {
     terminal: Option<Terminal<CrosstermBackend<Stdout>>>,
     _guard: Option<Guard>,
     log: String,
-    input: String,
+    input: Editor,
+    inverted: bool,
+    pastes: Vec<String>,
+    lines: Option<std::sync::mpsc::Receiver<io::Result<String>>>,
     scroll: usize,
     history: Vec<String>,
     at: usize,
@@ -54,12 +98,25 @@ impl Screen {
             terminal: None,
             _guard: None,
             log: String::new(),
-            input: String::new(),
+            input: Editor::default(),
+            inverted: false,
+            pastes: vec![],
+            lines: None,
             scroll: 0,
             history: vec![],
             at: 0,
         };
-        if !inline {
+        if inline {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                for line in io::stdin().lines() {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+            s.lines = Some(rx);
+        } else {
             terminal::enable_raw_mode()?;
             s._guard = Some(Guard);
             execute!(
@@ -71,6 +128,58 @@ impl Screen {
             s.terminal = Some(Terminal::new(CrosstermBackend::new(io::stdout()))?);
         }
         Ok(s)
+    }
+    pub fn toggle_theme(&mut self) -> &'static str {
+        self.inverted = !self.inverted;
+        if self.inverted {
+            "High contrast"
+        } else {
+            "Dark"
+        }
+    }
+    pub fn pastes(&self) -> String {
+        if self.pastes.is_empty() {
+            return "No paste attachments".into();
+        }
+        self.pastes
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                format!(
+                    "#{}   {} lines   {} bytes",
+                    i + 1,
+                    s.lines().count(),
+                    s.len()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    fn paste(&mut self, text: &str) {
+        let clean = text
+            .chars()
+            .filter(|ch| !ch.is_control() || *ch == '\n')
+            .take(100_000)
+            .collect::<String>();
+        if self.pastes.len() < 32 {
+            self.pastes.push(clean.clone());
+        }
+        self.input.insert(&clean);
+    }
+    pub fn edit_paste(&mut self, id: usize) -> Result<()> {
+        let value = self
+            .pastes
+            .get(
+                id.checked_sub(1)
+                    .ok_or_else(|| anyhow::anyhow!("invalid paste id"))?,
+            )
+            .ok_or_else(|| anyhow::anyhow!("paste not found"))?;
+        self.input.set(value.clone());
+        Ok(())
+    }
+    pub fn clear(&mut self) {
+        self.log.clear();
+        self.scroll = 0;
     }
     pub fn push(&mut self, text: &str) {
         let safe: String = text
@@ -100,7 +209,11 @@ impl Screen {
                 Constraint::Length(3),
             ])
             .areas(f.area());
-            let accent = Style::default().fg(Color::Cyan);
+            let accent = if self.inverted {
+                Style::default().bg(Color::White).fg(Color::Black)
+            } else {
+                Style::default().fg(Color::Cyan)
+            };
             f.render_widget(
                 Paragraph::new(format!(" FIXO   {title}")).style(accent),
                 head,
@@ -115,7 +228,7 @@ impl Screen {
                 body,
             );
             f.render_widget(Paragraph::new(format!(" {status}")).style(accent), footer);
-            let line = format!("› {}▏", self.input);
+            let line = self.input.display();
             let input = wrap(&line, prompt.width as usize);
             f.render_widget(
                 Paragraph::new(
@@ -126,66 +239,81 @@ impl Screen {
         })?;
         Ok(())
     }
-    pub fn read(&mut self, title: &str) -> Result<Option<String>> {
-        if self.terminal.is_none() {
+    pub fn read(&mut self, title: &str, deadline: Option<std::time::Instant>) -> Result<Input> {
+        if let Some(lines) = &self.lines {
             print!("› ");
             io::stdout().flush()?;
-            let mut s = String::new();
-            return Ok(if io::stdin().read_line(&mut s)? == 0 {
-                None
+            let line = if let Some(end) = deadline {
+                match lines.recv_timeout(end.saturating_duration_since(std::time::Instant::now())) {
+                    Ok(line) => line?,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Ok(Input::Timeout),
+                    Err(_) => return Ok(Input::Closed),
+                }
             } else {
-                Some(s.trim().into())
-            });
+                match lines.recv() {
+                    Ok(line) => line?,
+                    Err(_) => return Ok(Input::Closed),
+                }
+            };
+            return Ok(Input::Line(line));
         }
         loop {
             self.draw(
                 title,
                 "/help    Alt+Enter newline    ↑ history    Ctrl+C quit",
             )?;
+            if let Some(end) = deadline
+                && !event::poll(end.saturating_duration_since(std::time::Instant::now()))?
+            {
+                return Ok(Input::Timeout);
+            }
             match event::read()? {
                 event::Event::Key(k)
                     if k.kind == KeyEventKind::Press || k.kind == KeyEventKind::Repeat =>
                 {
                     match k.code {
                         KeyCode::Char('c' | 'd') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                            return Ok(None);
+                            return Ok(Input::Closed);
                         }
-                        KeyCode::Char(c) => self.input.push(c),
-                        KeyCode::Backspace => {
-                            self.input.pop();
-                        }
+                        KeyCode::Left => self.input.left(),
+                        KeyCode::Right => self.input.right(),
+                        KeyCode::Home => self.input.at = 0,
+                        KeyCode::End => self.input.at = self.input.value.len(),
+                        KeyCode::Delete => self.input.delete(),
+                        KeyCode::Char(c) => self.input.insert(c.encode_utf8(&mut [0; 4])),
+                        KeyCode::Backspace => self.input.backspace(),
                         KeyCode::Enter
                             if k.modifiers
                                 .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
                         {
-                            self.input.push('\n')
+                            self.input.insert("\n")
                         }
                         KeyCode::Enter => {
-                            let s = std::mem::take(&mut self.input);
+                            let s = std::mem::take(&mut self.input).value;
+                            if self.history.len() >= 500 {
+                                self.history.remove(0);
+                            }
                             self.history.push(s.clone());
                             self.at = self.history.len();
                             self.push(&format!("› {s}"));
-                            return Ok(Some(s));
+                            return Ok(Input::Line(s));
                         }
-                        KeyCode::Esc => self.input.clear(),
+                        KeyCode::Esc => self.input = Editor::default(),
                         KeyCode::Up | KeyCode::Down => {
                             self.at = if k.code == KeyCode::Up {
                                 self.at.saturating_sub(1)
                             } else {
                                 (self.at + 1).min(self.history.len())
                             };
-                            self.input = self.history.get(self.at).cloned().unwrap_or_default()
+                            self.input
+                                .set(self.history.get(self.at).cloned().unwrap_or_default())
                         }
                         KeyCode::PageUp => self.scroll = self.scroll.saturating_add(10),
                         KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(10),
                         _ => {}
                     }
                 }
-                event::Event::Paste(s) => self.input.extend(
-                    s.chars()
-                        .filter(|c| !c.is_control() || *c == '\n')
-                        .take(100_000),
-                ),
+                event::Event::Paste(s) => self.paste(&s),
                 event::Event::Mouse(m) => match m.kind {
                     MouseEventKind::ScrollUp => self.scroll = self.scroll.saturating_add(3),
                     MouseEventKind::ScrollDown => self.scroll = self.scroll.saturating_sub(3),
@@ -205,13 +333,16 @@ impl Screen {
         tokio::pin!(future);
         let mut interval = tokio::time::interval(Duration::from_millis(50));
         let mut status = String::from("Thinking…");
+        let started = std::time::Instant::now();
         loop {
             tokio::select! {
             result=&mut future=>return Ok(result),
+            _=tokio::signal::ctrl_c(),if self.terminal.is_none()&&!cancel.is_cancelled()=>cancel.cancel(),
             _=interval.tick()=>{
             while let Ok(e)=events.try_recv(){
             match e{
             Event::ToolStarted{name,..}=>status=format!("Running {name}"),
+            Event::Retry{attempt,delay_ms}=>status=format!("Retry {attempt} in {}",fixo_core::duration(delay_ms)),
             Event::Checking{..}=>status="Verifying…".into(),
             Event::Text{..}=>status="Receiving response…".into(),
             _=>{}
@@ -219,7 +350,7 @@ impl Screen {
             }
             if self.terminal.is_some(){
             if event::poll(Duration::ZERO)?&&let event::Event::Key(k)=event::read()?&&(k.code==KeyCode::Esc||(k.code==KeyCode::Char('c')&&k.modifiers.contains(KeyModifiers::CONTROL))){cancel.cancel();}
-            self.draw(title,&format!("{status}    Esc to cancel"))?;
+            self.draw(title,&format!("{status}    {}    Esc to cancel",fixo_core::duration(started.elapsed().as_millis() as u64)))?;
             }
             }
             }
@@ -247,4 +378,22 @@ fn wrap(text: &str, width: usize) -> Vec<&str> {
 #[test]
 fn wraps_wide_input() {
     assert_eq!(wrap("ab中cd", 4), vec!["ab中", "cd"]);
+}
+
+#[cfg(test)]
+#[test]
+fn editing_preserves_unicode_boundaries() {
+    let mut editor = Editor::default();
+    editor.insert("ab中");
+    editor.left();
+    editor.insert("🙂");
+    assert_eq!(editor.display(), "› ab🙂▏中");
+    editor.backspace();
+    editor.delete();
+    editor.right();
+    assert_eq!(editor.value, "ab");
+    editor.left();
+    editor.left();
+    editor.backspace();
+    assert_eq!(editor.at, 0);
 }

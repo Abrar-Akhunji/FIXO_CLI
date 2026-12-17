@@ -1,5 +1,10 @@
 //! Discover installed extensions without importing or executing untrusted project code.
+mod external;
+pub mod hooks;
+mod net;
+mod rpc;
 use anyhow::{Result, ensure};
+pub use external::{Extensions, Grants};
 use serde_json::Value;
 use std::{collections::BTreeMap, fs, path::Path};
 

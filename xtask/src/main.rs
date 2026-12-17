@@ -1,4 +1,5 @@
 //! Reproducible v1 surface inventory and release audit. Read-only by default.
+mod dist;
 use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
 use serde_json::{Value, json};
@@ -54,7 +55,14 @@ fn audit(release: bool) -> Result<()> {
     let matrix: Value = serde_json::from_slice(&fs::read(MANIFEST)?)?;
     let expected = inventory()?;
     let map = matrix.as_object().context("invalid parity matrix")?;
+    ensure!(
+        expected
+            .as_object()
+            .is_some_and(|expected| expected.len() == map.len()),
+        "unexpected parity entries"
+    );
     let mut pending = 0;
+    let mut partial = 0;
     for (key, spec) in expected.as_object().context("invalid inventory")? {
         let row = &matrix[key];
         ensure!(
@@ -62,17 +70,36 @@ fn audit(release: bool) -> Result<()> {
             "missing or changed owner for {key}"
         );
         match row["state"].as_str() {
-            Some("pending" | "partial") => pending += 1,
+            Some("pending") => pending += 1,
+            Some("partial") => partial += 1,
             Some("preserved" | "corrected" | "replaced") => {
                 let test = row["test"].as_str().context("missing test path")?;
-                ensure!(Path::new(test).is_file(), "missing test for {key}");
+                ensure!(
+                    test.ends_with(".rs") && Path::new(test).is_file(),
+                    "missing native test for {key}"
+                );
+                let case = row["case"]
+                    .as_str()
+                    .with_context(|| format!("missing test case for {key}"))?;
+                let re = Regex::new(&format!(
+                    r"#\[(?:tokio::)?test\]\s*(?:async\s+)?fn\s+{}\s*\(",
+                    regex::escape(case)
+                ))?;
+                ensure!(
+                    re.is_match(&fs::read_to_string(test)?),
+                    "test {case} not found for {key}"
+                );
             }
             _ => bail!("invalid state for {key}"),
         }
     }
-    println!("{} entries, {pending} pending or partial", map.len());
+    println!(
+        "{} entries, {} accepted, {partial} partial, {pending} pending",
+        map.len(),
+        map.len() - pending - partial
+    );
     ensure!(
-        !release || pending == 0,
+        !release || pending + partial == 0,
         "release blocked by incomplete parity"
     );
     Ok(())
@@ -87,6 +114,8 @@ fn main() -> Result<()> {
         Some("inventory") => println!("{}", serde_json::to_string_pretty(&inventory()?)?),
         Some("parity") => audit(false)?,
         Some("release-gate") => audit(true)?,
+        Some("package-preview") => dist::build()?,
+        Some("verify-preview") => dist::verify()?,
         Some("startup") => {
             let binary = env::args().nth(2).context("supply binary path")?;
             for arg in ["--version", "--help", "doctor"] {
@@ -107,7 +136,9 @@ fn main() -> Result<()> {
                 );
             }
         }
-        _ => bail!("expected inventory, parity, release-gate or startup <binary>"),
+        _ => bail!(
+            "expected inventory, parity, release-gate, package-preview, verify-preview or startup <binary>"
+        ),
     }
     Ok(())
 }
