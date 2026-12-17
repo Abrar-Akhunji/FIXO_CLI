@@ -44,7 +44,8 @@
   "tool:write_file": {
     "owner": "fixo-tools",
     "state": "partial",
-    "test": "crates/fixo-tools/src/lib.rs"
+    "test": "apps/fixo/tests/native.rs",
+    "case": "verification_controls_and_undo"
   },
   "tool:run_command": {
     "owner": "fixo-tools",
@@ -84,8 +85,9 @@
   },
   "tool:list_dir": {
     "owner": "fixo-tools",
-    "state": "partial",
-    "test": "crates/fixo-tools/src/lib.rs"
+    "state": "corrected",
+    "test": "crates/fixo-tools/src/lib.rs",
+    "case": "directory_listing_respects_workspace_and_read_denials"
   },
   "tool:delete_file": {
     "owner": "fixo-tools",
@@ -139,13 +141,13 @@
     "owner": "fixo-tools",
     "state": "partial",
     "test": "crates/fixo-integrations/src/net.rs",
-    "case": "exact_grants_and_query_encoding"
+    "case": "documents_have_headings_links_and_literal_code_without_scripts"
   },
   "tool:web_search": {
     "owner": "fixo-tools",
     "state": "partial",
     "test": "crates/fixo-integrations/src/net.rs",
-    "case": "exact_grants_and_query_encoding"
+    "case": "search_decodes_and_deduplicates_result_destinations"
   },
   "tool:str_replace": {
     "owner": "fixo-tools",
@@ -281,9 +283,9 @@
   },
   "command:/undo": {
     "owner": "fixo-tui",
-    "state": "partial",
+    "state": "corrected",
     "test": "apps/fixo/tests/native.rs",
-    "case": "verified_rename_diff_and_undo"
+    "case": "interrupted_mutations_recover_via_sqlite_without_overwriting_user_edits"
   },
   "command:/image": {
     "owner": "fixo-tui",
@@ -306,7 +308,8 @@
   "command:/review": {
     "owner": "fixo-tui",
     "state": "partial",
-    "test": null
+    "test": "apps/fixo/tests/native.rs",
+    "case": "review_views_and_skills_stay_within_the_profile"
   },
   "command:/test": {
     "owner": "fixo-tui",
@@ -413,7 +416,8 @@
   "command:/skills": {
     "owner": "fixo-tui",
     "state": "partial",
-    "test": "apps/fixo/tests/native.rs"
+    "test": "apps/fixo/tests/native.rs",
+    "case": "review_views_and_skills_stay_within_the_profile"
   },
   "command:/telemetry": {
     "owner": "fixo-tui",
@@ -502,7 +506,8 @@
   "command:/view": {
     "owner": "fixo-tui",
     "state": "partial",
-    "test": null
+    "test": "apps/fixo/tests/native.rs",
+    "case": "review_views_and_skills_stay_within_the_profile"
   },
   "command:/edit": {
     "owner": "fixo-tui",
@@ -542,13 +547,15 @@
   },
   "flag:--verbose": {
     "owner": "fixo",
-    "state": "partial",
-    "test": "apps/fixo/tests/native.rs"
+    "state": "corrected",
+    "test": "apps/fixo/tests/native.rs",
+    "case": "verbose_events_are_redacted_and_separate_from_json"
   },
   "flag:-v": {
     "owner": "fixo",
-    "state": "partial",
-    "test": "apps/fixo/tests/native.rs"
+    "state": "corrected",
+    "test": "apps/fixo/tests/native.rs",
+    "case": "verbose_events_are_redacted_and_separate_from_json"
   },
   "flag:--yes": {
     "owner": "fixo",
@@ -600,7 +607,7 @@
   },
   "flag:--max-turns": {
     "owner": "fixo",
-    "state": "partial",
+    "state": "preserved",
     "test": "apps/fixo/tests/native.rs",
     "case": "short_flags_and_task_limits"
   },
@@ -619,7 +626,8 @@
   "flag:--sandbox-mode": {
     "owner": "fixo",
     "state": "partial",
-    "test": "apps/fixo/tests/native.rs"
+    "test": "apps/fixo/tests/native.rs",
+    "case": "mac_sandbox_profiles_enforce_workspace_writes"
   },
   "flag:--diagnose": {
     "owner": "fixo",
@@ -630,67 +638,80 @@
   "provider:openai": {
     "owner": "fixo-providers",
     "state": "partial",
-    "test": "crates/fixo-providers/src/lib.rs"
+    "test": "apps/fixo/tests/native.rs",
+    "case": "built_in_provider_adapters_use_the_expected_wire_protocol"
   },
   "provider:anthropic": {
     "owner": "fixo-providers",
     "state": "partial",
-    "test": "crates/fixo-providers/src/lib.rs"
+    "test": "apps/fixo/tests/native.rs",
+    "case": "built_in_provider_adapters_use_the_expected_wire_protocol"
   },
   "provider:google": {
     "owner": "fixo-providers",
     "state": "partial",
-    "test": "crates/fixo-providers/src/lib.rs"
+    "test": "apps/fixo/tests/native.rs",
+    "case": "built_in_provider_adapters_use_the_expected_wire_protocol"
   },
   "provider:groq": {
     "owner": "fixo-providers",
     "state": "partial",
-    "test": "crates/fixo-providers/src/lib.rs"
+    "test": "apps/fixo/tests/native.rs",
+    "case": "built_in_provider_adapters_use_the_expected_wire_protocol"
   },
   "provider:mistral": {
     "owner": "fixo-providers",
     "state": "partial",
-    "test": "crates/fixo-providers/src/lib.rs"
+    "test": "apps/fixo/tests/native.rs",
+    "case": "built_in_provider_adapters_use_the_expected_wire_protocol"
   },
   "provider:cohere": {
     "owner": "fixo-providers",
     "state": "partial",
-    "test": "crates/fixo-providers/src/lib.rs"
+    "test": "apps/fixo/tests/native.rs",
+    "case": "built_in_provider_adapters_use_the_expected_wire_protocol"
   },
   "provider:openrouter": {
     "owner": "fixo-providers",
     "state": "partial",
-    "test": "crates/fixo-providers/src/lib.rs"
+    "test": "apps/fixo/tests/native.rs",
+    "case": "built_in_provider_adapters_use_the_expected_wire_protocol"
   },
   "provider:nvidia": {
     "owner": "fixo-providers",
     "state": "partial",
-    "test": "crates/fixo-providers/src/lib.rs"
+    "test": "apps/fixo/tests/native.rs",
+    "case": "built_in_provider_adapters_use_the_expected_wire_protocol"
   },
   "provider:cerebras": {
     "owner": "fixo-providers",
     "state": "partial",
-    "test": "crates/fixo-providers/src/lib.rs"
+    "test": "apps/fixo/tests/native.rs",
+    "case": "built_in_provider_adapters_use_the_expected_wire_protocol"
   },
   "provider:sambanova": {
     "owner": "fixo-providers",
     "state": "partial",
-    "test": "crates/fixo-providers/src/lib.rs"
+    "test": "apps/fixo/tests/native.rs",
+    "case": "built_in_provider_adapters_use_the_expected_wire_protocol"
   },
   "provider:github": {
     "owner": "fixo-providers",
     "state": "partial",
-    "test": "crates/fixo-providers/src/lib.rs"
+    "test": "apps/fixo/tests/native.rs",
+    "case": "built_in_provider_adapters_use_the_expected_wire_protocol"
   },
   "provider:xai": {
     "owner": "fixo-providers",
     "state": "partial",
-    "test": "crates/fixo-providers/src/lib.rs"
+    "test": "apps/fixo/tests/native.rs",
+    "case": "built_in_provider_adapters_use_the_expected_wire_protocol"
   },
   "provider:zen": {
     "owner": "fixo-providers",
     "state": "partial",
-    "test": "crates/fixo-providers/src/lib.rs"
+    "test": "apps/fixo/tests/native.rs",
+    "case": "built_in_provider_adapters_use_the_expected_wire_protocol"
   },
   "test:src/__tests__/activity-line.test.ts": {
     "owner": "parity",
@@ -708,7 +729,7 @@
     "owner": "parity",
     "state": "partial",
     "test": "apps/fixo/tests/native.rs",
-    "case": "child_cannot_recurse_or_escalate_read_only"
+    "case": "fallback_is_explicit_sticky_and_never_replays_ambiguous_calls"
   },
   "test:src/__tests__/api-url-regression.test.ts": {
     "owner": "parity",
@@ -725,14 +746,14 @@
   "test:src/__tests__/background-awareness.test.ts": {
     "owner": "parity",
     "state": "partial",
-    "test": "crates/fixo-agent/src/jobs.rs",
-    "case": "background_lifecycle_and_grants"
+    "test": "apps/fixo/tests/native.rs",
+    "case": "completed_background_output_is_durable_and_dependencies_are_scoped"
   },
   "test:src/__tests__/background-jobs-enhancements.test.ts": {
     "owner": "parity",
     "state": "partial",
-    "test": "crates/fixo-agent/src/jobs.rs",
-    "case": "background_lifecycle_and_grants"
+    "test": "apps/fixo/tests/native.rs",
+    "case": "completed_background_output_is_durable_and_dependencies_are_scoped"
   },
   "test:src/__tests__/background-jobs.test.ts": {
     "owner": "parity",
@@ -803,7 +824,8 @@
   "test:src/__tests__/credential-vault.test.ts": {
     "owner": "parity",
     "state": "partial",
-    "test": "crates/fixo-storage/src/credentials.rs"
+    "test": "crates/fixo-storage/src/credentials.rs",
+    "case": "legacy_round_trip_and_wrong_key"
   },
   "test:src/__tests__/dashboard.test.ts": {
     "owner": "parity",
@@ -820,7 +842,8 @@
   "test:src/__tests__/direct-mode-config.test.ts": {
     "owner": "parity",
     "state": "partial",
-    "test": "apps/fixo/tests/native.rs"
+    "test": "apps/fixo/tests/native.rs",
+    "case": "custom_provider_import_is_metadata_only_and_never_overwrites"
   },
   "test:src/__tests__/duration-format.test.ts": {
     "owner": "parity",
@@ -926,9 +949,9 @@
   },
   "test:src/__tests__/lsp-pre-save.test.ts": {
     "owner": "parity",
-    "state": "partial",
-    "test": "crates/fixo-tools/src/lib.rs",
-    "case": "preflight_can_block_before_writing_or_report_warnings"
+    "state": "replaced",
+    "test": "apps/fixo/tests/native.rs",
+    "case": "diagnostics_review_in_memory_candidate_before_saving"
   },
   "test:src/__tests__/lsp-preflight.test.ts": {
     "owner": "parity",
@@ -970,7 +993,7 @@
     "owner": "parity",
     "state": "partial",
     "test": "apps/fixo/tests/native.rs",
-    "case": "bounded_repair_rechecks_and_preserves_first_failure"
+    "case": "completed_background_output_is_durable_and_dependencies_are_scoped"
   },
   "test:src/__tests__/os-sandbox.test.ts": {
     "owner": "parity",
@@ -1064,15 +1087,15 @@
   },
   "test:src/__tests__/repo-map-caps.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "replaced",
     "test": "crates/fixo-tools/src/index.rs",
-    "case": "refresh_only_reparses_changes_and_forgets_deletions"
+    "case": "ranked_maps_obey_caps_ignore_rules_and_deleted_sources"
   },
   "test:src/__tests__/repo-map-treesitter.test.ts": {
     "owner": "parity",
     "state": "partial",
-    "test": "crates/fixo-context/src/lib.rs",
-    "case": "native_grammars_load"
+    "test": "crates/fixo-tools/src/index.rs",
+    "case": "ranked_maps_obey_caps_ignore_rules_and_deleted_sources"
   },
   "test:src/__tests__/retry.test.ts": {
     "owner": "parity",
@@ -1089,7 +1112,8 @@
   "test:src/__tests__/runtime.test.ts": {
     "owner": "parity",
     "state": "partial",
-    "test": "apps/fixo/tests/native.rs"
+    "test": "crates/fixo-storage/src/lib.rs",
+    "case": "interrupted_session_keeps_last_complete_group"
   },
   "test:src/__tests__/sandbox-mode.test.ts": {
     "owner": "parity",
@@ -1160,8 +1184,8 @@
   "test:src/__tests__/staging.test.ts": {
     "owner": "parity",
     "state": "partial",
-    "test": "crates/fixo-workspace/src/lib.rs",
-    "case": "preserves_preexisting_edits_and_detects_conflicts"
+    "test": "apps/fixo/tests/native.rs",
+    "case": "interrupted_mutations_recover_via_sqlite_without_overwriting_user_edits"
   },
   "test:src/__tests__/state-dir.test.ts": {
     "owner": "parity",
@@ -1250,7 +1274,8 @@
   "test:src/__tests__/workspace-guard.test.ts": {
     "owner": "parity",
     "state": "partial",
-    "test": "apps/fixo/tests/native.rs"
+    "test": "crates/fixo-workspace/src/lib.rs",
+    "case": "protected_paths"
   },
   "test:src/__tests__/worktree.test.ts": {
     "owner": "parity",

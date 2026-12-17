@@ -13,6 +13,7 @@ workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+scraper = { version = "0.24", default-features = false }
 fixo-workspace.workspace = true
 serde_yaml_ng.workspace = true
 dirs.workspace = true

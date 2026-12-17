@@ -42,7 +42,7 @@ pub fn allowed(path: &Path) -> bool {
             _ => false,
         })
 }
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Change {
     pub before: Option<String>,
     pub after_hash: Option<String>,
@@ -50,7 +50,34 @@ pub struct Change {
     pub original_mode: Option<u32>,
 }
 pub type WriteCheck = fn(&Path, &str) -> Result<Option<String>>;
+type Journal = Box<dyn Fn(&serde_json::Value) -> Result<()> + Send + Sync>;
+pub struct Draft {
+    pub path: PathBuf,
+    pub content: String,
+    pub before: Option<String>,
+}
+impl Draft {
+    pub fn diff(&self) -> String {
+        let mut opts = diffy::DiffOptions::new();
+        let label = self.path.display();
+        opts.set_original_filename(if self.before.is_some() {
+            format!("a/{label}")
+        } else {
+            "/dev/null".into()
+        });
+        opts.set_modified_filename(format!("b/{label}"));
+        opts.create_patch(self.before.as_deref().unwrap_or_default(), &self.content)
+            .to_string()
+    }
+}
+enum WriteMode {
+    Live,
+    Preview(Option<Draft>),
+}
 pub struct Workspace {
+    mode: WriteMode,
+    journal: Option<Journal>,
+    pub journal_pending: bool,
     pub write_check: Option<WriteCheck>,
     pub block_invalid: bool,
     pub warning: Option<String>,
@@ -78,6 +105,9 @@ impl Workspace {
             "choose a project directory"
         );
         Ok(Self {
+            mode: WriteMode::Live,
+            journal: None,
+            journal_pending: false,
             write_check: None,
             block_invalid: false,
             warning: None,
@@ -85,6 +115,72 @@ impl Workspace {
             reads: HashMap::new(),
             changes: BTreeMap::new(),
         })
+    }
+    /// Persist a single transition with the prior ledger before touching the
+    /// destination. A rename has two transitions, including its rollback path.
+    pub fn set_journal(
+        &mut self,
+        writer: impl Fn(&serde_json::Value) -> Result<()> + Send + Sync + 'static,
+    ) {
+        self.journal = Some(Box::new(writer));
+    }
+    fn prepare(
+        &mut self,
+        path: &Path,
+        before: Option<&str>,
+        original_mode: Option<u32>,
+        next: Option<&str>,
+    ) -> Result<()> {
+        if let Some(change) = self.changes.get(path) {
+            self.check(path, change)?;
+        }
+        let Some(write) = &self.journal else {
+            return Ok(());
+        };
+        let mut intended = self.changes.get(path).cloned().unwrap_or_else(|| Change {
+            before: before.map(str::to_owned),
+            original_mode,
+            after_hash: None,
+        });
+        intended.after_hash = next.map(|s| digest(s.as_bytes()));
+        write(&serde_json::json!({"intentVersion":1,"applied":self.changes,"path":path,"intended":intended})).context("could not persist edit intent")?;
+        self.journal_pending = true;
+        Ok(())
+    }
+    /// Old ledgers contain a path map. An interrupted write also contains a
+    /// candidate transition. Only recognize the before and after hashes.
+    pub fn load_changes(&mut self, mut data: serde_json::Value) -> Result<()> {
+        if data.get("intentVersion").and_then(|v| v.as_u64()) != Some(1) {
+            self.changes = serde_json::from_value(data)?;
+            return Ok(());
+        }
+        let path: PathBuf = serde_json::from_value(data["path"].take())?;
+        let intended: Change = serde_json::from_value(data["intended"].take())?;
+        let mut applied: BTreeMap<PathBuf, Change> =
+            serde_json::from_value(data["applied"].take())?;
+        let file = self.resolve(&path)?;
+        let actual = if file.try_exists()? {
+            Some(digest(self.inspect(&path)?.as_bytes()))
+        } else {
+            None
+        };
+        let original = intended.before.as_deref().map(|s| digest(s.as_bytes()));
+        let prior = applied.get(&path).map_or(&original, |c| &c.after_hash);
+        if actual == intended.after_hash {
+            if original == actual {
+                applied.remove(&path);
+            } else {
+                applied.insert(path, intended);
+            }
+        } else {
+            ensure!(
+                &actual == prior,
+                "conflict after interrupted edit: {}",
+                path.display()
+            );
+        }
+        self.changes = applied;
+        Ok(())
     }
     pub fn platform(&self) -> bool {
         (self.root.join("src/workspace-guard.ts").is_file()
@@ -181,6 +277,15 @@ impl Workspace {
         items.sort();
         Ok(items)
     }
+    pub fn preview_next(&mut self) {
+        self.mode = WriteMode::Preview(None);
+    }
+    pub fn take_preview(&mut self) -> Option<Draft> {
+        match std::mem::replace(&mut self.mode, WriteMode::Live) {
+            WriteMode::Live => None,
+            WriteMode::Preview(draft) => draft,
+        }
+    }
     pub fn write(&mut self, path: &Path, content: &str) -> Result<()> {
         self.ensure_editable(path)?;
         ensure!(
@@ -226,6 +331,14 @@ impl Workspace {
             );
             self.warning = Some(warning)
         }
+        if let WriteMode::Preview(draft) = &mut self.mode {
+            *draft = Some(Draft {
+                path: path.to_owned(),
+                content: content.to_owned(),
+                before,
+            });
+            return Ok(());
+        }
         if !parent.exists() {
             fs::create_dir_all(parent)?;
         }
@@ -237,6 +350,7 @@ impl Workspace {
                 .set_permissions(file.metadata()?.permissions())?
         }
         tmp.as_file().sync_all()?;
+        self.prepare(path, before.as_deref(), original_mode, Some(content))?;
         if let Some(ref original) = before {
             ensure!(
                 self.resolve(path)? == file && fs::read(&file)? == original.as_bytes(),
@@ -260,11 +374,19 @@ impl Workspace {
         Ok(())
     }
     pub fn delete(&mut self, path: &Path) -> Result<()> {
+        ensure!(
+            matches!(self.mode, WriteMode::Live),
+            "cannot delete while drafting"
+        );
         self.ensure_editable(path)?;
         let before = self.current(path)?;
         let file = self.resolve(path)?;
         let original_mode = mode(&file)?;
-        ensure!(fs::read(&file)? == before.as_bytes(), "concurrent change");
+        self.prepare(path, Some(&before), original_mode, None)?;
+        ensure!(
+            self.resolve(path)? == file && fs::read(&file)? == before.as_bytes(),
+            "concurrent change"
+        );
         fs::remove_file(&file)?;
         self.reads.remove(path);
         let record = self.changes.entry(path.into()).or_insert(Change {
@@ -279,6 +401,10 @@ impl Workspace {
         Ok(())
     }
     pub fn rename(&mut self, from: &Path, to: &Path) -> Result<()> {
+        ensure!(
+            matches!(self.mode, WriteMode::Live),
+            "cannot rename while drafting"
+        );
         self.ensure_editable(from)?;
         self.ensure_editable(to)?;
         let source = self.resolve(from)?;
@@ -293,6 +419,8 @@ impl Workspace {
         tmp.as_file()
             .set_permissions(source.metadata()?.permissions())?;
         tmp.as_file().sync_all()?;
+        self.prepare(to, None, None, Some(&content))?;
+        ensure!(self.resolve(to)? == target, PolicyError::Path);
         tmp.persist_noclobber(&target)?;
         let hash = digest(content.as_bytes());
         self.reads.insert(to.into(), hash.clone());
@@ -425,8 +553,27 @@ impl Workspace {
         Ok(format!("{:x}", hasher.finalize()))
     }
     pub fn undo(&mut self) -> Result<()> {
-        self.fingerprint()?;
+        // Another undo may have stopped midway. Validate every remaining target
+        // before restoring any, and leave already-restored files untouched.
+        let mut pending = vec![];
         for (path, change) in &self.changes {
+            let file = self.resolve(path)?;
+            let restored = match &change.before {
+                Some(original) => {
+                    file.try_exists()?
+                        && self.inspect(path)? == *original
+                        && change
+                            .original_mode
+                            .is_none_or(|value| mode(&file).ok().flatten() == Some(value))
+                }
+                None => !file.try_exists()?,
+            };
+            if !restored {
+                self.check(path, change)?;
+                pending.push((path, change));
+            }
+        }
+        for (path, change) in pending {
             let file = self.resolve(path)?;
             self.check(path, change)?;
             match &change.before {

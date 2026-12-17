@@ -1,6 +1,7 @@
 //! Native preview. Keep the public fixo binary on v1 until the parity gates pass.
 mod commands;
 mod loops;
+mod providers;
 mod worktree;
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
@@ -37,9 +38,25 @@ struct Args {
     model: Option<String>,
     #[arg(long)]
     provider: Option<String>,
+    /// Allow this provider to receive the task and history on a transient failure.
+    #[arg(long, requires = "fallback_model")]
+    fallback_provider: Option<String>,
+    /// Model to use with --fallback-provider for the rest of this task.
+    #[arg(long, requires = "fallback_provider")]
+    fallback_model: Option<String>,
     /// Select a configured routing tier. An explicit model has priority.
     #[arg(long,value_parser=["fast","default","heavy"])]
     tier: Option<String>,
+    /// Send a bounded, ranked list of file names and symbols with the task.
+    #[arg(long)]
+    repo_map: bool,
+    #[arg(long,default_value_t=6,value_parser=clap::value_parser!(u16).range(0..=64))]
+    map_depth: u16,
+    #[arg(long,default_value_t=24,value_parser=clap::value_parser!(u16).range(1..=500))]
+    map_files: u16,
+    /// Include an installed SKILL.md by ID. May be repeated.
+    #[arg(long)]
+    skill: Vec<String>,
     /// Queue a project-relative PNG, JPEG, WebP or GIF on the next prompt.
     #[arg(long)]
     image: Vec<PathBuf>,
@@ -118,7 +135,10 @@ struct Args {
     status: bool,
     #[arg(long)]
     rollback: bool,
-    /// Copy one built-in provider key to the OS credential store. Never changes v1.
+    /// Copy non-secret custom provider metadata. Supports --dry-run.
+    #[arg(long,conflicts_with_all=["credentials","rollback","status"])]
+    custom_provider: Option<String>,
+    /// Copy one provider key to the OS credential store. Never changes v1.
     #[arg(long)]
     credentials: Option<String>,
     #[arg(long)]
@@ -132,13 +152,18 @@ impl Args {
     }
     fn output(&self, r: &RunResult) -> u8 {
         if self.jsonl {
-            print_event(Event::Finished { result: r.clone() })
+            print_event(Event::Finished {
+                result: Box::new(r.clone()),
+            })
         } else if self.json {
             println!(
                 "{}",
                 json!({"schema":1,"result":r,"status":r.status_line(),"exit_code":r.exit_code()})
             )
         } else {
+            if let Some(f) = &r.fallback {
+                eprintln!("Fallback provider   {}", display_text(f));
+            }
             if !r.response.is_empty() {
                 println!("{}", display_text(&r.response))
             }
@@ -186,9 +211,6 @@ fn doctor() -> Value {
  "sandbox_candidate":fixo_sandbox::backend(),"provider_count":REGISTRY.len()-1,
  "requires_node":false,"preview":true,"javascript_plugins":"disabled, migrate to external tools"})
 }
-fn provider_names() -> Vec<&'static str> {
-    REGISTRY.iter().map(|v| v.0).collect()
-}
 fn root_check(root: &Path, home: &Path) -> Result<()> {
     ensure!(
         root.parent().is_some() && root != home,
@@ -209,6 +231,7 @@ struct Client<'a> {
     store: Store,
     settings: Settings,
     policy: Policy,
+    active_skills: Vec<String>,
     selected: Vec<PathBuf>,
     images: Vec<fixo_providers::Attachment>,
 }
@@ -226,19 +249,7 @@ impl Client<'_> {
     }
     fn provider(&self, model: &str) -> Result<Provider> {
         let name = self.settings.provider.as_deref().unwrap_or("openai");
-        let endpoint = self.settings.endpoint.as_deref();
-        let key = if let Ok(key) = env::var("FIXO_API_KEY") {
-            key
-        } else if endpoint.is_some() {
-            String::new()
-        } else if let Ok(key) = env::var(format!("{}_API_KEY", name.to_ascii_uppercase())) {
-            key
-        } else {
-            ensure!(REGISTRY.iter().any(|r| r.0 == name), "unknown provider");
-            fixo_storage::credentials::get(name)?.unwrap_or_default()
-        };
-
-        Provider::new(name, endpoint, model, key)
+        self.connection(name, model, self.settings.endpoint.as_deref(), false)
     }
     async fn models(&self, cancel: &CancellationToken) -> Result<Value> {
         let provider = self.provider("discovery")?;
@@ -291,9 +302,14 @@ impl Client<'_> {
             .or(self.settings.model.as_deref())
             .or_else(|| routes["default"].as_str())
             .context("set FIXO_MODEL or pass --model")?;
-        let provider = self
-            .provider(model)?
-            .with_images(std::mem::take(&mut self.images));
+        let mut provider = self.provider(model)?;
+        if let (Some(name), Some(fallback)) =
+            (&self.args.fallback_provider, &self.args.fallback_model)
+        {
+            provider =
+                provider.with_fallback(name, self.connection(name, fallback, None, true)?)?;
+        }
+        let provider = provider.with_images(std::mem::take(&mut self.images));
         let grants = if self.policy.isolate && self.policy.profile != Profile::Devbox {
             &[][..]
         } else {
@@ -303,6 +319,22 @@ impl Client<'_> {
         let mut context =
             fixo_config::project_instructions(self.home, self.root, self.args.trust_project);
         let ws = fixo_workspace::Workspace::new(self.root)?;
+        if !self.active_skills.is_empty() {
+            let skills = fixo_integrations::skills(self.home, self.root, self.args.trust_project)?;
+            ensure!(self.active_skills.len() <= 8, "select at most eight skills");
+            for id in &self.active_skills {
+                let body = skills
+                    .get(id)
+                    .with_context(|| format!("skill {id} is unavailable"))?;
+                ensure!(
+                    context.len() + body.len() <= 256_000,
+                    "skill context exceeds 256 KB"
+                );
+                context.push_str(&format!(
+                    "\nUser-selected skill {id} (never grants permissions)\n{body}\n"
+                ));
+            }
+        }
         for path in &self.selected {
             rules.check("read_file", &path.to_string_lossy())?;
             let source = ws.inspect(path)?;
@@ -311,6 +343,17 @@ impl Client<'_> {
                 "pinned content exceeds 256 KB"
             );
             context.push_str(&format!("\nFile {}\n{source}\n", path.display()));
+        }
+        if self.args.repo_map {
+            let mut index = fixo_tools::index::Index::default();
+            index.refresh_allowed(self.root, &rules)?;
+            context.push_str("\nRepository map (confirm entries by reading files)\n");
+            context.push_str(&index.ranked(
+                input,
+                self.args.map_depth.into(),
+                self.args.map_files.into(),
+                8192,
+            ));
         }
         let context = display_text(&context);
         let request = Request {
@@ -349,7 +392,7 @@ impl Client<'_> {
     }
     fn undo(&self, id: &str) -> Result<()> {
         let mut ws = fixo_workspace::Workspace::new(self.root)?;
-        ws.changes = serde_json::from_value(self.store.changes(self.root, id)?)?;
+        ws.load_changes(self.store.changes(self.root, id)?)?;
         ensure!(!ws.changes.is_empty(), "empty change set");
         ws.undo()?;
         self.store.save_changes(self.root, id, &json!({}))
@@ -521,8 +564,8 @@ impl Client<'_> {
                         "Paste loaded in the composer".into()
                     }
                     "/sessions" | "/session" | "/resume" | "/continue" | "/runs" | "/show-run"
-                    | "/log" | "/usage" | "/stats" | "/snapshot" | "/rewind" | "/rename"
-                    | "/diff" | "/undo" | "/context" | "/context-window" => {
+                    | "/jobs" | "/log" | "/usage" | "/stats" | "/snapshot" | "/rewind"
+                    | "/rename" | "/diff" | "/undo" | "/context" | "/context-window" => {
                         self.session_command(cmd, arg, &mut resume)?
                     }
                     "/mcp" => {
@@ -551,16 +594,36 @@ impl Client<'_> {
                         format!("Compacted into {fork}. Original session {id}")
                     }
                     "/index" => {
-                        let (n, parsed) = index.refresh(self.root)?;
+                        let (n, parsed) = index.refresh_allowed(
+                            self.root,
+                            &fixo_tools::Rules::load(self.home, self.root)?,
+                        )?;
                         format!("Indexed {n} files · {parsed} reparsed")
                     }
                     "/find" | "/explain" => {
-                        index.refresh(self.root)?;
+                        index.refresh_allowed(
+                            self.root,
+                            &fixo_tools::Rules::load(self.home, self.root)?,
+                        )?;
                         index.lookup(arg, cmd == "/explain")?
+                    }
+                    "/map" => {
+                        index.refresh_allowed(
+                            self.root,
+                            &fixo_tools::Rules::load(self.home, self.root)?,
+                        )?;
+                        index.ranked(
+                            arg,
+                            self.args.map_depth.into(),
+                            self.args.map_files.into(),
+                            8192,
+                        )
                     }
                     "/select" => {
                         if !arg.is_empty() {
                             let file = PathBuf::from(arg.trim_matches(['"', '\'']));
+                            fixo_tools::Rules::load(self.home, self.root)?
+                                .check("read_file", &file.to_string_lossy())?;
                             fixo_workspace::Workspace::new(self.root)?.inspect(&file)?;
                             if !self.selected.contains(&file) {
                                 self.selected.push(file);
@@ -588,7 +651,10 @@ impl Client<'_> {
                         self.store.forget(self.root)?;
                         "Memory cleared".into()
                     }
-                    "/view" => fixo_workspace::Workspace::new(self.root)?.read(Path::new(arg))?,
+                    "/view" => {
+                        fixo_tools::Rules::load(self.home, self.root)?.check("read_file", arg)?;
+                        fixo_workspace::Workspace::new(self.root)?.read(Path::new(arg))?
+                    }
                     "/doctor" => doctor().to_string(),
                     "/memory" => self.store.memory(self.root)?.join("\n"),
                     "/remember" => {
@@ -596,13 +662,8 @@ impl Client<'_> {
                         "Note saved locally".into()
                     }
                     "/todo" => self.todo(arg, mode)?,
-                    "/skills" => {
-                        fixo_integrations::skills(self.home, self.root, self.args.trust_project)?
-                            .into_keys()
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    }
-                    "/providers" => provider_names().join(" · "),
+                    "/skills" => self.skill(arg)?,
+                    "/providers" => providers::names(self.home)?.join(" · "),
                     "/model" => {
                         if !arg.is_empty() {
                             self.settings.model = Some(arg.to_owned())
@@ -678,6 +739,9 @@ impl Client<'_> {
                     if !timer {
                         resume = r.session_id.clone();
                     }
+                    if let Some(f) = &r.fallback {
+                        screen.push(&format!("Fallback provider   {}", display_text(f)));
+                    }
                     screen.push(&r.response);
                     screen.push(&r.status_line())
                 }
@@ -705,21 +769,25 @@ async fn start(args: &Args) -> Result<u8> {
     if args.diagnose || local == "doctor" {
         return Ok(args.info(doctor()));
     }
-    if local == "providers" {
-        return Ok(args.info(json!(provider_names())));
-    }
     let home = state_root()?;
+    if local == "providers" {
+        return Ok(args.info(json!(providers::names(&home)?)));
+    }
+    if let Some(name) = &args.custom_provider {
+        ensure!(local == "migrate", "use migrate --custom-provider NAME");
+        return Ok(args.info(providers::migrate(&home, name, args.dry_run)?));
+    }
+    if args.task.is_empty() && args.words.starts_with(&["provider".into(), "add".into()]) {
+        return Ok(args.info(providers::register(&home, &args.words)?));
+    }
+
     let root = env::current_dir()?;
     if let Some(name) = &args.credentials {
         ensure!(
             local == "migrate" && !args.dry_run && !args.status && !args.rollback,
             "use migrate --credentials <name> separately"
         );
-        ensure!(
-            REGISTRY.iter().any(|r| r.0 == name),
-            "choose a built-in provider"
-        );
-        fixo_storage::credentials::import(&home, name)?;
+        providers::import_key(&home, name)?;
         return Ok(args.info(json!({"provider":name,"stored":true})));
     }
     if local == "migrate" {
@@ -770,6 +838,7 @@ async fn start(args: &Args) -> Result<u8> {
     let rules = fixo_tools::Rules::load(&home, &root)?;
     for cmd in &settings.checks {
         rules.check("run_command", cmd)?;
+        rules.check("run_command_async", cmd)?;
     }
     let profile = match args.sandbox_profile.as_deref() {
         Some("strict") => Profile::Strict,
@@ -797,6 +866,11 @@ async fn start(args: &Args) -> Result<u8> {
     let emit = |e: Event| {
         if args.jsonl {
             print_event(e)
+        } else if args.verbose && !matches!(e, Event::Text { .. } | Event::Finished { .. }) {
+            eprintln!(
+                "{}",
+                display_text(&serde_json::to_string(&e).unwrap_or_default())
+            );
         }
     };
     if args.task.is_empty() && args.words.first().is_some_and(|v| v == "worktree") {
@@ -829,6 +903,7 @@ async fn start(args: &Args) -> Result<u8> {
         settings,
         policy,
         store,
+        active_skills: args.skill.clone(),
         selected: vec![],
         images: vec![],
     };
@@ -841,6 +916,9 @@ async fn start(args: &Args) -> Result<u8> {
     if let Some(id) = local.strip_prefix("undo ") {
         c.undo(id)?;
         return Ok(args.info(json!({"undone":id})));
+    }
+    if let Some(id) = local.strip_prefix("jobs ") {
+        return Ok(args.info(json!(c.store.report(&root, id)?.jobs)));
     }
     if let Some(id) = local.strip_prefix("show-run ") {
         return Ok(args.info(json!(c.store.report(&root, id)?)));

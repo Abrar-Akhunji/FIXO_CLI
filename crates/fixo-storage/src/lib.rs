@@ -71,6 +71,26 @@ impl Store {
             Value::Null
         })
     }
+    pub fn profile_names(&self) -> Result<Vec<String>> {
+        let mut stmt = self.db.prepare(
+            "SELECT substr(name,10) FROM preferences WHERE name GLOB 'provider:*' ORDER BY name",
+        )?;
+        Ok(stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+    pub fn add_profile(&self, name: &str, profile: &Value) -> Result<()> {
+        let k = format!("provider:{name}");
+        self.db.execute(
+            "INSERT OR IGNORE INTO preferences VALUES(?,?)",
+            params![k, profile.to_string()],
+        )?;
+        ensure!(
+            self.preference(&k)? == *profile,
+            "a different provider is already registered with this ID"
+        );
+        Ok(())
+    }
     pub fn set_preference(&self, name: &str, value: &Value) -> Result<()> {
         self.db.execute(
             "INSERT OR REPLACE INTO preferences VALUES(?,?)",
@@ -110,6 +130,11 @@ impl Store {
         )?;
         Ok(())
     }
+    pub fn checkpoint_jobs(&self, cwd: &Path, id: &str, jobs: &[Value]) -> Result<()> {
+        let changed=self.db.execute("UPDATE sessions SET outcome=json_set(outcome,'$.jobs',json(?)) WHERE workspace=? AND id=? AND original IS NULL AND json_extract(outcome,'$.reason')='unfinished run'",params![serde_json::to_string(jobs)?,workspace(cwd)?,id])?;
+        ensure!(changed == 1, "job journal not writable");
+        Ok(())
+    }
     pub fn checkpoint(&self, cwd: &Path, id: &str, history: &[Message]) -> Result<()> {
         let changed=self.db.execute("UPDATE sessions SET history=?,updated=unixepoch() WHERE workspace=? AND id=? AND original IS NULL AND json_extract(outcome,'$.reason')='unfinished run'",params![serde_json::to_string(history)?,workspace(cwd)?,id])?;
         ensure!(changed == 1, "run journal not writable");
@@ -141,6 +166,25 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+    /// A separate connection lets a synchronous worker journal its changes
+    /// without borrowing the conversation store across a model await point.
+    pub fn edit_journal(
+        &self,
+        cwd: &Path,
+        id: &str,
+    ) -> Result<impl Fn(&Value) -> Result<()> + Send + Sync + use<>> {
+        let db = self.db.path().context("missing database path")?.to_owned();
+        let project = workspace(cwd)?;
+        let id = id.to_owned();
+        Ok(move |changes: &Value| {
+            let db = Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            db.execute(
+                "INSERT OR REPLACE INTO changes VALUES(?,?,?)",
+                params![id, project, changes.to_string()],
+            )?;
+            Ok(())
+        })
     }
     pub fn save_changes(&self, cwd: &Path, id: &str, changes: &Value) -> Result<()> {
         self.db.execute(

@@ -27,6 +27,13 @@ impl Activity {
                 self.errors += usize::from(!ok);
                 self.phase = "Thinking".into()
             }
+            Event::Fallback { provider, model } => {
+                self.phase = format!(
+                    "Switching to {} / {}",
+                    display_text(&provider),
+                    display_text(&model)
+                )
+            }
             Event::Retry { attempt, delay_ms } => {
                 self.phase = format!("Retry {attempt} in {}", duration(delay_ms))
             }

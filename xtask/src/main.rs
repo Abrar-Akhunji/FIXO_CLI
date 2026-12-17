@@ -71,8 +71,10 @@ fn audit(release: bool) -> Result<()> {
         );
         match row["state"].as_str() {
             Some("pending") => pending += 1,
-            Some("partial") => partial += 1,
-            Some("preserved" | "corrected" | "replaced") => {
+            Some(state @ ("partial" | "preserved" | "corrected" | "replaced")) => {
+                if state == "partial" {
+                    partial += 1;
+                }
                 let test = row["test"].as_str().context("missing test path")?;
                 ensure!(
                     test.ends_with(".rs") && Path::new(test).is_file(),

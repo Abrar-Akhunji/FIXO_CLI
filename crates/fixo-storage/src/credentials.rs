@@ -63,6 +63,28 @@ pub fn get(provider: &str) -> Result<Option<String>> {
         Err(_) => bail!("OS credential store unavailable, use FIXO_API_KEY"),
     }
 }
+fn metadata(entry: &Value) -> Result<Value> {
+    let p = entry
+        .get("custom")
+        .context("no custom provider definition")?;
+    Ok(
+        serde_json::json!({"displayName":p["displayName"].as_str().context("missing display name")?,"baseUrl":p["baseUrl"].as_str().context("missing endpoint")?,"openAICompat":p["openAICompat"].as_bool().context("missing protocol")?}),
+    )
+}
+pub fn legacy_profile(home: &Path, provider: &str) -> Result<Value> {
+    let doc: Value =
+        serde_json::from_str(&read(home, "providers.json")?).context("invalid provider file")?;
+    metadata(&doc[provider])
+}
+pub fn import_custom(home: &Path, provider: &str, profile: &Value, account: &str) -> Result<()> {
+    let doc: Value =
+        serde_json::from_str(&read(home, "providers.json")?).context("invalid provider file")?;
+    ensure!(
+        metadata(&doc[provider])? == *profile,
+        "provider definition differs from legacy settings"
+    );
+    save_key(home, &doc[provider]["apiKey"], account)
+}
 pub fn import(home: &Path, provider: &str) -> Result<()> {
     let proxy = provider == "proxy";
     let input = read(
@@ -83,6 +105,9 @@ pub fn import(home: &Path, provider: &str) -> Result<()> {
         doc[provider].get("custom").is_none(),
         "custom provider needs explicit configuration"
     );
+    save_key(home, value, provider)
+}
+fn save_key(home: &Path, value: &Value, provider: &str) -> Result<()> {
     let secret = decode(home, value.as_str().context("provider not present")?)?;
     if let Some(current) = get(provider)? {
         ensure!(

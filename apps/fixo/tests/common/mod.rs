@@ -42,17 +42,28 @@ pub fn serve(responses: Vec<Value>) -> Result<(String, thread::JoinHandle<Result
                     line.starts_with("GET /v1/models "),
                     "expected models request"
                 );
+            } else if response["_anthropic"] == true {
+                ensure!(
+                    line.starts_with("POST /v1/messages "),
+                    "expected Anthropic request"
+                );
             } else {
                 ensure!(
                     line.starts_with("POST /v1/chat/completions "),
                     "unexpected request"
                 );
             }
+            let mut auth = vec![];
             loop {
                 line.clear();
                 ensure!(reader.read_line(&mut line)? > 0, "unexpected eof");
                 if line.trim().is_empty() {
                     break;
+                }
+                if line.to_ascii_lowercase().starts_with("authorization:")
+                    || line.to_ascii_lowercase().starts_with("x-api-key:")
+                {
+                    auth.push(line.trim().to_ascii_lowercase());
                 }
                 if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
                     len = n.trim().parse::<usize>()?
@@ -67,6 +78,38 @@ pub fn serve(responses: Vec<Value>) -> Result<(String, thread::JoinHandle<Result
                 ensure!(req["model"] == "test", "wrong model");
                 req
             };
+            if let Some(expected) = response["_auth"].as_str() {
+                ensure!(auth == [expected], "unexpected credential");
+            }
+            if let Some(expected) = response["_tool"].as_str() {
+                if response["_anthropic"] == true {
+                    ensure!(
+                        req["system"].is_string()
+                            && req["tools"].as_array().is_some_and(|ts| ts
+                                .iter()
+                                .any(|x| x["name"] == expected && x.get("input_schema").is_some())),
+                        "invalid anthropic tool request"
+                    );
+                } else {
+                    ensure!(
+                        req["messages"][0]["role"] == "system"
+                            && req["tools"].as_array().is_some_and(|ts| ts
+                                .iter()
+                                .any(|x| x["function"]["name"] == expected)),
+                        "invalid chat request"
+                    );
+                }
+            }
+            if response["_context"] == true {
+                let sys = req["messages"][0]["content"].as_str().unwrap_or_default();
+                ensure!(
+                    sys.contains("use a fixture")
+                        && sys.contains("visible_symbol")
+                        && !sys.contains("disallowed_symbol")
+                        && !sys.contains("untrusted-instruction"),
+                    "incorrect context"
+                );
+            }
             let status = response["_http"].as_u64().unwrap_or(200);
             if response["_image"] == true {
                 let input = &req["messages"][1]["content"];
@@ -88,7 +131,24 @@ pub fn serve(responses: Vec<Value>) -> Result<(String, thread::JoinHandle<Result
                 }
                 continue;
             }
-            let data = response.to_string();
+            if let Some(expected) = response["_required_text"].as_str() {
+                ensure!(
+                    req["messages"].to_string().contains(expected),
+                    "missing prerequisite output"
+                );
+            }
+            let mut data = response.to_string();
+            if data.contains("$PREVIOUS_JOB") {
+                let last = req["messages"]
+                    .as_array()
+                    .and_then(|rows| rows.last())
+                    .and_then(|row| row["content"].as_str())
+                    .unwrap_or_default();
+                let job: Value = serde_json::from_str(last)?;
+                let id = job["jobId"].as_str().unwrap_or_default();
+                ensure!(!id.is_empty(), "missing job ID");
+                data = data.replace("$PREVIOUS_JOB", id);
+            }
             write!(
                 client,
                 "HTTP/1.1 {status} Test\r\nRetry-After: 0\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

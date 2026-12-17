@@ -275,7 +275,7 @@ async fn lsp(root: &Path, policy: Policy, call: &ToolCall) -> Result<String> {
             .is_some_and(|s| character <= s.trim_end_matches('\r').encode_utf16().count() as u64),
         "position outside file"
     );
-    let (mut client, uri) = open_document(&ws, policy, path, &content).await?;
+    let (mut client, uri, _) = open_document(&ws, policy, path, &content).await?;
     let mut params =
         json!({"textDocument":{"uri":uri.as_str()},"position":{"line":line,"character":character}});
     let method = match call.name.as_str() {
@@ -296,7 +296,7 @@ async fn open_document(
     policy: Policy,
     path: &Path,
     content: &str,
-) -> Result<(Rpc, reqwest::Url)> {
+) -> Result<(Rpc, reqwest::Url, bool)> {
     let root = ws.root();
     let (lang, cmd, stdio) = match path.extension().and_then(|e| e.to_str()) {
         Some("ts" | "tsx" | "mts" | "cts") => ("typescript", "typescript-language-server", true),
@@ -316,13 +316,84 @@ async fn open_document(
         vec![]
     };
     let mut client = Rpc::new(policy.server(root, cmd, &argv)?, true)?;
-    client.request("initialize",json!({"processId":std::process::id(),"rootUri":root_uri.as_str(),"capabilities":{},"workspaceFolders":[{"uri":root_uri.as_str(),"name":"workspace"}]})).await?;
+    let init=client.request("initialize",json!({"processId":std::process::id(),"rootUri":root_uri.as_str(),"capabilities":{"textDocument":{"diagnostic":{},"publishDiagnostics":{"versionSupport":true}}},"workspaceFolders":[{"uri":root_uri.as_str(),"name":"workspace"}]})).await?;
     client.notify("initialized", json!({})).await?;
     client.notify("textDocument/didOpen",json!({"textDocument":{"uri":uri.as_str(),"languageId":lang,"version":1,"text":content}})).await?;
 
-    Ok((client, uri))
+    Ok((
+        client,
+        uri,
+        init["capabilities"]["diagnosticProvider"].is_object(),
+    ))
 }
 
+#[derive(Debug, Default)]
+pub struct Diagnostics {
+    pub errors: usize,
+    pub summaries: Vec<String>,
+}
+fn normalize(diagnostics: &Value) -> Result<Diagnostics> {
+    let items = diagnostics
+        .as_array()
+        .context("invalid diagnostic response")?;
+    let mut report = Diagnostics::default();
+    for item in items {
+        let Some(message) = item["message"].as_str().filter(|m| !m.is_empty()) else {
+            continue;
+        };
+        let code = item["severity"].as_u64().unwrap_or(1);
+        let label = match code {
+            1 => "error",
+            2 => "warning",
+            3 => "information",
+            4 => "hint",
+            _ => continue,
+        };
+        report.errors += usize::from(code == 1);
+        if report.summaries.len() < 12 {
+            let line = item["range"]["start"]["line"]
+                .as_u64()
+                .unwrap_or_default()
+                .saturating_add(1);
+            let source = item["source"].as_str().unwrap_or("LSP");
+            report.summaries.push(format!(
+                "{} line {line} {label} {} {}",
+                source.chars().take(64).collect::<String>(),
+                item.get("code")
+                    .map(|v| v.to_string().chars().take(64).collect::<String>())
+                    .unwrap_or_default(),
+                message.chars().take(300).collect::<String>()
+            ));
+        }
+    }
+    Ok(report)
+}
+/// Send the in-memory candidate only, never a temporary project file.
+pub async fn pre_save(
+    root: &Path,
+    policy: Policy,
+    path: &Path,
+    text: &str,
+    cancel: &CancellationToken,
+) -> Result<Diagnostics> {
+    let work = async {
+        let ws = Workspace::new(root)?;
+        let (mut rpc, uri, pull) = open_document(&ws, policy, path, text).await?;
+        let data = if pull {
+            let report = rpc
+                .request(
+                    "textDocument/diagnostic",
+                    json!({"textDocument":{"uri":uri.as_str()}}),
+                )
+                .await?;
+            report["items"].clone()
+        } else {
+            rpc.diagnostics(uri.as_str()).await?
+        };
+        normalize(&data)
+    };
+    tokio::select! {biased;_=cancel.cancelled()=>bail!("cancelled"),r=tokio::time::timeout(Duration::from_secs(2),work)=>r.context("diagnostics timed out")?}
+}
 fn locations(ws: &Workspace, path: &Path, result: &Value) -> Vec<(PathBuf, u32)> {
     let Some(rows) = result.as_array() else {
         return vec![];
@@ -373,7 +444,7 @@ impl Extensions {
         let work = async {
             let ws = Workspace::new(root)?;
             let content = ws.inspect(path)?;
-            let (mut client, uri) = open_document(&ws, policy, path, &content).await?;
+            let (mut client, uri, _) = open_document(&ws, policy, path, &content).await?;
             for (symbol, line, character) in targets.iter().take(4) {
                 let params = json!({"textDocument":{"uri":uri.as_str()},"position":{"line":line,"character":character},"context":{"includeDeclaration":false}});
                 let result = client.request("textDocument/references", params).await?;
@@ -392,6 +463,17 @@ impl Extensions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preflight_severity_and_location_are_normalized() -> Result<()> {
+        let r = normalize(
+            &json!([null,{},{"severity":1,"message":"wrong type","source":"rustc","code":"E001","range":{"start":{"line":2}}},{"severity":2,"message":"unused"},{"severity":4,"message":"hint"}]),
+        )?;
+        assert_eq!(r.errors, 1);
+        assert_eq!(r.summaries.len(), 3);
+        assert!(r.summaries[0].contains("rustc line 3 error"));
+        assert!(r.summaries[0].contains("E001"));
+        Ok(())
+    }
     #[test]
     fn references_exclude_origin_protected_and_unrelated_uris() -> Result<()> {
         let t = tempfile::tempdir()?;

@@ -192,6 +192,25 @@ impl Tools {
         paths.retain(|path| !self.edits.contains(path));
         Ok(paths)
     }
+    /// Reuse the same argument validation, read-set and patch machinery as
+    /// execution. Only the final filesystem write is deferred.
+    pub fn draft(
+        &mut self,
+        call: &ToolCall,
+        grants: &[PathBuf],
+    ) -> Result<Option<fixo_workspace::Draft>> {
+        if !matches!(
+            call.name.as_str(),
+            "write_file" | "str_replace" | "insert_after" | "replace_range" | "apply_patch"
+        ) {
+            return Ok(None);
+        }
+        self.ws.preview_next();
+        let result = self.execute_once(call, grants);
+        let draft = self.ws.take_preview();
+        result?;
+        Ok(draft)
+    }
     pub fn execute(&mut self, call: &ToolCall) -> Result<String> {
         self.execute_once(call, &[])
     }
@@ -270,7 +289,11 @@ impl Tools {
                 self.inspected.insert(path.into());
                 return Ok(text);
             }
-            "list_dir" => return Ok(serde_json::to_string(&self.ws.list(path)?)?),
+            "list_dir" => {
+                let mut entries = self.ws.list(path)?;
+                entries.retain(|p| self.rules.check("read_file", &p.to_string_lossy()).is_ok());
+                return Ok(serde_json::to_string(&entries)?);
+            }
             "extract_symbols" | "extract_imports" => {
                 self.rules.check("read_file", arg("path"))?;
                 let content = self.ws.inspect(path)?;
@@ -452,6 +475,37 @@ mod tests {
                 .iter()
                 .all(|t| !t.about.is_empty() && t.about.chars().count() <= 800)
         );
+    }
+    #[test]
+    fn directory_listing_respects_workspace_and_read_denials() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        fs::create_dir(root.join(".fixo"))?;
+        fs::write(
+            root.join(".fixo/permissions.json"),
+            json!({"rules":[{"decision":"deny","pattern":"Read(secret*)"}]}).to_string(),
+        )?;
+        for f in ["secret.rs", "lib.rs", ".env", "main.rs", "credentials.json"] {
+            fs::write(root.join(f), "")?;
+        }
+        let mut tools = Tools::new(root, AgentMode::Explore, vec![])?;
+        tools.rules = Rules::load(root, root)?;
+        let result = tools.execute(&call("list_dir", json!({})))?;
+        assert_eq!(
+            serde_json::from_str::<Value>(&result)?,
+            json!(["lib.rs", "main.rs"])
+        );
+        assert!(
+            tools
+                .execute(&call("list_dir", json!({"path":"../"})))
+                .is_err()
+        );
+        assert!(
+            tools
+                .execute(&call("read_file", json!({"path":"secret.rs"})))
+                .is_err()
+        );
+        Ok(())
     }
     #[test]
     fn dispatch_rechecks_mode_and_exact_grants() -> Result<()> {

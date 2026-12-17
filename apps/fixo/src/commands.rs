@@ -1,7 +1,7 @@
 //! Local commands never send their arguments or session data to a provider.
 use super::*;
 use fixo_core::Message;
-pub const HELP: &str = "Sessions   /new  /sessions  /resume [ID]  /continue  /rename NAME  /snapshot [NAME]  /rewind TURN  /log  /stats  /runs  /show-run [ID]  /usage  /compact  /context  /context-window\nWorkspace  /diff [ID]  /undo [ID]  /view PATH  /index  /find QUERY  /explain QUERY  /select PATH  /unselect  /memory  /remember NOTE  /forget confirm  /todo help  /skills  /mcp list  /trust  /test  /review  /fix-tests  /fix-ci\nAgent      /model NAME  /model-routing [TIER MODEL]  /providers  /image PATH  /loop 30s PROMPT  /mode PLAN|BUILD|EXPLORE  /plan TASK  /view-plan  /run-plan REVISION\nTerminal   /theme  /variant  /pastes  /edit ID  /telemetry [on|off]  /clear  /doctor  /help  /exit";
+pub const HELP: &str = "Sessions   /new  /sessions  /resume [ID]  /continue  /rename NAME  /snapshot [NAME]  /rewind TURN  /log  /stats  /runs  /jobs [ID]  /show-run [ID]  /usage  /compact  /context  /context-window\nWorkspace  /diff [ID]  /undo [ID]  /view PATH  /index  /map [QUERY]  /find QUERY  /explain QUERY  /select PATH  /unselect  /memory  /remember NOTE  /forget confirm  /todo help  /skills [use ID|show ID|clear]  /mcp list  /trust  /test  /review  /fix-tests  /fix-ci\nAgent      /model NAME  /model-routing [TIER MODEL]  /providers  /image PATH  /loop 30s PROMPT  /mode PLAN|BUILD|EXPLORE  /plan TASK  /view-plan  /run-plan REVISION\nTerminal   /theme  /variant  /pastes  /edit ID  /telemetry [on|off]  /clear  /doctor  /help  /exit";
 impl Client<'_> {
     pub(super) fn routing(&self, arg: &str) -> Result<String> {
         let mut map = self.store.preference("routing")?;
@@ -43,6 +43,39 @@ impl Client<'_> {
             self.store.metric_count()?
         ))
     }
+    pub(super) fn skill(&mut self, arg: &str) -> Result<String> {
+        let skills = fixo_integrations::skills(self.home, self.root, self.args.trust_project)?;
+        if arg == "clear" {
+            self.active_skills.clear();
+            return Ok("Cleared active skills".into());
+        }
+        if matches!(arg, "" | "list") {
+            return Ok(skills
+                .keys()
+                .map(|id| {
+                    if self.active_skills.contains(id) {
+                        format!("{id}  (active)")
+                    } else {
+                        id.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n"));
+        }
+        let (op, id) = arg
+            .split_once(' ')
+            .context("use /skills list | use ID | show ID | clear")?;
+        let text = skills.get(id).context("skill unavailable")?;
+        if op == "show" {
+            return Ok(text.clone());
+        }
+        ensure!(op == "use", "use /skills list | use ID | show ID | clear");
+        if !self.active_skills.iter().any(|v| v == id) {
+            ensure!(self.active_skills.len() < 8, "select at most eight skills");
+            self.active_skills.push(id.into());
+        }
+        Ok(format!("Active skill   {id}"))
+    }
     pub(super) fn queue_image(&mut self, arg: &str) -> Result<String> {
         match arg {
             "clear" => self.images.clear(),
@@ -51,6 +84,8 @@ impl Client<'_> {
             path => {
                 ensure!(self.images.len() < 4, "maximum four images per task");
                 let ws = fixo_workspace::Workspace::new(self.root)?;
+                fixo_tools::Rules::load(self.home, self.root)?
+                    .check("read_file", path.trim_matches('"'))?;
                 self.images.push(fixo_providers::Attachment::load(
                     &ws.resolve(Path::new(path.trim_matches('"')))?,
                 )?);
@@ -168,7 +203,7 @@ impl Client<'_> {
         }
         let target = if matches!(
             cmd,
-            "/log" | "/diff" | "/show-run" | "/undo" | "/resume" | "/continue"
+            "/log" | "/diff" | "/show-run" | "/jobs" | "/undo" | "/resume" | "/continue"
         ) {
             arg
         } else {
@@ -202,6 +237,7 @@ impl Client<'_> {
                 db.label(root, &id, arg)?;
                 format!("Renamed {id}")
             }
+            "/jobs" => serde_json::to_string_pretty(&db.report(root, &id)?.jobs)?,
             "/show-run" => serde_json::to_string_pretty(&db.report(root, &id)?)?,
             "/log" => history
                 .iter()
@@ -254,7 +290,7 @@ impl Client<'_> {
             }
             "/diff" => {
                 let mut ws = fixo_workspace::Workspace::new(root)?;
-                ws.changes = serde_json::from_value(db.changes(root, &id)?)?;
+                ws.load_changes(db.changes(root, &id)?)?;
                 ws.diff()?
             }
             "/undo" => {

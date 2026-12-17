@@ -2,6 +2,7 @@
 //! persistent copy of repository source is required for search.
 use super::*;
 use std::collections::BTreeMap;
+#[derive(Clone)]
 struct File {
     hash: String,
     definitions: Vec<String>,
@@ -13,6 +14,9 @@ pub struct Index {
 }
 impl Index {
     pub fn refresh(&mut self, root: &Path) -> Result<(usize, usize)> {
+        self.refresh_allowed(root, &Rules::default())
+    }
+    pub fn refresh_allowed(&mut self, root: &Path, rules: &Rules) -> Result<(usize, usize)> {
         let mut ws = Workspace::new(root)?;
         let mut builder = ignore::WalkBuilder::new(ws.root());
         builder
@@ -27,7 +31,16 @@ impl Index {
             ensure!(n < 50_000, "index exceeds 50,000 entries");
             let entry = entry?;
             let path = entry.path().strip_prefix(ws.root())?;
-            if !entry.file_type().is_some_and(|t| t.is_file()) || !allowed(path) {
+            if !entry.file_type().is_some_and(|t| t.is_file())
+                || !allowed(path)
+                || rules.check("read_file", &path.to_string_lossy()).is_err()
+                || rules
+                    .check("extract_symbols", &path.to_string_lossy())
+                    .is_err()
+                || rules
+                    .check("extract_imports", &path.to_string_lossy())
+                    .is_err()
+            {
                 continue;
             }
             let Ok(source) = ws.read(path) else { continue };
@@ -35,10 +48,10 @@ impl Index {
                 .checked_sub(source.len())
                 .context("index exceeds 64 MB")?;
             let hash = fixo_workspace::digest(source.as_bytes());
-            let file = if let Some(old) = self.files.remove(path)
+            let file = if let Some(old) = self.files.get(path)
                 && old.hash == hash
             {
-                old
+                old.clone()
             } else {
                 parsed += 1;
                 File {
@@ -51,6 +64,84 @@ impl Index {
         }
         self.files = next;
         Ok((self.files.len(), parsed))
+    }
+    /// Rank files by query terms in paths and identifiers and by the number
+    /// of other files importing their module. Break ties by path so the same
+    /// tree and prompt produce a stable map on every refresh.
+    pub fn ranked(&self, query: &str, max_depth: usize, per_dir: usize, bytes: usize) -> String {
+        use std::collections::BTreeSet;
+        fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+            text.split(|c: char| !c.is_alphanumeric() && c != '_')
+                .filter(|w| w.len() > 1)
+                .map(str::to_lowercase)
+        }
+        let terms = words(query).take(48).collect::<BTreeSet<_>>();
+        let mut imports = BTreeMap::<String, usize>::new();
+        for file in self.files.values() {
+            for word in file
+                .imports
+                .iter()
+                .flat_map(|s| words(s))
+                .collect::<BTreeSet<_>>()
+            {
+                *imports.entry(word).or_default() += 1;
+            }
+        }
+        let mut ranked = Vec::new();
+        for (path, file) in &self.files {
+            if path.components().count() > max_depth.saturating_add(1) {
+                continue;
+            }
+            let stem = path
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_lowercase();
+            let name = path.to_string_lossy();
+            let score = words(&name).filter(|w| terms.contains(w)).count() * 20
+                + file
+                    .definitions
+                    .iter()
+                    .filter(|d| words(d).any(|w| terms.contains(&w)))
+                    .count()
+                    .min(10)
+                    * 8
+                + imports.get(&stem).copied().unwrap_or_default().min(12)
+                + usize::from(!file.definitions.is_empty());
+            ranked.push((std::cmp::Reverse(score), path, file));
+        }
+        ranked.sort_by_key(|&(score, path, _)| (score, path));
+        let mut counts = BTreeMap::new();
+        let mut result = String::new();
+        for (_, path, file) in ranked {
+            let count = counts.entry(path.parent()).or_insert(0usize);
+            if *count >= per_dir {
+                continue;
+            }
+            let mut row = path.to_string_lossy().to_string();
+            if row.len() + result.len() + 1 > bytes {
+                continue;
+            }
+            let mut symbols = file.definitions.iter().collect::<Vec<_>>();
+            symbols.sort_by_key(|s| !words(s).any(|w| terms.contains(&w)));
+            for symbol in symbols.iter().take(6) {
+                let symbol = symbol.split_whitespace().collect::<Vec<_>>().join(" ");
+                if row.len() + symbol.len() + 4 > 480
+                    || result.len() + row.len() + symbol.len() + 4 > bytes
+                {
+                    continue;
+                }
+                row.push_str(" | ");
+                row.push_str(&symbol);
+            }
+            *count += 1;
+            result.push_str(&row);
+            result.push('\n');
+            if result.len() >= bytes {
+                break;
+            }
+        }
+        result
     }
     pub fn lookup(&self, query: &str, explain: bool) -> Result<String> {
         let q = query.trim().to_lowercase();
@@ -102,6 +193,43 @@ impl Index {
 mod tests {
     use super::*;
     use std::fs;
+    #[test]
+    fn ranked_maps_obey_caps_ignore_rules_and_deleted_sources() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        fs::create_dir(root.join(".fixo"))?;
+        fs::write(
+            root.join(".fixo/permissions.json"),
+            json!({"rules":[{"decision":"deny","pattern":"Read(secret.rs)"}]}).to_string(),
+        )?;
+        fs::write(root.join("secret.rs"), "pub fn forbidden() {}")?;
+        fs::write(root.join("a.rs"), "pub fn alpha() {}")?;
+        fs::write(root.join("b.py"), "def beta():\n    pass\n")?;
+        fs::create_dir(root.join("lib"))?;
+        fs::write(root.join("lib/x.ts"), "export function nested() {}")?;
+        fs::write(root.join("lib/y.go"), "package fixture\nfunc Exported() {}")?;
+        fs::write(root.join(".gitignore"), "ignored.rs\n")?;
+        fs::write(root.join("ignored.rs"), "pub fn hidden() {}")?;
+        let mut index = Index::default();
+        let rules = Rules::load(root, root)?;
+        assert_eq!(index.refresh_allowed(root, &rules)?, (4, 4));
+        let map = index.ranked("beta", 1, 5, 4096);
+        assert!(
+            map.starts_with("b.py")
+                && map.contains("alpha")
+                && map.contains("nested")
+                && map.contains("Exported"),
+            "{map}"
+        );
+        assert!(!map.contains("forbidden") && !map.contains("ignored"));
+        assert_eq!(index.ranked("", 0, 1, 4096).lines().count(), 1);
+        assert_eq!(index.ranked("", 1, 1, 4096).lines().count(), 2);
+        assert!(index.ranked("", 10, 5, 20).len() <= 20);
+        fs::remove_file(root.join("a.rs"))?;
+        index.refresh_allowed(root, &rules)?;
+        assert!(!index.ranked("", 1, 5, 4096).contains("alpha"));
+        Ok(())
+    }
     #[test]
     fn refresh_only_reparses_changes_and_forgets_deletions() -> Result<()> {
         let t = tempfile::tempdir()?;

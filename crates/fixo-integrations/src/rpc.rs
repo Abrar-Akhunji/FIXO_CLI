@@ -45,6 +45,44 @@ impl Rpc {
         self.send(json!({"jsonrpc":"2.0","method":method,"params":params}))
             .await
     }
+    async fn unsolicited(&mut self, value: &Value) -> Result<()> {
+        if let Some(id) = value.get("id") {
+            if value["method"] == "workspace/configuration" {
+                let n = value["params"]["items"]
+                    .as_array()
+                    .map_or(0, Vec::len)
+                    .min(128);
+                self.send(json!({"jsonrpc":"2.0","id":id,"result":vec![Value::Null;n]}))
+                    .await?;
+            } else if matches!(
+                value["method"].as_str(),
+                Some("ping" | "client/registerCapability" | "window/workDoneProgress/create")
+            ) {
+                self.send(json!({"jsonrpc":"2.0","id":id,"result":{}}))
+                    .await?;
+            } else {
+                self.send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method unavailable"}})).await?;
+            }
+        }
+
+        Ok(())
+    }
+    pub async fn diagnostics(&mut self, uri: &str) -> Result<Value> {
+        for _ in 0..256 {
+            let value = frame(&mut self.reader, true).await?;
+            ensure!(value["jsonrpc"] == "2.0", "invalid JSON-RPC version");
+            let params = &value["params"];
+            if value["method"] == "textDocument/publishDiagnostics"
+                && params["uri"] == uri
+                && params.get("version").is_none_or(|n| n.is_null() || n == 1)
+            {
+                ensure!(params["diagnostics"].is_array(), "invalid diagnostics");
+                return Ok(params["diagnostics"].clone());
+            }
+            self.unsolicited(&value).await?;
+        }
+        bail!("too many notifications during preflight")
+    }
     pub async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
         self.id += 1;
         self.send(json!({"jsonrpc":"2.0","id":self.id,"method":method,"params":params}))
@@ -53,26 +91,7 @@ impl Rpc {
             let value = frame(&mut self.reader, self.lsp).await?;
             ensure!(value["jsonrpc"] == "2.0", "invalid JSON-RPC version");
             if value.get("method").is_some() {
-                if let Some(id) = value.get("id") {
-                    if value["method"] == "workspace/configuration" {
-                        let n = value["params"]["items"]
-                            .as_array()
-                            .map_or(0, Vec::len)
-                            .min(128);
-                        self.send(json!({"jsonrpc":"2.0","id":id,"result":vec![Value::Null;n]}))
-                            .await?;
-                    } else if matches!(
-                        value["method"].as_str(),
-                        Some(
-                            "ping" | "client/registerCapability" | "window/workDoneProgress/create"
-                        )
-                    ) {
-                        self.send(json!({"jsonrpc":"2.0","id":id,"result":{}}))
-                            .await?;
-                    } else {
-                        self.send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method unavailable"}})).await?;
-                    }
-                }
+                self.unsolicited(&value).await?;
                 continue;
             }
             ensure!(value["id"] == self.id, "mismatched response id");

@@ -1292,3 +1292,446 @@ read_msg
     ensure!(!log.contains("Cross-file references") && start.elapsed().as_secs() < 8);
     Ok(())
 }
+
+#[test]
+fn interrupted_mutations_recover_via_sqlite_without_overwriting_user_edits() -> Result<()> {
+    use fixo_storage::{Store, new_id};
+    use fixo_workspace::Workspace;
+    for step in [
+        "before", "failed", "create", "write", "delete", "rename", "conflict", "undo",
+    ] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let home = root.join(".state");
+        let id = new_id();
+        let a = Path::new("a");
+        let b = Path::new("b");
+        fs::write(root.join(a), "original")?;
+        {
+            let db = Store::open(&home)?;
+            db.begin_run(root, &id, None, "test", &[])?;
+            let mut ws = Workspace::new(root)?;
+            let writer = db.edit_journal(root, &id)?;
+            ws.read(a)?;
+            if step == "before" || step == "failed" {
+                ws.set_journal(move |data| {
+                    if step == "before" {
+                        writer(data)?;
+                    }
+                    anyhow::bail!("simulated interruption")
+                });
+                assert!(ws.write(a, "overwrite").is_err());
+                assert_eq!(fs::read_to_string(root.join(a))?, "original");
+                if step == "failed" {
+                    continue;
+                }
+            } else {
+                ws.set_journal(writer);
+                match step {
+                    "create" => ws.write(b, "created")?,
+                    "write" => {
+                        ws.write(a, "first")?;
+                        ws.write(a, "second")?;
+                    }
+                    "delete" => ws.delete(a)?,
+                    "rename" => ws.rename(a, b)?,
+                    "conflict" => {
+                        ws.write(a, "first")?;
+                        fs::write(root.join(a), "user")?;
+                    }
+                    "undo" => {
+                        ws.write(a, "first")?;
+                        ws.write(b, "created")?;
+                        fs::write(root.join(a), "original")?;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            // Deliberately skip save_changes and finish. Only the pre-write record exists.
+        }
+        if step == "before" {
+            let mut ws = Workspace::new(root)?;
+            ws.load_changes(Store::open(&home)?.changes(root, &id)?)?;
+            assert!(ws.changes.is_empty());
+        } else if step == "conflict" {
+            run(cli(root).args(["undo", &id]), 1)?;
+            assert_eq!(fs::read_to_string(root.join(a))?, "user");
+        } else {
+            run(cli(root).args(["undo", &id]), 0)?;
+            assert_eq!(fs::read_to_string(root.join(a))?, "original", "{step}");
+            assert!(!root.join(b).exists());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn built_in_provider_adapters_use_the_expected_wire_protocol() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    for &(name, _) in fixo_providers::REGISTRY {
+        let mut response = if name == "anthropic" {
+            json!({"_anthropic":true,"_auth":"x-api-key: fixture-key","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn"})
+        } else {
+            let mut msg = message("hello");
+            msg["_auth"] = json!("authorization: bearer fixture-key");
+            msg
+        };
+        response["_tool"] = json!("read_file");
+        let (url, server) = serve(vec![response])?;
+        let out = run(
+            cli(temp.path())
+                .env("FIXO_API_URL", url)
+                .env("FIXO_API_KEY", "fixture-key")
+                .args(["--model", "test", "--provider", name, "hello"]),
+            0,
+        )?;
+        server
+            .join()
+            .map_err(|_| anyhow::anyhow!("provider fixture failed"))??;
+        assert_eq!(out["result"]["response"], "hello", "{name}");
+    }
+    Ok(())
+}
+#[test]
+fn custom_provider_import_is_metadata_only_and_never_overwrites() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let home = root.join(".state");
+    fs::create_dir(&home)?;
+    let (url, server) = serve(vec![
+        json!({"_anthropic":true,"_auth":"x-api-key: fixture-key","content":[{"type":"text","text":"from custom"}]}),
+    ])?;
+    let legacy=json!({"local":{"apiKey":"no-import","custom":{"displayName":"Local","baseUrl":url,"openAICompat":false,"unexpected":"do-not-store"}}}).to_string();
+    fs::write(home.join("providers.json"), &legacy)?;
+    let preview = run(
+        cli(root).args(["migrate", "--custom-provider", "local", "--dry-run"]),
+        0,
+    )?;
+    assert!(
+        !preview.to_string().contains("no-import")
+            && !preview.to_string().contains("do-not-store")
+            && !home.join("v2").exists()
+    );
+    for _ in 0..2 {
+        run(cli(root).args(["migrate", "--custom-provider", "local"]), 0)?;
+    }
+    let db = fixo_storage::Store::open(&home)?;
+    let p = db.preference("provider:local")?;
+    assert!(p.get("apiKey").is_none() && p.get("unexpected").is_none());
+    assert_eq!(p["openAICompat"], false);
+    ensure!(
+        run(cli(root).arg("providers"), 0)?["data"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|v| v == "local"))
+    );
+    for (name, url) in [
+        ("local", "https://different.invalid"),
+        ("openai", "https://example.invalid"),
+        ("bad", "http://example.invalid"),
+        ("bad", "https://example.invalid?key=x"),
+    ] {
+        run(cli(root).args(["provider", "add", name, url, "openai"]), 1)?;
+    }
+    let result = run(
+        cli(root).env("FIXO_API_KEY", "fixture-key").args([
+            "--model",
+            "test",
+            "--provider",
+            "local",
+            "hello",
+        ]),
+        0,
+    )?;
+    assert_eq!(result["result"]["response"], "from custom");
+    server.join().map_err(|_| anyhow::anyhow!("fixture"))??;
+    assert_eq!(legacy, fs::read_to_string(home.join("providers.json"))?);
+    Ok(())
+}
+#[test]
+fn fallback_is_explicit_sticky_and_never_replays_ambiguous_calls() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let mut read = reply("read_file", json!({"path":"x"}));
+    read["_auth"] = json!("authorization: bearer backup-key");
+    let mut ok = message("recovered");
+    ok["_auth"] = json!("authorization: bearer backup-key");
+    let (backup, server) = serve(vec![read, ok])?;
+    run(
+        cli(root).args(["provider", "add", "backup", &backup, "openai"]),
+        0,
+    )?;
+    fs::write(root.join("x"), "example")?;
+    let request = |endpoint: String, code| {
+        run(
+            cli(root)
+                .env("FIXO_API_URL", endpoint)
+                .env("FIXO_API_KEY", "original-key")
+                .env("FIXO_FALLBACK_API_KEY", "backup-key")
+                .args([
+                    "--model",
+                    "test",
+                    "--fallback-provider",
+                    "backup",
+                    "--fallback-model",
+                    "test",
+                    "hello",
+                ]),
+            code,
+        )
+    };
+    for response in [
+        json!({"_http":401}),
+        json!({"_stream":"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"}),
+    ] {
+        let (url, primary) = serve(vec![response])?;
+        let blocked = request(url, 1)?;
+        assert!(blocked["result"]["fallback"].is_null());
+        primary.join().map_err(|_| anyhow::anyhow!("fixture"))??;
+    }
+    let (url, primary) = serve(vec![
+        json!({"_http":503,"_auth":"authorization: bearer original-key"});
+        3
+    ])?;
+    let result = request(url, 0)?;
+    primary.join().map_err(|_| anyhow::anyhow!("fixture"))??;
+    server.join().map_err(|_| anyhow::anyhow!("fixture"))??;
+    assert_eq!(result["result"]["fallback"], "backup / test");
+    assert_eq!(result["result"]["response"], "recovered");
+    assert_eq!(result["result"]["usage"]["retries"], 2);
+    assert_eq!(result["result"]["usage"]["fallback_requests"], 2);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn diagnostics_review_in_memory_candidate_before_saving() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    for (mode, severity, pull, expected) in [
+        ("block", 1, true, 1),
+        ("warn", 1, true, 0),
+        ("block", 2, true, 0),
+        ("block", 1, false, 1),
+        ("off", 1, false, 0),
+    ] {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let bin = root.join("rust-analyzer");
+        let script = r#"#!/bin/sh
+set -eu
+read_msg() {
+ IFS= read -r header
+ size=$(printf '%s' "$header" | tr -cd '0-9')
+ IFS= read -r blank
+ value=$(dd bs=1 count="$size" 2>/dev/null)
+}
+respond() {
+ printf 'Content-Length: %s\r\n\r\n%s' "${#1}" "$1"
+}
+read_msg
+if [ 'PULL' = 'yes' ]; then
+ respond '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"diagnosticProvider":{}}}}'
+else
+ respond '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}'
+fi
+read_msg
+read_msg
+case "$value" in *'fn proposed()'*);; *) exit 1;; esac
+test ! -e new.rs
+if [ 'PULL' = 'yes' ]; then
+ read_msg
+ case "$value" in *'textDocument/diagnostic'*);; *) exit 1;; esac
+ respond '{"jsonrpc":"2.0","id":2,"result":{"kind":"full","items":[{"severity":SEVERITY,"message":"fixture-diagnostic"}]}}'
+else
+ respond "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file://$(pwd -P)/new.rs\",\"version\":1,\"diagnostics\":[{\"severity\":SEVERITY,\"message\":\"fixture-diagnostic\"}]}}"
+fi
+"#;
+        fs::write(
+            &bin,
+            script
+                .replace("SEVERITY", &severity.to_string())
+                .replace("PULL", if pull { "yes" } else { "no" }),
+        )?;
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?;
+        let responses = vec![
+            reply(
+                "write_file",
+                json!({"path":"new.rs","content":"fn proposed() {}"}),
+            ),
+            message("ready"),
+        ];
+        let (url, server) = serve(responses)?;
+        let path = std::env::join_paths(std::iter::once(root.to_owned()).chain(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        ))?;
+        let out = run(
+            cli(root).env("PATH", path).env("FIXO_API_URL", url).args([
+                "--model",
+                "test",
+                "--allow-lsp",
+                "--syntax-check",
+                mode,
+                "--check",
+                "true",
+                "--allow-edit",
+                "new.rs",
+                "write a function",
+            ]),
+            expected,
+        )?;
+        server.join().map_err(|_| anyhow::anyhow!("server"))??;
+        let id = out["result"]["session_id"].as_str().context("missing id")?;
+        let log = inline(root, &format!("/log {id}\n/exit\n"))?;
+        ensure!(
+            log.contains("fixture-diagnostic") == (mode != "off"),
+            "{log}"
+        );
+        ensure!(root.join("new.rs").exists() == (expected == 0));
+    }
+    Ok(())
+}
+
+#[test]
+fn review_views_and_skills_stay_within_the_profile() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let git = |args: &[&str]| -> Result<()> {
+        let r = Command::new("git")
+            .current_dir(root)
+            .args([
+                "-c",
+                "core.hooksPath=no-hooks",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()?;
+        ensure!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        Ok(())
+    };
+    git(&["init"])?;
+    fs::write(root.join("lib.rs"), "pub fn original() {}\n")?;
+    git(&["add", "lib.rs"])?;
+    git(&["commit", "-m", "base"])?;
+    fs::write(root.join("lib.rs"), "pub fn visible_symbol() {} // TODO\n")?;
+    fs::create_dir_all(root.join(".state/skills/check"))?;
+    fs::write(root.join(".state/skills/check/SKILL.md"), "use a fixture")?;
+    fs::create_dir_all(root.join(".fixocli/skills/hidden"))?;
+    fs::write(
+        root.join(".fixocli/skills/hidden/SKILL.md"),
+        "untrusted-instruction",
+    )?;
+    fs::write(root.join("private.rs"), "pub fn disallowed_symbol() {}")?;
+    fs::create_dir(root.join(".fixo"))?;
+    fs::write(
+        root.join(".fixo/permissions.json"),
+        json!({"rules":[{"pattern":"Read(private.rs)","decision":"deny"}]}).to_string(),
+    )?;
+    let text = inline(
+        root,
+        "/review\n/view lib.rs\n/view private.rs\n/select private.rs\n/find disallowed_symbol\n/map visible_symbol\n/skills use check\n/skills\n/skills show check\n/skills show hidden\n/skills clear\n/exit\n",
+    )?;
+    for expected in [
+        "Unfinished work",
+        "visible_symbol",
+        "denied by permission rule",
+        "Active skill",
+        "(active)",
+        "use a fixture",
+        "skill unavailable",
+        "Cleared active skills",
+    ] {
+        ensure!(text.contains(expected), "missing {expected}: {text}");
+    }
+    ensure!(!text.contains("disallowed_symbol()") && !text.contains("untrusted-instruction"));
+    let mut ok = message("ready");
+    ok["_context"] = json!(true);
+    agent(
+        root,
+        vec![ok],
+        &["--repo-map", "--skill", "check", "explain this project"],
+        0,
+    )?;
+    Ok(())
+}
+#[test]
+fn verbose_events_are_redacted_and_separate_from_json() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    for flag in ["--verbose", "-v"] {
+        let out = cli(t.path())
+            .args([
+                flag,
+                "verify",
+                "--check",
+                "echo sk-abcdefghijklmnopqrstuvwxyz1234567890",
+                "--json",
+            ])
+            .output()?;
+        assert!(out.status.success());
+        let doc: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(doc["exit_code"], 0);
+        let debug = String::from_utf8(out.stderr)?;
+        ensure!(
+            debug.contains("checking") && !debug.contains("abcdefghijklmnopqrstuvwxyz"),
+            "{debug}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn completed_background_output_is_durable_and_dependencies_are_scoped() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let cmd = "echo prerequisite-ready";
+    let mut child = message("reviewed");
+    child["_required_text"] = json!("prerequisite-ready");
+    let result = agent(
+        root,
+        vec![
+            reply("run_command_async", json!({"cmd":cmd})),
+            numbered(
+                2,
+                "spawn_subagent",
+                json!({"type":"Explore","task":"inspect previous output","dependsOn":["$PREVIOUS_JOB"]}),
+            ),
+            child,
+            message("complete"),
+        ],
+        &["--allow-command", cmd, "--workers", "1", "run the checks"],
+        0,
+    )?;
+    let id = result["result"]["session_id"]
+        .as_str()
+        .context("missing id")?;
+    let jobs = run(cli(root).args(["jobs", id]), 0)?;
+    assert_eq!(jobs["data"][0]["status"], "completed");
+    assert_eq!(jobs["data"][0]["output"], "prerequisite-ready");
+    let text = inline(root, &format!("/jobs {id}\n/exit\n"))?;
+    assert!(text.contains("prerequisite-ready"));
+    let bad = agent(
+        root,
+        vec![
+            reply("run_command_async", json!({"cmd":fail()})),
+            numbered(
+                2,
+                "spawn_subagent",
+                json!({"type":"Explore","task":"blocked","dependsOn":["$PREVIOUS_JOB"]}),
+            ),
+            message("complete"),
+        ],
+        &[
+            "--allow-command",
+            fail(),
+            "--workers",
+            "1",
+            "run the checks",
+        ],
+        1,
+    )?;
+    assert_eq!(bad["result"]["jobs"][0]["status"], "failed");
+    Ok(())
+}

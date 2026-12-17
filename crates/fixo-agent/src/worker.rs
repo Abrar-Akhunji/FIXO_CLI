@@ -7,10 +7,10 @@ use serde_json::{Value, json};
 pub fn definition() -> Value {
     actions::definition(
         "spawn_subagent",
-        "Delegate one focused task. Explore and Plan workers are read-only. Only read-only workers may run in background. Use get_command_output to join.",
+        "Delegate one focused task. Explore and Plan workers are read-only. Only read-only workers may run in background. Use get_command_output to join. dependsOn requires successful earlier job IDs before startup.",
         json!({
         "task":{"type":"string"},"type":{"type":"string","enum":["general-purpose","statusline-setup","Explore","Plan"]},
-        "contextFiles":{"type":"array","items":{"type":"string"}},"runInBackground":{"type":"boolean"}
+        "dependsOn":{"type":"array","items":{"type":"string"}},"contextFiles":{"type":"array","items":{"type":"string"}},"runInBackground":{"type":"boolean"}
         }),
         &["task"],
     )
@@ -22,6 +22,8 @@ pub(super) struct Worker {
     system: String,
     task: String,
     pub allowance: usize,
+    policy: Policy,
+    check: String,
 }
 impl Worker {
     pub fn create(
@@ -76,11 +78,25 @@ impl Worker {
         Ok(Self {
             mode,
             background,
+            policy: req.policy,
+            check: if req.grants.lsp && mode == AgentMode::Build {
+                req.syntax_check.into()
+            } else {
+                "off".into()
+            },
             provider: provider.clone().with_images(vec![]),
             system,
             task: display_text(&task),
             allowance,
         })
+    }
+    pub fn include_results(&mut self, results: &str) -> Result<()> {
+        ensure!(
+            self.task.len() + results.len() <= 128_000,
+            "worker context limit reached"
+        );
+        self.task.push_str(results);
+        Ok(())
     }
     pub async fn work(
         self,
@@ -115,7 +131,9 @@ impl Worker {
                     !cancel.is_cancelled() && seen.insert(call.id.clone()),
                     "cancelled or repeated worker action"
                 );
-                let mut text = display_text(&tools.execute(&call)?);
+                let mut text = display_text(
+                    &execute_checked(tools, &call, &[], self.policy, &self.check, cancel).await?,
+                );
                 text.truncate(text.floor_char_boundary(32_000));
                 messages.push(Message::Tool { id: call.id, text });
             }

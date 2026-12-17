@@ -79,6 +79,10 @@ impl CheckResult {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<Value>,
     pub outcome: TaskOutcome,
     pub verification: VerificationStatus,
     pub response: String,
@@ -95,6 +99,8 @@ pub struct RunResult {
 impl RunResult {
     pub fn new(outcome: TaskOutcome, response: impl Into<String>) -> Self {
         Self {
+            fallback: None,
+            jobs: vec![],
             outcome,
             verification: if outcome == TaskOutcome::Changed {
                 VerificationStatus::Unverified
@@ -167,6 +173,8 @@ pub struct ToolCall {
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct Usage {
+    #[serde(default)]
+    pub fallback_requests: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub reported_requests: u64,
@@ -175,6 +183,9 @@ pub struct Usage {
 }
 impl Usage {
     pub fn add(&mut self, other: Self) {
+        self.fallback_requests = self
+            .fallback_requests
+            .saturating_add(other.fallback_requests);
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.reported_requests = self
@@ -204,12 +215,13 @@ pub enum Message {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     Started { mode: AgentMode },
+    Fallback { provider: String, model: String },
     Retry { attempt: u8, delay_ms: u64 },
     Text { delta: String },
     ToolStarted { id: String, name: String },
     ToolFinished { id: String, ok: bool },
     Checking { command: String },
-    Finished { result: RunResult },
+    Finished { result: Box<RunResult> },
 }
 pub type Publish<'a> = dyn Fn(Event) + Send + Sync + 'a;
 

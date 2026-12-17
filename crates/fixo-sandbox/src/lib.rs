@@ -54,6 +54,16 @@ pub fn backend() -> Option<&'static str> {
     }
     None
 }
+#[cfg(unix)]
+struct ProcessGroup(Option<rustix::process::Pid>);
+#[cfg(unix)]
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        if let Some(id) = self.0.take() {
+            let _ = rustix::process::kill_process_group(id, rustix::process::Signal::KILL);
+        }
+    }
+}
 impl Policy {
     #[cfg(not(windows))]
     fn shell(&self, root: &Path, command: &str) -> Result<Command> {
@@ -82,9 +92,17 @@ impl Policy {
                 if self.profile == Profile::Strict {
                     c.arg("--unshare-net");
                 }
-                if self.profile == Profile::Devbox {
-                    c.args(["--bind", path, path]);
-                }
+                // /tmp may hide the original checkout on CI or in a disposable project.
+                // Restore the exact checkout mount, read-only except in devbox.
+                c.args([
+                    if self.profile == Profile::Devbox {
+                        "--bind"
+                    } else {
+                        "--ro-bind"
+                    },
+                    path,
+                    path,
+                ]);
                 c.args(["--chdir", path, "--", "/bin/sh", "-c"]);
             } else {
                 let mut profile = String::from(
@@ -98,10 +116,6 @@ impl Policy {
                 }
                 c.args(["-p", &profile, "/bin/sh", "-c"]);
             }
-            c
-        } else if cfg!(windows) {
-            let mut c = Command::new("cmd.exe");
-            c.args(["/D", "/S", "/C"]);
             c
         } else {
             let mut c = Command::new("/bin/sh");
@@ -236,32 +250,35 @@ impl Policy {
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         #[cfg(unix)]
-        let pid = child
-            .id()
-            .and_then(|id| rustix::process::Pid::from_raw(id as i32));
-        let wait = async {
-            let (status, out, err) = tokio::join!(
-                child.wait(),
-                capture(stdout, &output),
-                capture(stderr, &output)
-            );
-            (status, out, err)
-        };
-        tokio::select! {
-        biased;
-        _=cancel.cancelled()=>res.cancelled=true,
-        _=tokio::time::sleep(limit)=>res.timed_out=true,
-        (status,out,err)=wait=>{
-        match status{Ok(s)=>res.exit_code=s.code(),Err(e)=>res.error=Some(e.to_string())}
-        res.output=format!("{out}\n{err}").trim().to_owned();
-        }
+        let group = ProcessGroup(
+            child
+                .id()
+                .and_then(|id| rustix::process::Pid::from_raw(id as i32)),
+        );
+        {
+            let exit = async {
+                let status = child.wait().await;
+                // Closing the pipes should not let a detached grandchild survive a
+                // successful shell. The guard also runs when this future is dropped.
+                #[cfg(unix)]
+                drop(group);
+                status
+            };
+            let wait =
+                async { tokio::join!(exit, capture(stdout, &output), capture(stderr, &output)) };
+            tokio::select! {
+            biased;
+            _=cancel.cancelled()=>res.cancelled=true,
+            _=tokio::time::sleep(limit)=>res.timed_out=true,
+            (status,out,err)=wait=>{
+            match status{Ok(s)=>res.exit_code=s.code(),Err(e)=>res.error=Some(e.to_string())}
+            res.output=format!("{out}\n{err}").trim().to_owned();
+            }
+            }
         }
         if res.cancelled || res.timed_out {
-            #[cfg(unix)]
-            if let Some(id) = pid {
-                let _ = rustix::process::kill_process_group(id, rustix::process::Signal::KILL);
-            }
             let _ = child.kill().await;
+            res.output = output.read(0).0;
         }
         res.duration_ms = start.elapsed().as_millis() as u64;
         res
@@ -365,6 +382,54 @@ mod tests {
             .await;
         assert!(result.cancelled && !result.passed());
         assert!(!dir.path().join("marker").exists());
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn successful_exit_reaps_redirected_descendants() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let result = Policy::default()
+            .run(
+                dir.path(),
+                "(sleep 0.25; echo late > marker) </dev/null >/dev/null 2>&1 & exit 0",
+                Duration::from_secs(3),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(result.passed(), "{result:?}");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!dir.path().join("marker").exists());
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_isolation_does_not_fall_back_to_host_shell() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("workspace");
+        std::fs::create_dir(&root)?;
+        std::fs::write(root.join("input"), "ok")?;
+        let token = CancellationToken::new();
+        let run = |profile, script| {
+            Policy {
+                isolate: true,
+                profile,
+            }
+            .run(&root, script, Duration::from_secs(8), &token)
+        };
+        let read = run(Profile::Strict, "cat input").await;
+        if backend().is_some() {
+            ensure!(read.passed() && read.output == "ok", "{read:?}");
+        } else {
+            assert!(!read.passed());
+        }
+        for profile in [Profile::Strict, Profile::ReadOnly, Profile::Devbox] {
+            let write = run(profile, "echo yes > inside").await;
+            let allowed = profile == Profile::Devbox && backend().is_some();
+            assert_eq!(allowed, write.passed(), "{write:?}");
+            assert_eq!(allowed, root.join("inside").exists());
+            let _ = run(profile, "echo no > ../outside").await;
+            assert!(!temp.path().join("outside").exists());
+        }
         Ok(())
     }
     #[cfg(unix)]

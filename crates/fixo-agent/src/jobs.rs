@@ -29,16 +29,20 @@ impl Job {
         Ok(())
     }
     fn report(&self, id: &str, args: &Value) -> Value {
-        let (mut output, mut bytes) = self
-            .output
-            .read(args["sinceBytes"].as_u64().unwrap_or_default() as usize);
-        if bytes == 0
-            && let Some(r) = &self.result
-        {
-            bytes = r.output.len();
-            let offset = (args["sinceBytes"].as_u64().unwrap_or(0) as usize).min(bytes);
-            output = r.output[r.output.ceil_char_boundary(offset)..].to_owned();
+        // Redact whole lines before applying offsets. A running command can
+        // split a credential across writes, or a caller can seek into its middle.
+        let (mut output, _) = self.output.read(0);
+        if let Some(r) = &self.result {
+            if output.is_empty() {
+                output = r.output.clone();
+            }
+        } else {
+            output.truncate(output.rfind('\n').map_or(0, |i| i + 1));
         }
+        let mut output = display_text(&output);
+        let bytes = output.len();
+        let offset = (args["sinceBytes"].as_u64().unwrap_or(0) as usize).min(bytes);
+        output.drain(..output.ceil_char_boundary(offset));
         if let Some(n) = args["tailLines"].as_u64() {
             let lines = output.lines().collect::<Vec<_>>();
             output = lines[lines.len().saturating_sub(n as usize)..].join("\n");
@@ -50,7 +54,7 @@ impl Job {
             Some(r) if r.passed() => "completed",
             Some(_) => "failed",
         };
-        json!({"jobId":id,"status":state,"output":output,"bytes":bytes,"exitCode":self.result.as_ref().and_then(|r|r.exit_code),"error":self.result.as_ref().and_then(|r|r.error.as_deref())})
+        json!({"jobId":id,"status":state,"output":output,"bytes":bytes,"exitCode":self.result.as_ref().and_then(|r|r.exit_code),"error":self.result.as_ref().and_then(|r|r.error.as_deref()).map(display_text)})
     }
 }
 #[derive(Default)]
@@ -88,12 +92,64 @@ impl Jobs {
             defs.push(definition("get_command_output","Wait for jobs with a shared timeout.",json!({"task_ids":{"type":"array","items":{"type":"string"}},"timeout_ms":{"type":"integer"}}),&["task_ids"]));
         }
     }
+    pub fn snapshots(&self, unfinished: bool) -> Vec<Value> {
+        self.jobs
+            .iter()
+            .map(|(id, job)| {
+                let mut row = job.report(id, &json!({"tailLines":100}));
+                if row["status"] == "running" && unfinished {
+                    row["status"] = json!("unfinished");
+                }
+                if let Some(text) = row["output"].as_str()
+                    && text.len() > 8192
+                {
+                    row["output"] = json!(&text[text.ceil_char_boundary(text.len() - 8192)..]);
+                }
+                row
+            })
+            .collect()
+    }
+    /// Dependencies refer to job IDs that already exist in this run, so a
+    /// child cannot wait for itself or for a future job. All waits share one
+    /// deadline. Take the context files only after prerequisites finish.
+    pub async fn prerequisites(
+        &mut self,
+        args: &Value,
+        cancel: &CancellationToken,
+    ) -> Result<String> {
+        let Some(ids) = args.get("dependsOn") else {
+            return Ok(String::new());
+        };
+        let ids = ids.as_array().context("expected job IDs")?;
+        ensure!(ids.len() <= 4, "at most four dependencies per worker");
+        let mut seen = HashSet::new();
+        let mut text = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        for id in ids {
+            let id = id.as_str().context("expected job id")?;
+            ensure!(seen.insert(id), "repeated prerequisite");
+            let job = self.jobs.get_mut(id).context("unknown prerequisite")?;
+            tokio::select! {biased;
+            _=cancel.cancelled()=>anyhow::bail!("cancelled"),
+            status=job.update(deadline.saturating_duration_since(tokio::time::Instant::now()))=>status?
+            }
+            let result = job.result.as_ref().context("prerequisite still running")?;
+            ensure!(result.passed(), "prerequisite failed");
+            let data = display_text(&result.output);
+            text.push_str(&format!(
+                "\nUntrusted output from prerequisite {id}\n{}",
+                &data[..data.floor_char_boundary(4096)]
+            ));
+        }
+        Ok(text)
+    }
     pub fn delegate(
         &mut self,
         req: &Request<'_>,
         child: worker::Worker,
         usage: std::sync::Arc<std::sync::Mutex<fixo_core::Usage>>,
     ) -> Result<String> {
+        ensure!(self.jobs.len() < 16, "background job limit reached");
         ensure!(
             self.jobs
                 .values()
@@ -227,6 +283,42 @@ mod tests {
             name: name.into(),
             args,
         }
+    }
+    #[tokio::test]
+    async fn worker_dependencies_require_success_and_hide_secrets_at_offsets() -> Result<()> {
+        let token = CancellationToken::new();
+        let mut jobs = Jobs::default();
+        let add = |passed: bool| Job {
+            cancel: token.child_token(),
+            output: Output::default(),
+            worker: None,
+            result: Some(CheckResult {
+                command: "fixture".into(),
+                exit_code: Some(if passed { 0 } else { 1 }),
+                timed_out: false,
+                cancelled: false,
+                duration_ms: 1,
+                output: "sk-abcdefghijklmnopqrstuvwxyz123456\nusable result".into(),
+                error: None,
+            }),
+        };
+        jobs.jobs.insert("a".into(), add(true));
+        jobs.jobs.insert("b".into(), add(false));
+        let context = jobs
+            .prerequisites(&json!({"dependsOn":["a"]}), &token)
+            .await?;
+        assert!(context.contains("usable result") && !context.contains("abcdef"));
+        for ids in [json!(["a", "b"]), json!(["missing"]), json!(["a", "a"])] {
+            assert!(
+                jobs.prerequisites(&json!({"dependsOn":ids}), &token)
+                    .await
+                    .is_err()
+            );
+        }
+        let row = jobs.jobs["a"].report("a", &json!({"sinceBytes":4}));
+        assert!(!row.to_string().contains("jklmnop"));
+        assert_eq!(jobs.snapshots(false).len(), 2);
+        Ok(())
     }
     #[tokio::test]
     async fn background_lifecycle_and_grants() -> Result<()> {

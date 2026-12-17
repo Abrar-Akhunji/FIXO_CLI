@@ -5,7 +5,10 @@ use fixo_core::{Event, Message, Publish, Reply, ToolCall, Usage};
 use futures_util::StreamExt;
 pub use images::Attachment;
 use serde_json::{Value, json};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{
+    Arc, LazyLock, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Instant;
 use std::{collections::BTreeMap, time::Duration};
 use tokio_util::sync::CancellationToken;
@@ -47,8 +50,45 @@ pub const REGISTRY: &[(&str, &str)] = &[
     ("zen", "https://opencode.ai/zen/v1"),
     ("proxy", "https://freellm-for-fixo.vercel.app/v1"),
 ];
+pub fn validate_endpoint(base: &str) -> Result<bool> {
+    let parsed = reqwest::Url::parse(base)?;
+    ensure!(
+        parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.query().is_none()
+            && parsed.fragment().is_none(),
+        "invalid provider endpoint"
+    );
+    let local = matches!(parsed.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"));
+    ensure!(
+        parsed.scheme() == "https" || (parsed.scheme() == "http" && local),
+        "provider requires HTTPS or loopback"
+    );
+    Ok(local)
+}
+/// Only transport failures before a response, explicit temporary HTTP
+/// failures, and rate limits are eligible for an opt-in fallback. No
+/// decoding, protocol, authentication, or partial response error qualifies.
+#[derive(Debug)]
+struct Temporary {
+    reason: String,
+    retries: u8,
+}
+impl std::fmt::Display for Temporary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+impl std::error::Error for Temporary {}
+#[derive(Clone)]
+struct Fallback {
+    name: String,
+    client: Box<Provider>,
+    active: Arc<AtomicBool>,
+}
 #[derive(Clone)]
 pub struct Provider {
+    fallback: Option<Fallback>,
     models_url: String,
     images: Vec<Attachment>,
     client: reqwest::Client,
@@ -63,25 +103,16 @@ impl Provider {
         let base = endpoint
             .or_else(|| REGISTRY.iter().find(|e| e.0 == name).map(|e| e.1))
             .context("unknown provider, set FIXO_API_URL")?;
-        let parsed = reqwest::Url::parse(base)?;
-        ensure!(
-            parsed.username().is_empty()
-                && parsed.password().is_none()
-                && parsed.query().is_none()
-                && parsed.fragment().is_none(),
-            "invalid provider endpoint"
-        );
-        let local = matches!(parsed.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"));
-        ensure!(
-            parsed.scheme() == "https" || (parsed.scheme() == "http" && local),
-            "provider requires HTTPS or loopback"
-        );
+        let local = validate_endpoint(base)?;
         ensure!(
             !key.trim().is_empty() || local,
             "set FIXO_API_KEY for the selected provider"
         );
         ensure!(
-            !model.trim().is_empty() && model != "auto",
+            !model.trim().is_empty()
+                && model.len() <= 512
+                && !model.chars().any(char::is_control)
+                && model != "auto",
             "select an explicit model with --model"
         );
         let client = reqwest::Client::builder()
@@ -95,6 +126,7 @@ impl Provider {
             "chat/completions"
         };
         Ok(Self {
+            fallback: None,
             models_url: format!("{}/models", base.trim_end_matches('/')),
             images: vec![],
             client,
@@ -108,8 +140,31 @@ impl Provider {
         self.images.len()
     }
     pub fn with_images(mut self, images: Vec<Attachment>) -> Self {
+        if let Some(f) = &mut self.fallback {
+            f.client.images = images.clone();
+        }
         self.images = images;
         self
+    }
+    pub fn with_fallback(mut self, name: &str, mut client: Provider) -> Result<Self> {
+        ensure!(
+            self.url != client.url || self.model != client.model,
+            "choose a distinct fallback model or endpoint"
+        );
+        ensure!(client.fallback.is_none(), "only one fallback is supported");
+        client.images = self.images.clone();
+        self.fallback = Some(Fallback {
+            name: name.to_owned(),
+            client: Box::new(client),
+            active: Arc::new(AtomicBool::new(false)),
+        });
+        Ok(self)
+    }
+    pub fn fallback_used(&self) -> Option<String> {
+        self.fallback
+            .as_ref()
+            .filter(|f| f.active.load(Ordering::Acquire))
+            .map(|f| format!("{} / {}", f.name, f.client.model))
     }
     fn authenticate(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         if self.anthropic {
@@ -179,8 +234,49 @@ impl Provider {
         cancel: &CancellationToken,
         emit: &Publish<'_>,
     ) -> Result<Reply> {
+        let Some(other) = &self.fallback else {
+            return self.single(system, messages, tools, cancel, emit).await;
+        };
+        let mut retries = 0;
+        if !other.active.load(Ordering::Acquire) {
+            match self.single(system, messages, tools, cancel, emit).await {
+                Ok(r) => return Ok(r),
+                Err(e) => {
+                    let Some(error) = e.downcast_ref::<Temporary>() else {
+                        return Err(e);
+                    };
+                    ensure!(!cancel.is_cancelled(), "cancelled");
+                    retries = error.retries;
+                    if !other.active.swap(true, Ordering::AcqRel) {
+                        emit(Event::Fallback {
+                            provider: other.name.clone(),
+                            model: other.client.model.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        let mut reply = other
+            .client
+            .single(system, messages, tools, cancel, emit)
+            .await?;
+        reply.usage.retries += u64::from(retries);
+        reply.usage.fallback_requests = 1;
+        Ok(reply)
+    }
+    async fn single(
+        &self,
+        system: &str,
+        messages: &[Message],
+        tools: &[Value],
+        cancel: &CancellationToken,
+        emit: &Publish<'_>,
+    ) -> Result<Reply> {
         let work = async {
-            check_cooldown(&self.url)?;
+            check_cooldown(&self.url).map_err(|e| Temporary {
+                reason: e.to_string(),
+                retries: 0,
+            })?;
             let mut body = request(&self.model, system, messages, tools, self.anthropic);
             images::attach(&mut body, &self.images, self.anthropic)?;
             let req = self.authenticate(self.client.post(&self.url).json(&body));
@@ -221,6 +317,13 @@ impl Provider {
                     tokio::time::sleep(delay).await;
                     continue;
                 }
+                if r.as_ref().is_err_and(|e| e.is_connect()) {
+                    return Err(Temporary {
+                        reason: "provider connection failed".into(),
+                        retries,
+                    }
+                    .into());
+                }
                 break r.context("provider request failed")?;
             };
             if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -232,10 +335,17 @@ impl Provider {
                     .unwrap_or(30);
                 cooldown(&self.url, seconds);
             }
+            let status = response.status().as_u16();
+            if matches!(status, 408 | 429 | 500 | 502 | 503 | 504) {
+                return Err(Temporary {
+                    reason: format!("provider returned HTTP {status}"),
+                    retries,
+                }
+                .into());
+            }
             ensure!(
                 response.status().is_success(),
-                "provider returned HTTP {}",
-                response.status().as_u16()
+                "provider returned HTTP {status}"
             );
             let sse = response
                 .headers()

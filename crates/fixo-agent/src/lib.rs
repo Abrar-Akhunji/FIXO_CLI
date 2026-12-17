@@ -220,6 +220,54 @@ fn action_key(call: &fixo_core::ToolCall) -> String {
         .collect::<Vec<_>>();
     format!("{}:{target:?}", call.name)
 }
+async fn execute_checked(
+    tools: &mut Tools,
+    call: &fixo_core::ToolCall,
+    paths: &[PathBuf],
+    policy: Policy,
+    check: &str,
+    cancel: &CancellationToken,
+) -> Result<String> {
+    let mut info = String::new();
+    if check != "off"
+        && let Some(draft) = tools.draft(call, paths)?
+    {
+        let path = draft.path.to_string_lossy();
+        tools.rules.check("read_file", &path)?;
+        tools.rules.check("lsp_diagnostics", &path)?;
+        let verdict = fixo_integrations::pre_save(
+            tools.ws.root(),
+            policy,
+            &draft.path,
+            &draft.content,
+            cancel,
+        )
+        .await;
+        match verdict {
+            Ok(report) => {
+                let summary = display_text(&report.summaries.join("\n"));
+                ensure!(
+                    check != "block" || report.errors == 0,
+                    "language server blocked this edit ({} errors)\n{summary}",
+                    report.errors
+                );
+                if !summary.is_empty() {
+                    info = format!("\nLanguage server diagnostics\n{summary}");
+                }
+            }
+            Err(e) => {
+                info = format!(
+                    "\nLanguage server diagnostics unavailable ({})",
+                    display_text(&e.to_string())
+                )
+            }
+        }
+    }
+    ensure!(!cancel.is_cancelled(), "cancelled");
+    let mut output = tools.execute_once(call, paths)?;
+    output.push_str(&info);
+    Ok(output)
+}
 async fn local_tool(
     req: &Request<'_>,
     tools: &mut Tools,
@@ -227,49 +275,60 @@ async fn local_tool(
     allowed: &mut HashSet<(String, Vec<PathBuf>)>,
 ) -> Result<String> {
     use fixo_core::{EditChoice, EditPrompt};
-    let Some(send) = &req.approvals else {
-        return tools.execute(call);
-    };
     let paths = tools.unapproved(call)?;
-    if paths.is_empty() {
-        return tools.execute(call);
-    }
-    ensure!(
-        !req.policy.isolate || req.policy.profile == fixo_core::Profile::Devbox,
-        "this profile forbids edits"
-    );
-    let key = (call.name.clone(), paths.clone());
-    if !allowed.contains(&key) {
-        let (sender, reply) = tokio::sync::oneshot::channel();
-        let mut preview = display_text(&serde_json::to_string_pretty(&call.args)?);
-        if preview.len() > 32_768 {
-            preview.truncate(preview.floor_char_boundary(32_768));
-            preview.push_str("\n[preview truncated]");
-        }
-        send.send(EditPrompt {
-            operation: call.name.clone(),
-            paths: paths.clone(),
-            preview,
-            decide: Box::new(move |value| {
-                let _ = sender.send(value);
-            }),
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("approval channel closed"))?;
-        let choice = tokio::select! {biased;
-        _=req.cancel.cancelled()=>EditChoice::Deny,
-        choice=reply=>choice.unwrap_or(EditChoice::Deny)
-        };
-        match choice {
-            EditChoice::Deny => anyhow::bail!("user declined the edit"),
-            EditChoice::Once => {}
-            EditChoice::ThisTask => {
-                allowed.insert(key);
+    if !paths.is_empty() {
+        let send = req
+            .approvals
+            .as_ref()
+            .context("explicit approval required")?;
+        ensure!(
+            !req.policy.isolate || req.policy.profile == fixo_core::Profile::Devbox,
+            "this profile forbids edits"
+        );
+        let key = (call.name.clone(), paths.clone());
+        if !allowed.contains(&key) {
+            let (sender, reply) = tokio::sync::oneshot::channel();
+            let mut preview = if let Some(draft) = tools.draft(call, &paths)? {
+                display_text(&draft.diff())
+            } else {
+                display_text(&serde_json::to_string_pretty(&call.args)?)
+            };
+            if preview.is_empty() {
+                preview = "No text differences".into();
+            }
+            if preview.len() > 32_768 {
+                preview.truncate(preview.floor_char_boundary(32_768));
+                preview.push_str("\n[preview truncated]");
+            }
+            send.send(EditPrompt {
+                operation: call.name.clone(),
+                paths: paths.clone(),
+                preview,
+                decide: Box::new(move |value| {
+                    let _ = sender.send(value);
+                }),
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("approval channel closed"))?;
+            let choice = tokio::select! {biased;
+            _=req.cancel.cancelled()=>EditChoice::Deny,
+            choice=reply=>choice.unwrap_or(EditChoice::Deny)
+            };
+            match choice {
+                EditChoice::Deny => anyhow::bail!("user declined the edit"),
+                EditChoice::Once => {}
+                EditChoice::ThisTask => {
+                    allowed.insert(key);
+                }
             }
         }
     }
-    ensure!(!req.cancel.is_cancelled(), "cancelled");
-    tools.execute_once(call, &paths)
+    let check = if req.grants.lsp {
+        req.syntax_check
+    } else {
+        "off"
+    };
+    execute_checked(tools, call, &paths, req.policy, check, req.cancel).await
 }
 pub async fn run(
     req: Request<'_>,
@@ -357,7 +416,7 @@ pub async fn run(
     let mut enriched = HashSet::new();
     let mut approved_edits = HashSet::new();
     let mut state_changed = false;
-    let mut ledger_saved = false;
+
     let mut jobs = jobs::Jobs::new(req.commands);
     let mut workers = if req.grants.hooks.is_empty() {
         req.workers.min(3)
@@ -393,6 +452,9 @@ pub async fn run(
         text: display_text(&task),
     });
     store.begin_run(req.root, &id, parent.as_deref(), req.model, &history)?;
+    if mode == AgentMode::Build {
+        tools.ws.set_journal(store.edit_journal(req.root, &id)?);
+    }
     let mut seen = HashSet::new();
     let mut calls = 0;
     let mut visits = budget::Visits::default();
@@ -636,11 +698,16 @@ pub async fn run(
                     | "kill_command"
                     | "poll_command_status"
                     | "get_command_output" => jobs.execute(&req, &call).await,
-                    "lsp_goto_definition"
-                    | "lsp_find_references"
-                    | "lsp_hover"
-                    | "web_fetch"
-                    | "web_search" => {
+                    "lsp_goto_definition" | "lsp_find_references" | "lsp_hover" => {
+                        req.rules.check(
+                            "read_file",
+                            call.args["path"].as_str().context("missing path")?,
+                        )?;
+                        extensions
+                            .execute(req.root, req.policy, &call, req.cancel)
+                            .await
+                    }
+                    "web_fetch" | "web_search" => {
                         extensions
                             .execute(req.root, req.policy, &call, req.cancel)
                             .await
@@ -654,7 +721,9 @@ pub async fn run(
                         let grant = (req.max_turns as usize)
                             .saturating_sub(calls + reserved)
                             .min(8);
-                        let child = worker::Worker::create(&req, provider, &call, grant)?;
+                        let data = jobs.prerequisites(&call.args, req.cancel).await?;
+                        let mut child = worker::Worker::create(&req, provider, &call, grant)?;
+                        child.include_results(&data)?;
                         ensure!(workers > 0, "worker limit reached");
                         workers -= 1;
                         calls += grant;
@@ -760,11 +829,11 @@ pub async fn run(
             } else {
                 failed_tools.remove(&key);
             }
-            if ledger_saved || !tools.ws.changes.is_empty() {
-                ledger_saved = !tools.ws.changes.is_empty();
+            if tools.ws.journal_pending {
                 store
                     .save_changes(req.root, &id, &serde_json::to_value(&tools.ws.changes)?)
                     .context("could not record change ledger")?;
+                tools.ws.journal_pending = false;
             }
             emit(Event::ToolFinished {
                 id: call.id.clone(),
@@ -790,6 +859,10 @@ pub async fn run(
             history.push(Message::Tool { id: call.id, text });
             if reserved == 0 {
                 store.checkpoint(req.root, &id, &history)?;
+                let snapshots = jobs.snapshots(true);
+                if !snapshots.is_empty() {
+                    store.checkpoint_jobs(req.root, &id, &snapshots)?;
+                }
             }
             if let Some(r) = pause {
                 break 'turn r;
@@ -817,7 +890,9 @@ pub async fn run(
         }
     }
     usage.add(*background_usage.lock().unwrap_or_else(|e| e.into_inner()));
+    result.jobs = jobs.snapshots(true);
     result.usage = usage;
+    result.fallback = provider.fallback_used().map(|s| display_text(&s));
     result.previous_checks = attempts;
     for check in result
         .checks
