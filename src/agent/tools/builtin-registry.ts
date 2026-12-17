@@ -535,6 +535,6 @@ define("enter_plan_mode", async (args, ctx) => {
 });
 
 define("exit_plan_mode", async (args, ctx) => {
-  spin(ctx, "success", "PlanMode", "Exiting PLAN mode -> BUILD mode");
+  spin(ctx, "read", "PlanMode", "Checking user approval");
   return { result: await executeExitPlanMode(args, ctx.cwd, ctx.options) };
 });

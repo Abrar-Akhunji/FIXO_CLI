@@ -1,5 +1,5 @@
 import { C, visLen } from "./colors.js";
-import { reportActivity, setActivitySink } from "./activity.js";
+import { leaseActivitySink, reportActivity } from "./activity.js";
 import { sessionScreenOwnsActivity } from "./session-screen.js";
 import { safeWrite, safeWriteLine } from "./render-primitives.js";
 import { renderDotMark, type DotMotion } from "./dotmatrix.js";
@@ -32,6 +32,7 @@ export class LoadingAnimation {
   private startedAt = 0;
   private turnCount = 1;
   private isTTY = process.stdout.isTTY;
+  private releaseActivitySink: (() => void) | null = null;
 
   start(): void {
     if (sessionScreenOwnsActivity()) {
@@ -41,7 +42,7 @@ export class LoadingAnimation {
     if (this.timer) return;
     this.startedAt = Date.now();
     this.frame = 0;
-    setActivitySink((line) => {
+    this.releaseActivitySink = leaseActivitySink((line) => {
       this.phase = { ...this.phase, detail: line };
     });
 
@@ -78,7 +79,8 @@ export class LoadingAnimation {
 
   stop(): void {
     if (sessionScreenOwnsActivity()) return;
-    setActivitySink(null);
+    this.releaseActivitySink?.();
+    this.releaseActivitySink = null;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;

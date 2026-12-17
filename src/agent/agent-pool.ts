@@ -5,6 +5,7 @@ import { colors } from "../ui/colors.js";
 import { logTelemetry, telemetry, recordTelemetry } from "./telemetry.js";
 import { couldOverlapFile } from "./orchestrator.js";
 import { getAgentDagConfig } from "../config.js";
+import { reportActivity } from "../ui/activity.js";
 
 /**
  * Phase 5.3 — would dispatching `candidate` conflict on writes with
@@ -105,6 +106,8 @@ export class AgentPool {
   public worker?: WorkerAgent;
   private subtaskBudget: number;
   private maxAttempts: number;
+  private verbose = false;
+  private aborted = false;
 
   public tokensUsed = {
     prompt_tokens: 0,
@@ -121,20 +124,29 @@ export class AgentPool {
 
   /** Abort all currently running workers in the pool. */
   public abort(): void {
+    this.aborted = true;
     for (const worker of this.activeWorkers) {
       worker.abort();
     }
   }
 
   private renderProgressDashboard(subtasks: Subtask[]): void {
-    const width = 60;
-    const borderTop = `┌${"─".repeat(width)}┐`;
-    const borderBottom = `└${"─".repeat(width)}┘`;
-
     const completedCount = subtasks.filter(
       (s) => s.status === "completed",
     ).length;
     const totalCount = subtasks.length;
+    if (!this.verbose) {
+      const active = subtasks.find((s) => s.status === "running");
+      reportActivity(
+        active
+          ? `Working · ${completedCount}/${totalCount} complete · ${active.title}`
+          : `Working · ${completedCount}/${totalCount} complete`,
+      );
+      return;
+    }
+    const width = 60;
+    const borderTop = `┌${"─".repeat(width)}┐`;
+    const borderBottom = `└${"─".repeat(width)}┘`;
 
     console.log(`\n${colors.cyan}${borderTop}${colors.reset}`);
     const titleText = ` FixO Agent Pool Progress: ${completedCount}/${totalCount} completed `;
@@ -176,6 +188,8 @@ export class AgentPool {
   }
 
   async execute(context: AgentContext, dag: TaskDAG): Promise<boolean> {
+    if (this.aborted) return false;
+    this.verbose = context.verbose;
     const subtasks = dag.subtasks;
 
     for (const s of subtasks) {
@@ -204,6 +218,7 @@ export class AgentPool {
     const dagCfg = getAgentDagConfig();
 
     const runNext = async (): Promise<void> => {
+      if (this.aborted) return;
       const dependencySatisfied = subtasks.filter(
         (s) =>
           s.status === "pending" &&
@@ -258,9 +273,11 @@ export class AgentPool {
       const promises = tasksToStart.map(async (task) => {
         task.status = "running";
         this.activeRuns++;
-        console.log(
-          `\n${colors.cyan}[Agent Pool] Spawned worker for subtask: ${colors.bold}${task.title}${colors.reset} (${task.persona.toUpperCase()})`,
-        );
+        if (this.verbose) {
+          console.log(
+            `\n${colors.cyan}[Agent Pool] Spawned worker for subtask: ${colors.bold}${task.title}${colors.reset} (${task.persona.toUpperCase()})`,
+          );
+        }
         this.renderProgressDashboard(subtasks);
 
         await logTelemetry({
@@ -286,6 +303,11 @@ export class AgentPool {
         }
 
         try {
+          if (this.aborted) {
+            task.status = "failed";
+            task.result = "Cancelled before execution.";
+            return;
+          }
           let budget = this.subtaskBudget;
           if (
             this.subtaskBudget === 100 ||
@@ -331,12 +353,14 @@ export class AgentPool {
             task.touchedFiles = res.touchedFiles;
           }
 
-          if (res.success) {
+          if (res.success && !this.aborted) {
             task.status = "completed";
             task.result = res.output;
-            console.log(
-              `${colors.green}[Agent Pool] Subtask completed: ${colors.bold}${task.title}${colors.reset}`,
-            );
+            if (this.verbose) {
+              console.log(
+                `${colors.green}[Agent Pool] Subtask completed: ${colors.bold}${task.title}${colors.reset}`,
+              );
+            }
             this.renderProgressDashboard(subtasks);
 
             await logTelemetry({
@@ -357,13 +381,20 @@ export class AgentPool {
               if (!isApproved) {
                 const attemptCount = (task.attemptCount || 1) + 1;
                 if (attemptCount > this.maxAttempts) {
-                  console.log(
-                    `\n${colors.yellow}[Agent Pool] Warning: Maximum repair attempts (${this.maxAttempts}) reached. Stopping repair cycle for: ${task.title}${colors.reset}`,
-                  );
+                  task.status = "failed";
+                  task.result = `Review not approved after ${this.maxAttempts} attempt(s): ${output}`;
+                  this.renderProgressDashboard(subtasks);
+                  if (this.verbose) {
+                    console.log(
+                      `\n${colors.yellow}[Agent Pool] Warning: Maximum repair attempts (${this.maxAttempts}) reached. Stopping repair cycle for: ${task.title}${colors.reset}`,
+                    );
+                  }
                 } else {
-                  console.log(
-                    `\n${colors.yellow}[Agent Pool] Reviewer requested changes: ${output.slice(0, 300)}...${colors.reset}`,
-                  );
+                  if (this.verbose) {
+                    console.log(
+                      `\n${colors.yellow}[Agent Pool] Reviewer requested changes: ${output.slice(0, 300)}...${colors.reset}`,
+                    );
+                  }
 
                   const { getModifiedFiles, getBranchPoint } =
                     await import("./worker-agent.js");
@@ -397,19 +428,23 @@ export class AgentPool {
                   };
 
                   subtasks.push(repairTask, nextReviewerTask);
-                  console.log(
-                    `${colors.cyan}[Agent Pool] Added dynamic repair subtask (${repairTaskId}) and follow-up reviewer subtask (${nextReviewerTaskId})${colors.reset}`,
-                  );
+                  if (this.verbose) {
+                    console.log(
+                      `${colors.cyan}[Agent Pool] Added dynamic repair subtask (${repairTaskId}) and follow-up reviewer subtask (${nextReviewerTaskId})${colors.reset}`,
+                    );
+                  }
                   this.renderProgressDashboard(subtasks);
                 }
               }
             }
           } else {
             task.status = "failed";
-            task.result = res.output;
-            console.error(
-              `${colors.red}[Agent Pool] Subtask failed: ${colors.bold}${task.title}${colors.reset} - ${res.output}`,
-            );
+            task.result = this.aborted ? "Cancelled by user; partial changes preserved." : res.output;
+            if (this.verbose) {
+              console.error(
+                `${colors.red}[Agent Pool] Subtask failed: ${colors.bold}${task.title}${colors.reset} - ${res.output}`,
+              );
+            }
             this.renderProgressDashboard(subtasks);
 
             await logTelemetry({
@@ -423,9 +458,11 @@ export class AgentPool {
         } catch (err: any) {
           task.status = "failed";
           task.result = err.message || String(err);
-          console.error(
-            `${colors.red}[Agent Pool] Subtask failed with error: ${colors.bold}${task.title}${colors.reset} - ${err.message || err}`,
-          );
+          if (this.verbose) {
+            console.error(
+              `${colors.red}[Agent Pool] Subtask failed with error: ${colors.bold}${task.title}${colors.reset} - ${err.message || err}`,
+            );
+          }
           this.renderProgressDashboard(subtasks);
 
           await logTelemetry({
@@ -445,7 +482,7 @@ export class AgentPool {
     };
 
     while (
-      subtasks.some((s) => s.status === "pending" || s.status === "running")
+      !this.aborted && subtasks.some((s) => s.status === "pending" || s.status === "running")
     ) {
       const activeBefore = this.activeRuns;
       await runNext();
@@ -455,7 +492,7 @@ export class AgentPool {
       }
     }
 
-    const allCompleted = subtasks.every((s) => s.status === "completed");
+    const allCompleted = !this.aborted && subtasks.length > 0 && subtasks.every((s) => s.status === "completed");
     await logTelemetry({
       id: runId,
       tool: "agent_pool_finish",

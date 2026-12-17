@@ -179,10 +179,46 @@ export function setItemStatus(
   input: SetStatusInput,
   now: number = Date.now(),
 ): TodoList {
-  const items = list.items.map((it) =>
-    it.id === input.id ? { ...it, status: input.status, updatedAt: now } : it,
-  );
+  const items = list.items.map((it) => {
+    if (it.id === input.id) return { ...it, status: input.status, updatedAt: now };
+    // A plan has one current step. Moving another item into progress
+    // automatically returns the previous current item to pending.
+    if (input.status === "in_progress" && it.status === "in_progress") {
+      return { ...it, status: "pending" as const, updatedAt: now };
+    }
+    return it;
+  });
   return { ...list, items, updatedAt: now };
+}
+
+const PLAN_TODO_PREFIX = "plan:";
+
+/** Replace only plan-generated todos while preserving user-created items. */
+export function replacePlanTodos(
+  cwd: string,
+  phases: ReadonlyArray<{ id: string; title: string; objective: string }>,
+  activateFirst = false,
+): SaveResult {
+  const now = Date.now();
+  const current = loadTodoList(cwd);
+  const retained = current.items.filter((item) => !item.id.startsWith(PLAN_TODO_PREFIX));
+  const generated: TodoItem[] = phases.map((phase, index) => ({
+    id: `${PLAN_TODO_PREFIX}${phase.id}`,
+    content: `${phase.title} — ${phase.objective}`,
+    status: activateFirst && index === 0 ? "in_progress" : "pending",
+    createdAt: now + index,
+    updatedAt: now,
+  }));
+  return saveTodoList(cwd, { version: 1, items: [...retained, ...generated], updatedAt: now });
+}
+
+export function clearPlanTodos(cwd: string): SaveResult {
+  const current = loadTodoList(cwd);
+  return saveTodoList(cwd, {
+    version: 1,
+    items: current.items.filter((item) => !item.id.startsWith(PLAN_TODO_PREFIX)),
+    updatedAt: Date.now(),
+  });
 }
 
 export interface RemoveItemInput {

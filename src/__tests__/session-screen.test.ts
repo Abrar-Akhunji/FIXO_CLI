@@ -47,6 +47,9 @@ test("session screen enters the alternate buffer and restores it", () => {
   const joined = chunks.join("");
   assert.equal(joined.includes("\x1b[?1049h"), true);
   assert.equal(joined.includes("\x1b[?1049l"), true);
+  assert.equal(joined.includes("\x1b[?2004l"), true);
+  assert.equal(joined.includes("\x1b[?1006l"), true);
+  assert.equal(joined.includes("\x1b[0m"), true);
   assert.equal(joined.includes("Reading src/index.ts"), true);
   assert.equal(joined.includes("BUILD"), true);
 });

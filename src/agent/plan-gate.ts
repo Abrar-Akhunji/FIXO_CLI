@@ -1,7 +1,7 @@
 /**
  * PLAN mode write gate.
  *
- * The model may update `.fixo/last-plan.json` and may run commands
+ * The model may update plan notes, but never approval metadata, and may run commands
  * that do not write. Every other mutation fails with the same
  * message, including when `--yes` is set. Shell writes are checked
  * here because a prompt-only "please don't write" rule is not a gate.
@@ -18,7 +18,6 @@ export const PLAN_MD_RELATIVE = path.join(".fixo", "plan.md");
 export const ROOT_PLAN_MD = "plan.md";
 
 export const ALLOWED_PLAN_FILES = [
-  PLAN_FILE_RELATIVE,
   PLAN_MD_RELATIVE,
   ROOT_PLAN_MD,
 ];
@@ -71,7 +70,7 @@ const PACKAGE_MUTATING = new Set([
 ]);
 
 export function planModeError(tool: string): string {
-  return `Error: ${tool} is blocked in PLAN mode. The only writable path is ${PLAN_FILE_RELATIVE} or ${PLAN_MD_RELATIVE}. Switch to BUILD after the plan is approved.`;
+  return `Error: ${tool} is blocked in PLAN mode. Only ${PLAN_MD_RELATIVE} and ${ROOT_PLAN_MD} notes are writable; approval metadata is managed by the UI. Switch to BUILD after the plan is approved.`;
 }
 
 export function isPlanFilePath(cwd: string, target: string): boolean {

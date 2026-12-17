@@ -28,6 +28,10 @@ export interface AgentContext {
   yes?: boolean;
   /** Execution mode: PLAN (plan file only), BUILD (mutating allowed), EXPLORE (read+lsp), or SCOUT (web only) */
   mode?: "PLAN" | "BUILD" | "EXPLORE" | "SCOUT";
+  /** Explicit plan deliverable, distinct from the read-only PLAN capability mode. */
+  planning?: boolean;
+  /** Execute a user-approved saved plan through the existing conversation. */
+  approvedPlanExecution?: boolean;
   /**
    * Caps the tool-call budget for this run. Hitting it is an
    * incomplete result, not a success. Set by `--max-turns`.
@@ -58,6 +62,8 @@ export interface AgentContext {
 
 /** Result of a single agent run. */
 export interface AgentResult {
+  /** Paths successfully read with read_file in this turn (not exhaustive coverage). */
+  inspectedFiles?: string[];
   /** Whether the task was completed successfully. */
   success: boolean;
   /** Text response to display to the user. */

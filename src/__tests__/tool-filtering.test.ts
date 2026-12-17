@@ -11,9 +11,10 @@ test("tool filtering works for different modes", async (t) => {
     assert.ok(toolNames.includes("search_code"));
     assert.ok(toolNames.includes("web_fetch"));
     assert.ok(toolNames.includes("ask_user_question"));
-    assert.ok(toolNames.includes("run_command"));
+    assert.ok(!toolNames.includes("run_command"), "PLAN uses structured research tools; arbitrary shell scripts cannot be assumed read-only");
     assert.ok(toolNames.includes("write_file"));
     assert.ok(toolNames.includes("str_replace"));
+    assert.ok(toolNames.includes("todo_write"));
     // Destructive and git writes stay hidden. The executor still
     // rejects every write that is not the plan file.
     assert.ok(!toolNames.includes("delete_file"));

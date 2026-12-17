@@ -1,6 +1,6 @@
 import { commandRegistry } from "./commands/index.js";
 import { stopAllLoops } from "./commands/loop-command.js";
-import type { CommandContext } from "./commands/types.js";
+import type { AbortableTask, CommandContext } from "./commands/types.js";
 /**
  * Interactive REPL shell for FixO CLI.
  * Provides command handling, file pinning, model selection,
@@ -43,6 +43,10 @@ import {
   rankSlashCommands,
   replaceComposerLine,
 } from "./composer-input.js";
+import { loadPlan, savePlanDocument } from "../planner.js";
+import { PLAN_RESEARCH_INSTRUCTIONS, planFromResult, resolvePlanRequest } from "../agent/plan-workflow.js";
+import { replacePlanTodos } from "../context/todo.js";
+import { reviewGeneratedPlan } from "./commands/task-commands.js";
 
 const c = colors;
 
@@ -214,7 +218,7 @@ export async function startREPL(options: PromptOptions): Promise<void> {
 
   let isPrompting = false;
   let isTaskRunning = false;
-  let currentRunningAgent: SingleAgent | null = null;
+  let currentRunningAgent: AbortableTask | null = null;
   let activeSuggestionsCount = 0;
   interface AutocompleteOption {
     display: string;
@@ -1490,12 +1494,19 @@ export async function startREPL(options: PromptOptions): Promise<void> {
   };
 
   // ──── Input handler ────
-  async function handleInput(rawInput: string): Promise<void> {
+  async function handleInput(rawInput: string, approvedPlanExecution = false): Promise<void> {
     // ── Payload assembly ─────────────────────────────────────────────
     // Strip paste tokens from the user's typed text so the LLM only
     // sees the clean question, not "[Paste #1 +45 lines]" literally.
     const tokenPattern = /\[Paste #\d+ \+\d+ lines\]\s*/g;
-    const cleanRawInput = rawInput.replace(tokenPattern, "").trim();
+    const cleaned = rawInput.replace(tokenPattern, "").trim();
+    const request = approvedPlanExecution ? { task: cleaned, planning: false } : resolvePlanRequest(cleaned);
+    const cleanRawInput = request.task;
+    const planning = request.planning;
+    if (planning) {
+      currentMode = "PLAN";
+      syncSessionScreen();
+    }
 
     // Build final LLM payload: question first, context blocks after.
     let input = cleanRawInput;
@@ -1674,6 +1685,12 @@ export async function startREPL(options: PromptOptions): Promise<void> {
               clearSuggestions,
               refreshModelsForProvider,
               promptSuspension: (fn) => promptSuspension(fn),
+              setRunningTask: (task) => {
+                currentRunningAgent = task;
+                isTaskRunning = task !== null;
+                ctx.state.currentRunningAgent = task;
+                ctx.state.isTaskRunning = task !== null;
+              },
               printStats,
               listRuns,
               showRun,
@@ -1691,6 +1708,7 @@ export async function startREPL(options: PromptOptions): Promise<void> {
             currentModel = ctx.state.currentModel;
             currentMode = ctx.state.currentMode as any;
             const followUp = ctx.state.pendingFollowUp;
+            const followUpIsExecution = ctx.state.pendingFollowUpIsExecution ?? false;
             ctx.state.pendingFollowUp = undefined;
             currentSessionId = ctx.state.currentSessionId;
             currentSessionLabel = ctx.state.currentSessionLabel;
@@ -1709,7 +1727,8 @@ export async function startREPL(options: PromptOptions): Promise<void> {
               workspaceFiles = ctx.workspaceFiles;
             }
             if (followUp && followUp.trim().length > 0) {
-              await handleInput(followUp);
+              pendingPastes = [];
+              await handleInput(followUp, followUpIsExecution);
             }
             return;
           }
@@ -1822,10 +1841,12 @@ export async function startREPL(options: PromptOptions): Promise<void> {
       cwd,
       verbose,
       selectedFiles: [...selectedFiles, ...pathsInInput],
-      systemPromptOverride: projectConfig?.systemPrompt,
+      systemPromptOverride: [projectConfig?.systemPrompt, planning ? PLAN_RESEARCH_INSTRUCTIONS : ""].filter(Boolean).join("\n\n"),
       checkCommand: projectConfig?.checkCommand,
       policy: projectConfig?.policy ?? config.preferences.policy,
       mode: currentMode,
+      planning,
+      approvedPlanExecution,
       yes: alwaysApprove,
       pendingAttachments:
         pendingAttachments.length > 0 ? [...pendingAttachments] : undefined,
@@ -1853,6 +1874,10 @@ export async function startREPL(options: PromptOptions): Promise<void> {
         rl,
         projectConfig,
         verbose,
+        onRunningTask: (task) => {
+          isTaskRunning = task !== null;
+          currentRunningAgent = task;
+        },
         onSimplePathStart: (a) => {
           isTaskRunning = true;
           currentRunningAgent = a;
@@ -1885,6 +1910,7 @@ export async function startREPL(options: PromptOptions): Promise<void> {
 
     // Auto-commit if enabled
     if (
+      !planning && currentMode === "BUILD" && result.success &&
       config.preferences.autoCommit &&
       projectConfig?.autoCommit !== false &&
       result.modifiedFiles.length > 0
@@ -1999,6 +2025,19 @@ export async function startREPL(options: PromptOptions): Promise<void> {
       syncSessionScreen();
     } catch (err) {
       // Ignore session save errors
+    }
+    if (planning) {
+      const previous = /\b(?:revise|update)\b/i.test(cleanRawInput) ? loadPlan(cwd) : null;
+      const plan = planFromResult(input, result, previous);
+      if (plan) {
+        savePlanDocument(cwd, plan);
+        replacePlanTodos(cwd, plan.phases ?? [], false);
+        sessionScreen?.endTask();
+        const followUp = await reviewGeneratedPlan(cwd, plan, (fn) => promptSuspension(fn));
+        if (followUp) await handleInput(followUp);
+      } else {
+        console.log("\nNo new executable plan saved. The answer and investigation remain in this conversation.");
+      }
     }
   }
 

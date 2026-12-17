@@ -23,7 +23,7 @@ import {
 } from "../runtime/loop-trap.js";
 import { ContextBudgetEnforcer } from "./context-budget.js";
 import { ConversationManager } from "./conversation.js";
-import * as p from "@clack/prompts";
+import { reportActivity } from "../ui/activity.js";
 import { FILE_WRITING_RULES_BLOCK } from "./file-writing-rules.js";
 
 function getPatchPaths(patch: string): string[] {
@@ -513,20 +513,14 @@ export class WorkerAgent {
       messages.length = 0;
       messages.push(...enforcedResult.messages);
 
-      const spinner = p.spinner();
-      spinner.start(`🤖 Worker agent thinking (turn ${toolCallCount + 1})...`);
-      let result;
-      try {
-        result = await this.client.chat(messages, context.model, {
-          tools: getActiveTools(context.mode),
-          tool_choice: "auto",
-          agent_task_type: "mutation",
-          required_capabilities: ["tool-calling", "coding"],
-          signal: this.abortController.signal,
-        });
-      } finally {
-        spinner.stop("🤖 Worker thought completed");
-      }
+      reportActivity(`Working on ${subtask.title} · step ${toolCallCount + 1}`);
+      const result = await this.client.chat(messages, context.model, {
+        tools: getActiveTools(context.mode),
+        tool_choice: "auto",
+        agent_task_type: "mutation",
+        required_capabilities: ["tool-calling", "coding"],
+        signal: this.abortController.signal,
+      });
 
       if (result.usage) {
         tokensUsed.prompt_tokens += result.usage.prompt_tokens;

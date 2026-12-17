@@ -179,8 +179,10 @@ test("Orchestrator and AgentPool Integration", async (t) => {
 
     const success = await pool.execute(context, dag);
 
-    // It should complete successfully (by warning and stopping rather than infinite looping or failing)
-    assert.equal(success, true);
+    // A bounded retry loop must stop honestly: unresolved review is failure.
+    assert.equal(success, false);
+    assert.equal(dag.subtasks[0].status, "failed");
+    assert.match(dag.subtasks[0].result!, /Review not approved/);
 
     // Check that we did not add more subtasks because depth matches/exceeds 3
     assert.equal(dag.subtasks.length, 1);

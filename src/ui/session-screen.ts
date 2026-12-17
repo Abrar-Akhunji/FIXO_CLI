@@ -1,5 +1,5 @@
 /** Alternate-screen session with a scrollable transcript and anchored composer. */
-import { setActivitySink } from "./activity.js";
+import { leaseActivitySink } from "./activity.js";
 import { C } from "./colors.js";
 import { renderDotMark } from "./dotmatrix.js";
 import { SessionDialog, type DialogSpec, DIALOG_CANCEL } from "./session-dialog.js";
@@ -144,6 +144,7 @@ export class SessionScreen {
     this.lastRows.clear();
     this.paint();
   };
+  private releaseActivitySink: (() => void) | null = null;
 
   constructor(
     meta: ScreenMeta,
@@ -189,7 +190,7 @@ export class SessionScreen {
       process.stdout.on("resize", this.resizeHandler);
     }
     this.paint();
-    setActivitySink((line) => {
+    this.releaseActivitySink = leaseActivitySink((line) => {
       this.setActivity(line);
     });
   }
@@ -200,6 +201,7 @@ export class SessionScreen {
   }
 
   setActivity(line: string): void {
+    if (this.activity === line) return;
     this.activity = line;
     this.requestPaint();
   }
@@ -238,7 +240,7 @@ export class SessionScreen {
   beginTask(): void {
     if (!this.ownsActivity()) return;
     this.busy = true;
-    this.activity = "Routing request…";
+    this.activity = "Preparing…";
     this.frame = 0;
     if (!this.animation && process.env.FIXO_REDUCED_MOTION !== "1") {
       this.animation = setInterval(() => {
@@ -397,8 +399,14 @@ export class SessionScreen {
     if (this.animation) clearInterval(this.animation);
     this.animation = null;
     if (this.captureOutput) process.stdout.off("resize", this.resizeHandler);
-    setActivitySink(null);
-    this.raw("\x1b[?1000l\x1b[?1002l\x1b[?1006l\x1b[?1049l\x1b[?25h");
+    this.releaseActivitySink?.();
+    this.releaseActivitySink = null;
+    // Restore every terminal capability FixO may have enabled. Incomplete
+    // teardown leaves bracketed-paste and mouse bytes visible in the shell.
+    this.raw("\x1b[0m\x1b[?2004l\x1b[?1004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1049l\x1b[?25h");
+    if (process.stdin.isTTY && typeof process.stdin.setRawMode === "function") {
+      try { process.stdin.setRawMode(false); } catch { /* terminal is closing */ }
+    }
     this.opened = false;
     this.suspended = false;
     clearActiveScreen(this);

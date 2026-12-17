@@ -366,8 +366,8 @@ export function getActiveTools(mode?: string): ChatToolDefinition[] {
       "web_fetch",
       "web_search",
       "todo_read",
+      "todo_write",
       "ask_user_question",
-      "run_command",
       "write_file",
       "str_replace",
     ];
@@ -496,7 +496,7 @@ export async function executeTool(
     const policy = options.policy ?? options.session?.policy ?? "shell-confirm";
 
     // Auto-init git repo on first mutating tool call
-    if (MUTATION_TOOL_NAMES.has(name)) {
+    if (MUTATION_TOOL_NAMES.has(name) && options.mode !== "PLAN") {
       const git = new GitManager(cwd);
       if (!git.isGitRepo()) {
         try {

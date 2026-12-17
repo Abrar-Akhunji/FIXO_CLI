@@ -169,11 +169,12 @@ export function evaluateInputIntent(task: string): "CHAT_ONLY" | "MUTATION" {
 
   // Codebase or file reference queries must have tools enabled
   const codebaseKeywords = [
-    /\bcodebase\b/,
+    /\bcode\s*base\b/,
+    /\b(?:project|audit|findings)\b/,
     /\brepo\b/,
     /\brepository\b/,
     /\bvulnerab\w*\b/,
-    /\bfile\b/,
+    /\bfiles?\b/,
     /\bfolder\b/,
     /\bdirectory\b/,
     /\bpath\b/,
@@ -290,7 +291,7 @@ export function buildSystemPrompt(
   if (enableTools) {
     const modeNote =
       toolMode === "PLAN"
-        ? `\nPLAN mode is active. You may only read files, search code, and write to \`.fixo/plan.md\`, \`plan.md\`, or \`.fixo/last-plan.json\`. Mutating shell commands and modifications to other files are rejected. Call exit_plan_mode when planning is complete.`
+        ? `\nPLAN mode restricts actions, not the format of every answer. Answer the user's current question directly, using previous findings where relevant. Generate or revise a plan only when requested. You may investigate with tools and maintain planning notes, but cannot edit source files or run mutating commands. Stop for user approval before implementation; never switch yourself to BUILD.`
         : "";
     parts.push(
       `You are FixO CLI, an autonomous AI coding agent. You help developers by reading, writing, and modifying code files in their workspace.`,
@@ -307,7 +308,8 @@ export function buildSystemPrompt(
       `4. Keep your text responses concise. Focus on what you did and why.`,
       `5. If the task is ambiguous, call ask_user_question. A question written only in prose ends the turn.`,
       `6. Preserve existing code comments and formatting unless asked to change them.`,
-      `7. Do not stop while todo items are still pending or in progress. Finish them or mark them done.`,
+      `7. Track the current request honestly. Mark tasks done only after completing and verifying them. Future implementation tasks remain pending during planning; blocked work must be reported, never marked done just to end a turn.`,
+      `8. Ground codebase findings in inspected source and tool results. A repository map is not a full audit. Distinguish confirmed defects from hypotheses, mention inspection limits and unrun checks, and never claim every file was read without evidence.`,
       ``,
       `## Editing Discipline`,
       `Pick the narrowest tool that fits the change. Rewriting a file you only need to tweak burns tokens, defeats the LSP pre-save granularity, and risks clobbering concurrent edits.`,
@@ -439,6 +441,9 @@ export class SingleAgent {
     };
     let toolCallCount = 0;
     const modifiedFiles: string[] = [];
+    const inspectedFiles = new Set<string>();
+    let researchCalls = 0;
+    let researchNudgeUsed = false;
     let resolvedModel = context.model;
 
     this.activeAnimation = new LoadingAnimation();
@@ -478,7 +483,7 @@ export class SingleAgent {
     }
 
     // ──── Trivial query → stream directly ────
-    if (isTrivialQuery(context.task)) {
+    if (!context.planning && isTrivialQuery(context.task)) {
       const trivialSystem = `You are FixO CLI, a friendly AI coding assistant. Respond briefly and helpfully.`;
 
       // Auto-compact if context is getting large
@@ -527,7 +532,7 @@ export class SingleAgent {
     }
 
     const intent = evaluateInputIntent(context.task);
-    if (intent === "CHAT_ONLY") {
+    if (intent === "CHAT_ONLY" && !context.planning && context.mode !== "PLAN") {
       return await this.executePureChatStream(
         context.task,
         conversation,
@@ -588,7 +593,7 @@ export class SingleAgent {
     }
 
     const role = classifyExecutionRole(context.task);
-    const toolMode = role === "READ_ONLY" ? "READ_ONLY" : context.mode;
+    const toolMode = context.mode === "PLAN" ? "PLAN" : role === "READ_ONLY" ? "READ_ONLY" : context.mode;
     const systemPrompt = referencesBlock
       ? `${buildSystemPrompt(repoMap, context, true, "MUTATION", toolMode)}\n\n${referencesBlock}`
       : buildSystemPrompt(repoMap, context, true, "MUTATION", toolMode);
@@ -652,7 +657,7 @@ export class SingleAgent {
     }
 
     const activeTools = getActiveTools(toolMode);
-    if (role === "READ_ONLY") {
+    if (role === "READ_ONLY" && context.verbose) {
       console.log(
         `${colors.dim}🛡  Read-only role — mutation tools hidden.${colors.reset}`,
       );
@@ -897,11 +902,30 @@ export class SingleAgent {
         // No tool calls → potentially run the auto-verifier, then
         // either continue the loop (one repair pass) or return.
         if (!result.tool_calls || result.tool_calls.length === 0) {
-          const response = publishAssistantText(
+          const needsSourceEvidence = /\b(?:audit|bugs?|code\s*base|repository|existing code)\b/i.test(context.task);
+          if (context.planning && (researchCalls === 0 || (needsSourceEvidence && inspectedFiles.size === 0))) {
+            if (!researchNudgeUsed) {
+              researchNudgeUsed = true;
+              messages.push({ role: "assistant", content: result.content ?? "" });
+              messages.push({ role: "user", content: "Inspect the workspace before drafting this plan. For a codebase audit, read relevant source files with read_file; filenames and directory listings alone are insufficient. No adequate source evidence has been collected. If inspection is blocked, explain the blocker rather than inventing findings." });
+              continue;
+            }
+            const response = "Investigation incomplete: insufficient source evidence was collected. No new plan was saved. Please check tool/provider support or clarify the workspace to inspect.";
+            renderMarkdown(response);
+            conversation.addTurn(context.task, response);
+            taskSession.finish("error", response);
+            indicator.stop();
+            this.activeAnimation = null;
+            return { success: false, response, modifiedFiles, inspectedFiles: [], tokensUsed: totalUsage, toolCallCount, durationMs: Date.now() - startTime, model: resolvedModel };
+          }
+          let response = publishAssistantText(
             result.content ?? "",
             context.cwd,
             role === "READ_ONLY" ? "READ_ONLY" : context.mode,
           );
+          if (context.planning) {
+            response += `\n\nInspection record: ${inspectedFiles.size} file(s) read via read_file in this turn${inspectedFiles.size ? ` (${[...inspectedFiles].join(", ")})` : ""}. Search/list results are navigation evidence, not a full code audit. Checks are unverified unless their results are reported above.`;
+          }
 
           // Print the response (already received in non-streaming mode)
           if (response) {
@@ -1039,6 +1063,7 @@ export class SingleAgent {
             success: true,
             response,
             modifiedFiles,
+            inspectedFiles: [...inspectedFiles],
             tokensUsed: totalUsage,
             toolCallCount,
             durationMs: Date.now() - startTime,
@@ -1178,6 +1203,12 @@ export class SingleAgent {
             loopMitigation.reset(parsedArgs.path);
           }
 
+          const effectiveToolMode = context.mode === "PLAN" ? "PLAN" : toolMode;
+          if (effectiveToolMode && effectiveToolMode !== "BUILD" && !getActiveTools(effectiveToolMode).some((tool) => tool.function.name === toolCall.function.name)) {
+            messages.push({ role: "tool", tool_call_id: toolCall.id, content: `Error: ${toolCall.function.name} is unavailable in ${effectiveToolMode} mode.` });
+            toolCallCount++;
+            continue;
+          }
           const allowed = await this.askPermission(
             toolCall.function.name,
             parsedArgs,
@@ -1271,6 +1302,7 @@ export class SingleAgent {
               this.verbose,
               {
                 session: taskSession,
+                signal: this.abortController.signal,
                 policy: context.policy,
                 allowWithoutPrompt: context.yes,
                 safety,
@@ -1294,6 +1326,12 @@ export class SingleAgent {
             });
           }
 
+          if (event.ok && !event.result.includes("[Context-Budget Guard]") && ["read_file", "search_code", "list_dir"].includes(toolCall.function.name)) {
+            researchCalls++;
+            if (toolCall.function.name === "read_file" && typeof parsedArgs.path === "string") {
+              inspectedFiles.add(path.relative(context.cwd, path.resolve(context.cwd, parsedArgs.path)));
+            }
+          }
           if (event.isWrite && event.affectedPath) {
             if (!modifiedFiles.includes(event.affectedPath)) {
               modifiedFiles.push(event.affectedPath);

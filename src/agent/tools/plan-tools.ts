@@ -58,11 +58,11 @@ const VALID_TODO_STATUSES: ReadonlySet<TodoStatus> = new Set<TodoStatus>([
 export async function executeTodoWrite(
   args: TodoWriteArgs,
   cwd: string,
-  options: ToolExecutionOptions = {},
+  _options: ToolExecutionOptions = {},
 ): Promise<string> {
-  if (options.mode === "PLAN") {
-    return `Error: todo_write: rejected in PLAN mode (no on-disk mutations).`;
-  }
+  // Todo state is planning metadata, not a project-source mutation. Keeping it
+  // writable in PLAN mode lets the agent maintain the approved phase list
+  // while all code, shell, and git mutation guards remain active.
   const op = args.op;
   if (
     op !== "add" &&
@@ -197,21 +197,13 @@ export async function executeEnterPlanMode(
   } catch {
     // Best effort initialization of .fixo/plan.md
   }
-  return "Switched to PLAN mode. File mutations and mutating commands are now blocked. You may only read files, search code, and write to .fixo/plan.md or plan.md. When planning is complete, call exit_plan_mode to proceed with execution.";
+  return "Switched to PLAN mode. Investigate with read/search tools and answer the current request. Source mutations are blocked. Present the plan for review; only the user can approve switching to BUILD.";
 }
 
 export async function executeExitPlanMode(
-  args: { planSummary?: string },
+  _args: { planSummary?: string },
   _cwd: string,
-  options: ToolExecutionOptions = {},
+  _options: ToolExecutionOptions = {},
 ): Promise<string> {
-  options.mode = "BUILD";
-  if (options.context) {
-    options.context.mode = "BUILD";
-  }
-  if (options.onModeChange) {
-    options.onModeChange("BUILD");
-  }
-  const planSummary = args?.planSummary ? ` Plan summary: ${args.planSummary}` : "";
-  return `Exited PLAN mode. Switched to BUILD mode. File mutations and commands are now enabled.${planSummary}`;
+  return "Error: User approval is required before leaving PLAN mode. Present the plan and ask the user to review /run-plan or explicitly select BUILD. Tool calls cannot approve implementation.";
 }

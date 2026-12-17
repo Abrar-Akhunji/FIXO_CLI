@@ -7,7 +7,7 @@
  *     directly to confirm their semantics
  *   - calling executeTodoWrite with each op and verifying the
  *     persisted file
- *   - confirming PLAN mode rejects the write
+ *   - confirming PLAN mode can persist planning metadata
  *   - confirming the unknown-id path returns a structured error
  */
 import { test } from "node:test";
@@ -25,6 +25,7 @@ import {
   setItemStatus,
   summariseTodoList,
   clearDoneItems,
+  replacePlanTodos,
   type TodoList,
 } from "../context/todo.js";
 import { getWorkspaceStateDir } from "../config.js";
@@ -72,6 +73,33 @@ test("setItemStatus updates an existing item", () => {
   const id = list.items[0]?.id ?? "";
   const next = setItemStatus(list, { id, status: "in_progress" });
   assert.equal(next.items[0]?.status, "in_progress");
+});
+
+test("setItemStatus keeps exactly one current item", () => {
+  let list = addItem(emptyTodoList(), { content: "first" });
+  list = addItem(list, { content: "second" });
+  list = setItemStatus(list, { id: list.items[0]!.id, status: "in_progress" });
+  list = setItemStatus(list, { id: list.items[1]!.id, status: "in_progress" });
+  assert.deepEqual(list.items.map((item) => item.status), ["pending", "in_progress"]);
+});
+
+test("replacePlanTodos preserves user todos and activates only phase one", () => {
+  const cwd = mkTmp("todo-plan-");
+  try {
+    saveTodoList(cwd, addItem(emptyTodoList(), { content: "user task" }));
+    replacePlanTodos(cwd, [
+      { id: "inspect", title: "Inspect", objective: "Map the flow" },
+      { id: "build", title: "Build", objective: "Apply the change" },
+    ], true);
+    const list = loadTodoList(cwd);
+    assert.equal(list.items.some((item) => item.content === "user task"), true);
+    assert.deepEqual(
+      list.items.filter((item) => item.id.startsWith("plan:")).map((item) => item.status),
+      ["in_progress", "pending"],
+    );
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
 });
 
 test("removeItem removes an item by id", () => {
@@ -222,13 +250,14 @@ test("executeTodoWrite clear_done removes only completed items", async () => {
   }
 });
 
-test("executeTodoWrite rejects in PLAN mode", async () => {
+test("executeTodoWrite persists planning metadata in PLAN mode", async () => {
   const cwd = mkTmp("todo-test-");
   try {
     const out = await executeTodoWrite({ op: "add", content: "x" }, cwd, {
       mode: "PLAN",
     });
-    assert.match(out, /PLAN mode/);
+    assert.match(out, /\[ \] x/);
+    assert.equal(loadTodoList(cwd).items[0]?.content, "x");
   } finally {
     fs.rmSync(cwd, { recursive: true, force: true });
   }

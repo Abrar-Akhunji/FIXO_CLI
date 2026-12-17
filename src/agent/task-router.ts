@@ -29,57 +29,30 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
 import type { Interface as ReadlineInterface } from "node:readline";
 
 import {
   classifyComplexityHeuristic,
   classifyComplexityModel,
 } from "../planner.js";
-import { GitManager } from "../git/git-manager.js";
 import {
   getAgentPoolConfig,
   getWorkspaceStateDir,
   loadConfig,
 } from "../config.js";
-import { telemetry, recordTelemetry } from "./telemetry.js";
 import type { SingleAgent } from "./single-agent.js";
 import type { ConversationManager } from "./conversation.js";
 import type { AgentContext, AgentResult, ProjectConfig } from "../types.js";
 import { colors as c } from "../ui/colors.js";
 import { MODEL_DAG_VERIFIED } from "./providers-manager.js";
 import { confirm, isCancel } from "../ui/prompts.js";
-import { getActiveSessionScreen } from "../ui/session-screen.js";
+import { reportActivity } from "../ui/activity.js";
+import { classifyExecutionRole } from "./tool-executor.js";
+import { PLAN_RESEARCH_INSTRUCTIONS, resolvePlanRequest } from "./plan-workflow.js";
 
-function gitStatus(cwd: string): Map<string, string> {
-  try {
-    const output = execFileSync(
-      "git",
-      ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-      { cwd, encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] },
-    );
-    const status = new Map<string, string>();
-    for (const record of output.split("\0")) {
-      if (record.length < 4) continue;
-      status.set(path.resolve(cwd, record.slice(3)), record.slice(0, 2));
-    }
-    return status;
-  } catch {
-    return new Map();
-  }
-}
-
-function newUntrackedPaths(
-  cwd: string,
-  baseline: ReadonlyMap<string, string>,
-): string[] {
-  const current = gitStatus(cwd);
-  return Array.from(current)
-    .filter(([file, status]) => status === "??" && !baseline.has(file))
-    .map(([file]) => file);
-}
 
 export interface RouteDeps {
+  onRunningTask?: (task: { abort(): void } | null) => void;
   /**
    * Pre-constructed single-agent instance. The router uses it only
    * on the simple path; the complex path constructs its own
@@ -145,6 +118,22 @@ export async function routeAndExecute(
   context: AgentContext,
   deps: RouteDeps,
 ): Promise<RouteResult> {
+  // Non-REPL callers get the same intent boundary. An explicit false from
+  // the UI is preserved so attached/quoted text cannot reclassify the request.
+  if (context.planning === undefined && !context.approvedPlanExecution) {
+    const request = resolvePlanRequest(input);
+    if (request.planning) {
+      context.task = request.task;
+      context.planning = true;
+      context.mode = "PLAN";
+      context.systemPromptOverride = [context.systemPromptOverride, PLAN_RESEARCH_INSTRUCTIONS].filter(Boolean).join("\n\n");
+    }
+  }
+  // Research and conversation must retain history and use the read-only tool loop.
+  // Complexity is not authority to turn a question or plan into parallel writes.
+  if (context.approvedPlanExecution || context.mode === "PLAN" || context.mode === "EXPLORE" || context.mode === "SCOUT" || classifyExecutionRole(input) === "READ_ONLY") {
+    return runSimplePath(context, "Read-only conversation", Date.now(), deps);
+  }
   // Phase 2.3 — LLM-backed classifier. Short-circuits to heuristic
   // for trivial / unambiguously-complex inputs, so we don't pay a
   // network call on every keystroke. Network failure → heuristic
@@ -215,7 +204,7 @@ export async function routeAndExecute(
       !isVerified
     ) {
       console.log(
-        `\n${c.yellow}⚠ Task classified as complex, but model '${context.model}' is unverified for autonomous DAG execution.${c.reset}`,
+        `\n${c.yellow}⚠ Model '${context.model}' has not been validated for multi-step execution.${c.reset}`,
       );
 
       let useComplex = false;
@@ -237,9 +226,7 @@ export async function routeAndExecute(
       }
 
       if (!useComplex) {
-        console.log(
-          `${c.dim}Routing to SingleAgent as a safety fallback. Set 'allowUnverifiedDag: true' in config to override permanently.${c.reset}`,
-        );
+        console.log(`${c.dim}Using safe sequential execution for this request.${c.reset}`);
         return await runSimplePath(
           context,
           "Unverified model fallback",
@@ -267,8 +254,7 @@ async function runSimplePath(
   startTime: number,
   deps: RouteDeps,
 ): Promise<RouteResult> {
-  const screen = getActiveSessionScreen();
-  if (screen && !deps.verbose) screen.setActivity("Preparing a reply…");
+  if (!deps.verbose) reportActivity("Preparing a reply…");
   else console.log(
     `\n${c.cyan}[Routing Engine] Simple task detected (${reason}). Routing to SingleAgent...${c.reset}`,
   );
@@ -297,12 +283,8 @@ async function runComplexPath(
   deps: RouteDeps,
 ): Promise<RouteResult> {
   const { cwd, mode: currentMode } = context;
-  const git = new GitManager(cwd);
 
-  const preRunStatus = gitStatus(cwd);
-
-  const screen = getActiveSessionScreen();
-  if (screen && !deps.verbose) screen.setActivity("Planning the task…");
+  if (!deps.verbose) reportActivity("Planning the task…");
   else console.log(
     `\n${c.cyan}[Routing Engine] Complex task detected (${reason}). Routing to Orchestrator...${c.reset}`,
   );
@@ -312,32 +294,19 @@ async function runComplexPath(
     const { AgentPool, computePartialCommitPlan } =
       await import("./agent-pool.js");
 
-    console.log(
-      `\n${c.cyan}[Orchestrator] Generating plan for complex task...${c.reset}`,
-    );
+    if (deps.verbose) {
+      console.log(`\n${c.cyan}[Orchestrator] Generating plan for complex task...${c.reset}`);
+    }
     const orchestrator = new Orchestrator(deps.verbose);
+    deps.onRunningTask?.(orchestrator);
     const dag = await orchestrator.plan(context);
 
-    const width = 60;
-    const borderTop = `┌${"─".repeat(width)}┐`;
-    const borderBottom = `└${"─".repeat(width)}┘`;
-    console.log(`\n${c.cyan}${borderTop}${c.reset}`);
-    console.log(
-      `${c.cyan}│${c.reset}  ${c.bold}Planned Subtask Phases (Complex Task decomposition):${c.reset}${" ".repeat(width - 52)}${c.cyan}│${c.reset}`,
-    );
-    console.log(`${c.cyan}├${"─".repeat(width)}┤${c.reset}`);
-    for (const sub of dag.subtasks) {
-      const deps2 =
-        sub.dependencies.length > 0
-          ? ` (deps: ${sub.dependencies.join(", ")})`
-          : "";
-      const lineStr = `  - [${sub.persona.toUpperCase()}] ${sub.title}${deps2}`;
-      const pad = Math.max(0, width - lineStr.length - 4);
-      console.log(
-        `${c.cyan}│${c.reset}  ${c.bold}${lineStr}${c.reset}${" ".repeat(pad)}  ${c.cyan}│${c.reset}`,
-      );
+    if (deps.verbose) {
+      console.log(`\n${c.cyan}Execution plan:${c.reset}`);
+      for (const [index, sub] of dag.subtasks.entries()) {
+        console.log(`  ${index + 1}. ${sub.title}`);
+      }
     }
-    console.log(`${c.cyan}${borderBottom}${c.reset}\n`);
 
     const metadataDir = getWorkspaceStateDir(cwd);
     fs.mkdirSync(metadataDir, { recursive: true, mode: 0o700 });
@@ -383,9 +352,10 @@ async function runComplexPath(
         : 100;
     const pool = new AgentPool(3, poolBudget, maxAttempts);
 
-    console.log(
-      `\n${c.cyan}[Agent Pool] Executing DAG of subtasks (concurrency limit: 3, max repair attempts: ${maxAttempts})...${c.reset}`,
-    );
+    if (deps.verbose) {
+      console.log(`\n${c.cyan}Executing ${dag.subtasks.length} planned phases…${c.reset}`);
+    }
+    deps.onRunningTask?.(pool);
     const success = await pool.execute(context, dag);
     const durationMs = Date.now() - startTime;
 
@@ -395,10 +365,8 @@ async function runComplexPath(
       orchestrator.tokensUsed.completion_tokens +
       pool.tokensUsed.completion_tokens;
 
-    const { getModifiedFiles, getBranchPoint } =
-      await import("./worker-agent.js");
-    const relativeModified = getModifiedFiles(cwd, getBranchPoint(cwd));
-    const modifiedFiles = relativeModified.map((f) => path.resolve(cwd, f));
+    const modifiedFiles = [...new Set(dag.subtasks.flatMap((task) => task.touchedFiles ?? []))]
+      .map((file) => path.resolve(cwd, file));
 
     // Phase 5.2 — per-subtask attribution via the pure `computePartialCommitPlan`
     // helper. The pool attaches `touchedFiles` to each subtask; the
@@ -412,132 +380,18 @@ async function runComplexPath(
     );
     const failedSubtasks = dag.subtasks.filter((s) => s.status === "failed");
     const successFiles = new Set<string>(plan.successFiles);
-    const failureOnlyFiles = new Set<string>(plan.failureOnlyFiles);
     const partialCommitPath = plan.partialCommitPath;
 
     if (!success) {
-      console.log(
-        `\n${c.red}✗ Parallel workers failed to complete all subtasks.${c.reset}`,
-      );
-
-      if (partialCommitPath && git.isGitRepo()) {
-        // Phase 5.2 — preserve successful peers' work; only roll back
-        // files attributable solely to failed subtasks.
-        console.log(
-          `\n${c.cyan}[Agent Pool] Partial completion: ${completedSubtasks.length}/${dag.subtasks.length} subtasks succeeded — preserving their work.${c.reset}`,
-        );
-        console.log(
-          `  ${c.green}Files committed (${successFiles.size}):${c.reset}`,
-        );
-        for (const f of successFiles)
-          console.log(`    + ${path.relative(cwd, f)}`);
-        if (failureOnlyFiles.size > 0) {
-          console.log(
-            `  ${c.yellow}Rolling back ${failureOnlyFiles.size} file(s) from failed subtasks:${c.reset}`,
-          );
-          for (const f of failureOnlyFiles)
-            console.log(`    - ${path.relative(cwd, f)}`);
-          git.discardChangesIn(Array.from(failureOnlyFiles));
-        }
-        if (failedSubtasks.length > 0) {
-          console.log(`  ${c.red}Failed subtasks:${c.reset}`);
-          for (const s of failedSubtasks) {
-            console.log(
-              `    ${c.red}✗${c.reset} [${s.persona.toUpperCase()}] ${s.title}`,
-            );
-            if (s.result) {
-              const trimmed = s.result.slice(0, 160);
-              console.log(
-                `      ${c.dim}${trimmed}${s.result.length > 160 ? "…" : ""}${c.reset}`,
-              );
-            }
-          }
-        }
-        recordTelemetry(
-          telemetry.poolSubtaskPartialCommitted({
-            runId: `route-${startTime}`,
-            succeeded: completedSubtasks.length,
-            failed: failedSubtasks.length,
-            filesCommitted: successFiles.size,
-          }),
-        );
-      } else if (git.isGitRepo()) {
-        // Phase 0.0 (legacy default) — all-or-nothing rollback scoped
-        // to worker-touched files. Still the default when the new
-        // partial-commit flag is OFF or when no subtask succeeded.
-        if (modifiedFiles.length > 0) {
-          console.log(
-            `\n${c.yellow}[Agent Pool] Rolling back ${modifiedFiles.length} file(s) the workers touched...${c.reset}`,
-          );
-          git.discardChangesIn(modifiedFiles);
-        } else {
-          console.log(
-            `\n${c.dim}[Agent Pool] No worker-touched files detected — leaving workspace untouched.${c.reset}`,
-          );
-        }
-      }
-
-      // Only Git can tell us which files were newly created without walking
-      // the entire tree. Existing TaskSession ledgers cover tool mutations;
-      // this baseline covers untracked files created by commands or workers.
-      const topLevelNew = newUntrackedPaths(cwd, preRunStatus).filter(
-        (file) => !successFiles.has(file),
-      );
-
-      if (topLevelNew.length > 0) {
-        console.log(
-          `\n${c.yellow}Orphaned files/directories detected from failed run:${c.reset}`,
-        );
-        for (const p of topLevelNew) {
-          console.log(`  - ${path.relative(cwd, p)}`);
-        }
-        let shouldDelete: boolean | symbol = false;
-        if (process.env.NODE_ENV === "test") {
-          shouldDelete = false;
-        } else {
-          shouldDelete = await confirm({
-            message: "Delete these orphaned paths?",
-            initialValue: false,
-          });
-        }
-
-        if (isCancel(shouldDelete) || !shouldDelete) {
-          console.log(
-            `${c.yellow}Orphaned paths kept. You can manually delete them if needed.${c.reset}`,
-          );
-        } else {
-          for (const p of topLevelNew) {
-            try {
-              fs.rmSync(p, { recursive: true, force: true });
-            } catch (e) {
-              if (process.env.DEBUG)
-                console.warn(
-                  `[task-router] Error removing orphaned path ${p}:`,
-                  e,
-                );
-            }
-          }
-          console.log(
-            `${c.green}✓ Orphaned paths cleaned up successfully.${c.reset}`,
-          );
-        }
-      }
+      console.log(`\n${c.yellow}The task stopped before completion. Workspace changes have been preserved for review; no automatic rollback was performed.${c.reset}`);
     }
-
-    // Phase 5.2 — when partial-commit applied, the effective
-    // modifiedFiles is the set kept on disk (not the full git diff,
-    // which still includes paths we just rolled back).
-    const effectiveModifiedFiles = partialCommitPath
-      ? Array.from(successFiles)
-      : modifiedFiles;
+    const effectiveModifiedFiles = modifiedFiles;
 
     let outcomeSummary = "";
     if (success) {
       outcomeSummary =
-        `Complex task completed successfully. Orchestrator planned and parallel agents executed the following subtasks:\n` +
-        dag.subtasks
-          .map((s) => `- [${s.persona.toUpperCase()}] ${s.title}`)
-          .join("\n");
+        `Task completed successfully. Completed phases:\n` +
+        dag.subtasks.map((s) => `- ${s.title}`).join("\n");
     } else {
       const parts = [
         partialCommitPath
@@ -550,7 +404,7 @@ async function runComplexPath(
       if (completedSubtasks.length > 0) {
         for (const s of completedSubtasks) {
           parts.push(
-            `- **[${s.persona.toUpperCase()}] ${s.title}**:`,
+            `- **${s.title}**:`,
             `  result: ${s.result || "No output recorded."}`,
           );
         }
@@ -562,7 +416,7 @@ async function runComplexPath(
       if (failedSubtasks.length > 0) {
         for (const s of failedSubtasks) {
           parts.push(
-            `- **[${s.persona.toUpperCase()}] ${s.title}**:`,
+            `- **${s.title}**:`,
             `  error: ${s.result || "No error message recorded."}`,
           );
         }
@@ -577,7 +431,7 @@ async function runComplexPath(
       totalPromptTokens + totalCompletionTokens,
     );
     const finalResponse = success
-      ? "Successfully completed complex task via parallel agents."
+      ? "Successfully completed all planned phases."
       : partialCommitPath
         ? `Partial completion: ${completedSubtasks.length}/${dag.subtasks.length} subtasks succeeded, ${failedSubtasks.length} failed. Successful peers' files were preserved.`
         : "Failed to complete all complex subtasks.";
@@ -600,83 +454,18 @@ async function runComplexPath(
     };
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
-    console.error(
-      `\n${c.red}✗ Orchestrated execution failed: ${message}${c.reset}`,
-    );
-    if (git.isGitRepo()) {
-      // Phase 0.0 — never reset files the workers didn't touch.
-      try {
-        const { getModifiedFiles, getBranchPoint } =
-          await import("./worker-agent.js");
-        const touched = getModifiedFiles(cwd, getBranchPoint(cwd));
-        if (touched.length > 0) {
-          console.log(
-            `\n${c.yellow}[Agent Pool] Rolling back ${touched.length} file(s) the workers touched...${c.reset}`,
-          );
-          git.discardChangesIn(touched);
-        } else {
-          console.log(
-            `\n${c.dim}[Agent Pool] No worker-touched files detected — leaving workspace untouched.${c.reset}`,
-          );
-        }
-      } catch (_inner) {
-        // safe: rollback discovery itself must never crash the error path
-        console.log(
-          `\n${c.dim}[Agent Pool] Rollback discovery failed — leaving workspace untouched as a precaution.${c.reset}`,
-        );
-      }
-    }
-
-    const topLevelNew = newUntrackedPaths(cwd, preRunStatus);
-
-    if (topLevelNew.length > 0) {
-      console.log(
-        `\n${c.yellow}Orphaned files/directories detected from failed run:${c.reset}`,
-      );
-      for (const p of topLevelNew) {
-        console.log(`  - ${path.relative(cwd, p)}`);
-      }
-      let shouldDelete: boolean | symbol = false;
-      if (process.env.NODE_ENV === "test") {
-        shouldDelete = false; // Never delete in hermetic tests automatically
-      } else {
-        shouldDelete = await confirm({
-          message: "Delete these orphaned paths?",
-          initialValue: false,
-        });
-      }
-
-      if (isCancel(shouldDelete) || !shouldDelete) {
-        console.log(
-          `${c.yellow}Orphaned paths kept. You can manually delete them if needed.${c.reset}`,
-        );
-      } else {
-        for (const p of topLevelNew) {
-          try {
-            fs.rmSync(p, { recursive: true, force: true });
-          } catch (e) {
-            if (process.env.DEBUG)
-              console.warn(
-                `[task-router] Error removing orphaned path ${p}:`,
-                e,
-              );
-          }
-        }
-        console.log(
-          `${c.green}✓ Orphaned paths cleaned up successfully.${c.reset}`,
-        );
-      }
-    }
+    console.error(`\n${c.red}✗ Task failed: ${message}${c.reset}`);
+    console.log("Workspace changes were preserved. Review the diff before retrying.");
 
     const outcomeSummary = `Complex task failed due to an error: ${message}`;
-    writeLastRunSummary(cwd, false, `Orchestrated run failed: ${message}`);
+    writeLastRunSummary(cwd, false, `Task failed: ${message}`);
     deps.conversation.addTurn(input, outcomeSummary);
 
     const durationMs = Date.now() - startTime;
     return {
       result: {
         success: false,
-        response: `Orchestrated run failed: ${message}`,
+        response: `Task failed: ${message}. Workspace changes were preserved for review.`,
         modifiedFiles: [],
         tokensUsed: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
         toolCallCount: 0,
@@ -685,5 +474,7 @@ async function runComplexPath(
       },
       route: "complex",
     };
+  } finally {
+    deps.onRunningTask?.(null);
   }
 }

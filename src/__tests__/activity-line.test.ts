@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { reportActivity, setActivitySink } from "../ui/activity.js";
+import { leaseActivitySink, reportActivity, setActivitySink } from "../ui/activity.js";
 import { parseProxyCatalog } from "../agent/providers-manager.js";
 
 test("parseProxyCatalog keeps string ids and drops the rest", () => {
@@ -12,6 +12,17 @@ test("parseProxyCatalog keeps string ids and drops the rest", () => {
   );
   assert.deepEqual(parseProxyCatalog({ models: ["nope"] }), []);
   assert.deepEqual(parseProxyCatalog(null), []);
+});
+
+test("an older activity lease cannot clear a newer renderer", () => {
+  const seen: string[] = [];
+  const releaseOld = leaseActivitySink((line) => seen.push(`old:${line}`));
+  const releaseNew = leaseActivitySink((line) => seen.push(`new:${line}`));
+  releaseOld();
+  reportActivity("working");
+  assert.deepEqual(seen, ["new:working"]);
+  releaseNew();
+  setActivitySink(null);
 });
 
 test("reportActivity uses the sink and otherwise prints once", () => {

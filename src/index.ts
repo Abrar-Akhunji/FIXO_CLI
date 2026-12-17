@@ -575,6 +575,18 @@ async function main(): Promise<void> {
       },
     );
     const result = routed.result;
+    const { resolvePlanRequest, planFromResult } = await import("./agent/plan-workflow.js");
+    const planRequest = resolvePlanRequest(args.task);
+    if (planRequest.planning) {
+      const plan = planFromResult(planRequest.task, result);
+      if (plan) {
+        const { savePlanDocument } = await import("./planner.js");
+        const { replacePlanTodos } = await import("./context/todo.js");
+        plan.status = "saved";
+        savePlanDocument(cwd, plan);
+        replacePlanTodos(cwd, plan.phases ?? [], false);
+      }
+    }
 
     // Print final stats
     const modelPart = result.model ? `${result.model} · ` : "";
@@ -598,7 +610,7 @@ async function main(): Promise<void> {
       // A missing session id does not change the completion line.
     }
 
-    console.log(headlessStatusLine(result));
+    console.log(planRequest.planning && result.success ? "plan-only" : headlessStatusLine(result));
 
     const { stopLspManager } = await import("./agent/tool-executor.js");
     await stopLspManager();

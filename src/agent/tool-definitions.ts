@@ -704,7 +704,7 @@ export const TOOL_DEFINITIONS: ChatToolDefinition[] = [
     function: {
       name: "exit_plan_mode",
       description:
-        "Exit PLAN mode and return to BUILD mode after planning is complete and the user or agent is ready to apply mutations.",
+        "Request leaving PLAN mode. This tool cannot grant approval or switch to BUILD mode; the user must review the plan using /run-plan or explicitly select BUILD.",
       parameters: {
         type: "object",
         properties: {

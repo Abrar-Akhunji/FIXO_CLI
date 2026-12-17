@@ -88,7 +88,8 @@ test("PLAN mode blocks writes and mutating shell, allows a read and the plan fil
     { path: ".fixo/last-plan.json", content: "{}" },
     cwd,
   );
-  assert.equal(planWrite, null);
+  assert.equal(planWrite, planModeError("write_file"));
+  assert.equal(await planModeBlock("write_file", { path: ".fixo/plan.md", content: "# Draft" }, cwd), null);
 
   const mutating = await planModeBlock(
     "run_command",

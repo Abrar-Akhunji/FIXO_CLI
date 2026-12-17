@@ -27,10 +27,10 @@ test("TOOL_DEFINITIONS exposes enter_plan_mode and exit_plan_mode", () => {
   assert.match(exitTool.function.description, /BUILD mode/i);
 });
 
-test("isPlanFilePath identifies .fixo/plan.md, plan.md, and .fixo/last-plan.json", () => {
+test("isPlanFilePath permits notes but protects approval metadata", () => {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "fixo-plan-test-"));
   try {
-    assert.equal(isPlanFilePath(cwd, ".fixo/last-plan.json"), true);
+    assert.equal(isPlanFilePath(cwd, ".fixo/last-plan.json"), false);
     assert.equal(isPlanFilePath(cwd, ".fixo/plan.md"), true);
     assert.equal(isPlanFilePath(cwd, "plan.md"), true);
     assert.equal(isPlanFilePath(cwd, path.join(cwd, ".fixo", "plan.md")), true);
@@ -67,7 +67,7 @@ test("planModeBlock permits plan files and plan mode tools, blocks mutations", a
         { path: ".fixo/last-plan.json" },
         cwd,
       ),
-      null,
+      planModeError("write_file"),
     );
     assert.equal(
       await planModeBlock("str_replace", { path: ".fixo/plan.md" }, cwd),
@@ -114,7 +114,7 @@ test("planModeBlock permits plan files and plan mode tools, blocks mutations", a
   }
 });
 
-test("executeTool transitions mode with enter_plan_mode and exit_plan_mode", async () => {
+test("executeTool enters PLAN but cannot approve its own exit", async () => {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "fixo-mode-exec-"));
   try {
     const fakeContext: AgentContext = {
@@ -182,6 +182,7 @@ test("executeTool transitions mode with enter_plan_mode and exit_plan_mode", asy
     );
     assert.equal(rootPlanWriteRes.ok, true);
     assert.match(fs.readFileSync(path.join(cwd, "plan.md"), "utf-8"), /Root Plan/);
+    assert.equal(fs.existsSync(path.join(cwd, ".git")), false, "planning notes must not initialize or commit a repository");
 
     // 5. Exit plan mode
     const exitRes = await executeTool(
@@ -191,11 +192,10 @@ test("executeTool transitions mode with enter_plan_mode and exit_plan_mode", asy
       false,
       options,
     );
-    assert.equal(exitRes.ok, true);
-    assert.match(exitRes.result, /Exited PLAN mode/i);
-    assert.match(exitRes.result, /Architecture decided/i);
-    assert.equal(fakeContext.mode, "BUILD");
-    assert.equal(modeChangedTo, "BUILD");
+    assert.equal(exitRes.ok, false);
+    assert.match(exitRes.result, /User approval is required/i);
+    assert.equal(fakeContext.mode, "PLAN");
+    assert.equal(modeChangedTo, "PLAN");
   } finally {
     fs.rmSync(cwd, { recursive: true, force: true });
   }

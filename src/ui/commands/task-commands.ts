@@ -3,8 +3,19 @@ import * as path from "path";
 import type { AgentContext } from "../../types.js";
 import { reviewWorkspace } from "../../review.js";
 import { runProjectTests } from "../../test-runner.js";
-import { loadPlan, renderPlan, savePlan } from "../../planner.js";
-import { getWorkspaceStateDir } from "../../config.js";
+import {
+  deletePlan,
+  loadPlan,
+  renderPlan,
+  savePlanDocument,
+  type SavedPlan,
+} from "../../planner.js";
+import { approvedPlanTask } from "../../agent/plan-workflow.js";
+import {
+  clearPlanTodos,
+  replacePlanTodos,
+} from "../../context/todo.js";
+import { renderMarkdown } from "../markdown-stream.js";
 
 import { colors } from "../colors.js";
 import * as p from "../prompts.js";
@@ -55,6 +66,7 @@ export const fixTestsCommand: CommandHandler = async (ctx) => {
     try {
       ctx.state.isTaskRunning = true;
       ctx.state.currentRunningAgent = ctx.agent;
+      ctx.setRunningTask?.(ctx.agent);
       const result = await ctx.agent.runStreaming(
         context,
         ctx.conversation,
@@ -72,6 +84,7 @@ export const fixTestsCommand: CommandHandler = async (ctx) => {
     } finally {
       ctx.state.isTaskRunning = false;
       ctx.state.currentRunningAgent = null;
+      ctx.setRunningTask?.(null);
       ctx.agent.reset();
     }
 
@@ -120,117 +133,100 @@ export const planCommand: CommandHandler = async (ctx) => {
     console.log(`\n${colors.yellow}Usage: /plan <task>${colors.reset}`);
     return;
   }
-  const plan = savePlan(ctx.cwd, task);
-  console.log(`\n${renderPlan(plan)}`);
-
-  const interactive = process.stdin.isTTY === true;
-  if (!interactive) {
-    ctx.state.currentMode = "PLAN";
-    console.log(
-      `\n${colors.yellow}plan-only. Saved at .fixo/last-plan.json. Approve it in an interactive session before building.${colors.reset}`,
-    );
-    return;
-  }
-
-  ctx.rl.pause();
-  let approved = false;
-  try {
-    const choice = await p.confirm({
-      message: "Approve this plan and start building?",
-      initialValue: false,
-    });
-    approved = !p.isCancel(choice) && choice === true;
-  } finally {
-    ctx.rl.resume();
-  }
-
-  if (!approved) {
-    ctx.state.currentMode = "PLAN";
-    console.log(
-      `\n${colors.dim}Plan saved. BUILD was not started.${colors.reset}`,
-    );
-    return;
-  }
-
-  ctx.state.currentMode = "BUILD";
-  ctx.state.pendingFollowUp = `Execute the approved plan at .fixo/last-plan.json.\n\n${renderPlan(plan)}`;
+  // The REPL resolves /plan into an ordinary tool-enabled, persisted turn.
+  ctx.state.currentMode = "PLAN";
+  ctx.state.pendingFollowUp = `/plan ${task}`;
 };
 
-export const runPlanCommand: CommandHandler = async (ctx) => {
-  const dagFile = path.join(getWorkspaceStateDir(ctx.cwd), "last-dag.json");
-  if (fs.existsSync(dagFile)) {
-    try {
-      const { task, dag } = JSON.parse(fs.readFileSync(dagFile, "utf-8"));
-      console.log(
-        `\n${colors.cyan}[Saved Plan] Executing saved subtasks DAG for task: ${colors.bold}${task}${colors.reset}`,
-      );
-
-      const { AgentPool } = await import("../../agent/agent-pool.js");
-      const maxAttempts = ctx.projectConfig?.maxAttempts ?? 3;
-      const pool = new AgentPool(3, 100, maxAttempts);
-
-      const context: AgentContext = {
-        task,
-        model: ctx.state.currentModel,
-        cwd: ctx.cwd,
-        verbose: ctx.verbose,
-        selectedFiles: [...ctx.state.selectedFiles],
-        systemPromptOverride: ctx.projectConfig?.systemPrompt,
-        checkCommand: ctx.projectConfig?.checkCommand,
-        policy: ctx.projectConfig?.policy ?? ctx.config.preferences.policy,
-        mode: ctx.state.currentMode as any,
-      };
-
-      const success = await pool.execute(context, dag);
-      if (success) {
-        console.log(
-          `\n${colors.green}✓ Successfully completed complex task via parallel agents.${colors.reset}`,
-        );
-      } else {
-        console.log(
-          `\n${colors.red}✗ Parallel workers failed to complete all subtasks.${colors.reset}`,
-        );
-        if (ctx.git.isGitRepo()) {
-          // Phase 0.0 (Jun 21 incident): roll back only files the
-          // workers actually touched, not the entire workspace.
-          const { getModifiedFiles, getBranchPoint } =
-            await import("../../agent/worker-agent.js");
-          const touched = getModifiedFiles(ctx.cwd, getBranchPoint(ctx.cwd));
-          if (touched.length > 0) {
-            console.log(
-              `\n${colors.yellow}[Agent Pool] Rolling back ${touched.length} file(s) the workers touched...${colors.reset}`,
-            );
-            ctx.git.discardChangesIn(touched);
-          } else {
-            console.log(
-              `\n${colors.dim}[Agent Pool] No worker-touched files detected — leaving workspace untouched.${colors.reset}`,
-            );
-          }
-        }
-      }
-      return;
-    } catch (err: any) {
-      console.log(
-        `\n${colors.red}✗ Failed to run saved DAG: ${err.message}${colors.reset}`,
-      );
-    }
-  }
-
-  const plan = loadPlan(ctx.cwd);
-  if (!plan) {
-    console.log(
-      `\n${colors.yellow}No saved plan or DAG. Generate one with /plan <task> or run a complex task in PLAN mode.${colors.reset}`,
-    );
+export async function reviewGeneratedPlan(
+  cwd: string,
+  plan: SavedPlan,
+  suspend?: <T>(fn: () => Promise<T>) => Promise<T>,
+): Promise<string | undefined> {
+  const ask = <T>(fn: () => Promise<T>) => suspend ? suspend(fn) : fn();
+  if (process.stdin.isTTY !== true) {
+    plan.status = "saved";
+    savePlanDocument(cwd, plan);
+    console.log("\nPlan saved for review. Use /view-plan or /run-plan.");
     return;
   }
-  console.log(
-    `\n${colors.dim}Executing saved plan task: ${plan.task}${colors.reset}`,
-  );
-  await ctx.handleInput(plan.task);
-  return;
+  for (;;) {
+    const decision = await ask(() => p.select({
+      message: "What would you like to do with this plan?",
+      initialValue: "save" as const,
+      options: [
+        { value: "approve" as const, label: "Approve and build" },
+        { value: "revise" as const, label: "Request changes" },
+        { value: "save" as const, label: "Save for later" },
+        { value: "discard" as const, label: "Discard draft" },
+      ],
+    }));
+    if (p.isCancel(decision) || decision === "save") {
+      plan.status = "saved";
+      savePlanDocument(cwd, plan);
+      console.log("\nPlan saved. Source files were not changed by planning.");
+      return;
+    }
+    if (decision === "discard") {
+      deletePlan(cwd);
+      clearPlanTodos(cwd);
+      console.log("\nDraft discarded; conversation and user-authored plan files were preserved.");
+      return;
+    }
+    if (decision === "revise") {
+      const feedback = await ask(() => p.text({
+        message: "What should change?",
+        validate: (value) => value.trim() ? undefined : "Describe the requested change.",
+      }));
+      if (p.isCancel(feedback)) continue;
+      return `/plan Revise the previous plan using this feedback: ${feedback.trim()}\n\nPrevious plan:\n${plan.content}`;
+    }
+    plan.status = "approved";
+    savePlanDocument(cwd, plan);
+    return "/run-plan";
+  }
+}
+
+export const runPlanCommand: CommandHandler = async (ctx) => {
+  const plan = loadPlan(ctx.cwd);
+  if (!plan?.content?.trim()) {
+    console.log("\nNo tool-assisted plan is available. Use /plan <task> to investigate and draft one. Legacy DAG drafts must be regenerated before execution.");
+    return;
+  }
+  if (plan.status !== "approved") {
+    if (process.stdin.isTTY !== true) {
+      console.log("\nReview and approve this plan in an interactive session before running it.");
+      return;
+    }
+    // Show exactly what will be authorized, including when resuming another session.
+    renderMarkdown(renderPlan(plan));
+    const ask = () => p.select({
+      message: "Approve this saved plan and start implementation?",
+      initialValue: "back" as const,
+      options: [
+        { value: "approve" as const, label: "Approve and build" },
+        { value: "back" as const, label: "Go back" },
+      ],
+    });
+    const decision = ctx.promptSuspension ? await ctx.promptSuspension(ask) : await ask();
+    if (p.isCancel(decision) || decision !== "approve") return;
+    plan.status = "approved";
+    savePlanDocument(ctx.cwd, plan);
+  }
+  replacePlanTodos(ctx.cwd, plan.phases ?? [], true);
+  ctx.state.currentMode = "BUILD";
+  ctx.state.pendingFollowUp = approvedPlanTask(plan);
+  ctx.state.pendingFollowUpIsExecution = true;
+  // Normal execution owns cancellation, usage, verification, history and persistence.
+  // Never run an unrelated last-dag.json or discard pre-existing workspace changes.
 };
 
 export const viewPlanCommand: CommandHandler = async (ctx) => {
+  const saved = loadPlan(ctx.cwd);
+  if (saved?.content) {
+    renderMarkdown(renderPlan(saved));
+    return;
+  }
   const fixoPlanMd = path.join(ctx.cwd, ".fixo", "plan.md");
   const rootPlanMd = path.join(ctx.cwd, "plan.md");
   if (fs.existsSync(fixoPlanMd)) {

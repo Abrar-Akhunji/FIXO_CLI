@@ -4,8 +4,10 @@ import type { AgentContext, Subtask, TaskDAG } from "../types.js";
 import { AgentClient } from "./agent-client.js";
 import { loadConfig, getAgentDagConfig } from "../config.js";
 import { C } from "../ui/colors.js";
+import { reportActivity } from "../ui/activity.js";
 import { globToRegExp } from "./permissions.js";
 import { telemetry, recordTelemetry } from "./telemetry.js";
+import { loadIndex } from "../indexer.js";
 
 /**
  * Phase 5.3 — Subtask personas that may write to the workspace.
@@ -154,6 +156,8 @@ export function serializeWriteConflicts(
 export class Orchestrator {
   private client: AgentClient;
   private verbose: boolean;
+  private readonly abortController = new AbortController();
+  abort(): void { this.abortController.abort(); }
   public tokensUsed = {
     prompt_tokens: 0,
     completion_tokens: 0,
@@ -176,6 +180,7 @@ export class Orchestrator {
     const workspaceRoot = context.cwd;
     const projectName = path.basename(workspaceRoot);
     let dirListing = "";
+    let codebaseMap = "No code index available.";
     try {
       const files = fs.readdirSync(workspaceRoot, { withFileTypes: true });
       dirListing = files
@@ -184,6 +189,22 @@ export class Orchestrator {
         .join(", ");
     } catch (e) {
       dirListing = "Unknown";
+    }
+    try {
+      const index = await loadIndex(workspaceRoot);
+      const terms = context.task.toLowerCase().match(/[a-z0-9_-]{3,}/g) ?? [];
+      codebaseMap = index.files
+        .map((file) => {
+          const haystack = `${file.path} ${file.symbols.join(" ")}`.toLowerCase();
+          const relevance = terms.reduce((score, term) => score + (haystack.includes(term) ? 5 : 0), 0);
+          return { file, relevance: relevance + (file.importance ?? 0) };
+        })
+        .sort((a, b) => b.relevance - a.relevance)
+        .slice(0, 60)
+        .map(({ file }) => `${file.path} :: ${file.symbols.slice(0, 8).join(", ") || "(no exported symbols)"}`)
+        .join("\n");
+    } catch {
+      // Planning can still use the top-level manifest when indexing fails.
     }
 
     const systemPrompt = `You are the FixO Orchestrator. Your job is to analyze a complex software engineering task and decompose it into a Directed Acyclic Graph (DAG) of subtasks.
@@ -197,11 +218,22 @@ Context Variables:
 - Current Workspace Root: ${workspaceRoot}
 - Project Name: ${projectName}
 - Workspace Top-level Directory Listing: ${dirListing}
+- Indexed Codebase Map (real paths and symbols):
+${codebaseMap}
+- User-selected files: ${context.selectedFiles.join(", ") || "(none)"}
 - User's Exact Query/Task Description: ${context.task}
 
 You are analyzing the USER'S PROJECT at ${workspaceRoot}. The project name is ${projectName}. You must ONLY generate subtasks relevant to the user's project and their request. Do NOT analyze or reference the Fixo CLI's own internal source code or architecture. The user's files are at ${workspaceRoot}.
 
 You must output a single valid JSON object containing a "subtasks" array. NO markdown formatting, NO backticks, and NO conversational text.
+
+Planning quality requirements:
+- Produce 3–8 concrete, implementable phases for non-trivial requests.
+- Ground every phase in the indexed paths/symbols above; do not invent files.
+- Put investigation before mutation, tests after implementation, and a final verification/review phase last.
+- Each description must state the objective, exact actions, edge cases, and acceptance check in complete sentences.
+- Declare dependencies so phases execute in a safe order.
+- Keep unrelated cleanup out of scope.
 
 JSON Schema:
 {
@@ -222,6 +254,7 @@ JSON Schema:
     let feedback = "";
 
     while (attempt < maxRetries) {
+      this.abortController.signal.throwIfAborted();
       if (attempt > 0) {
         const delayMs = Math.pow(2, attempt) * 1000;
         if (this.verbose) {
@@ -230,6 +263,7 @@ JSON Schema:
           );
         }
         await new Promise((resolve) => setTimeout(resolve, delayMs));
+        this.abortController.signal.throwIfAborted();
       }
       try {
         const response = await this.client.chat(
@@ -245,7 +279,7 @@ JSON Schema:
             },
           ],
           context.model,
-          { agent_task_type: "investigation", required_capabilities: ["fast"] },
+          { agent_task_type: "investigation", required_capabilities: ["fast"], signal: this.abortController.signal },
         );
 
         if (response.usage) {
@@ -323,14 +357,19 @@ JSON Schema:
         }
         feedback = "Missing subtasks array";
       } catch (err: any) {
+        this.abortController.signal.throwIfAborted();
         feedback = err.message || String(err);
       }
       attempt++;
     }
 
-    console.warn(
-      `${C.YELLOW}[Orchestrator] Warning: Failed to generate plan. Falling back to SingleAgent execution...${C.RESET}`,
-    );
+    if (this.verbose) {
+      console.warn(
+        `${C.YELLOW}[Orchestrator] Warning: Failed to generate plan. Falling back to sequential execution.${C.RESET}`,
+      );
+    } else {
+      reportActivity("Planning service unavailable · using a safe sequential fallback");
+    }
     return {
       subtasks: [
         {

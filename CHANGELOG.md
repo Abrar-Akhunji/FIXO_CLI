@@ -8,6 +8,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Fixed
+
+- PLAN is now a capability restriction, not a forced response format. Questions about findings and inspection coverage retain the current conversation instead of creating another plan.
+- Explicit planning requests use the normal tool-enabled agent, usage counters, cancellation, and session persistence. Audit plans require source-reading evidence; unsuccessful research does not become a fabricated fallback plan.
+- Save the actual researched response and its read-file record. Approval executes that content through the normal BUILD workflow; legacy DAG drafts must be regenerated. Revisions preserve prior context.
+- Only the user can approve implementation. PLAN exposes structured research tools instead of arbitrary shell execution, cannot write approval metadata, and does not initialize Git when writing planning notes.
+- Failed complex runs preserve workspace edits for review. Cancellation prevents dependent pool work from starting; exhausted review attempts are failures, not successful completions.
+
+### Reference patterns and release validation
+
+- Clean-room behavioral references: OpenCode's read-only plan agent and user-approved build transition at revision `388406238bd5ca15564a762840a2362c3a45bd9c`; Grok Build's conversational plan body and separate approve/revise controls at `2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8`. No upstream implementation was copied.
+- Regression coverage includes the reported plan → findings question → coverage question sequence, missing research, corrupt plans, approval handoff, cancellation, rejected reviews, and preservation of dirty files.
+- Before a stable release, smoke-test the packed CLI with real configured providers in a disposable project: research/plan, revise, save/resume, approve/build, cancel, and verify mouse/paste/modal behavior in supported terminals. Automated mock-provider tests do not establish real-model answer quality or exhaustive codebase coverage.
+
 ## [1.1.0] – 2026-10-07
 
 Beta release. This is the first version after `1.0.8` that includes the completion contract, the model catalog gate, and the session commands below.

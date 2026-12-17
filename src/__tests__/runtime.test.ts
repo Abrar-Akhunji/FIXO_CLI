@@ -8,6 +8,9 @@ import { classifyCommand } from "../runtime/policy.js";
 import { TaskSession, undoRun } from "../runtime/task-session.js";
 import {
   createStructuredPlan,
+  createPlanFromDAG,
+  isImplementationPlanRequest,
+  renderPlan,
   validatePlan,
   classifyComplexityHeuristic,
 } from "../planner.js";
@@ -65,6 +68,30 @@ test("planner creates and validates structured plans", () => {
   assert.equal(plan.taskType, "refactor");
   assert.equal(validatePlan(plan), true);
   assert.equal(validatePlan({}), false);
+});
+
+test("explicit plan requests are detected without intercepting plan execution", () => {
+  assert.equal(isImplementationPlanRequest("Create a detailed implementation plan for auth"), true);
+  assert.equal(isImplementationPlanRequest("Please plan this migration phase by phase"), true);
+  assert.equal(isImplementationPlanRequest("Implement the approved plan"), false);
+  assert.equal(isImplementationPlanRequest("Run the plan now"), false);
+});
+
+test("orchestrator DAG becomes a phase-by-phase plan with checkable steps", () => {
+  const plan = createPlanFromDAG("Improve auth", {
+    subtasks: [{
+      id: "inspect",
+      title: "Inspect authentication",
+      description: "Map the existing login flow. Identify failure paths.",
+      persona: "code",
+      dependencies: [],
+      files: ["src/auth.ts"],
+      status: "pending",
+    }],
+  });
+  assert.equal(plan.phases?.[0]?.steps.length, 2);
+  assert.match(renderPlan(plan), /Phase 1 — Inspect authentication/);
+  assert.match(renderPlan(plan), /- \[ \] Map the existing login flow/);
 });
 
 test("indexer maps imports, dependents, and calculates PageRank importance", async () => {
