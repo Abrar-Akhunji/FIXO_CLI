@@ -25,6 +25,7 @@ pub async fn verify(
 ) -> RunResult {
     let mut result = RunResult::new(TaskOutcome::Changed, "");
     let before = fingerprint();
+    let mut fresh = before.is_some();
     for cmd in required {
         if cancel.is_cancelled() {
             break;
@@ -36,11 +37,12 @@ pub async fn verify(
             .run(root, cmd, Duration::from_secs(120), cancel)
             .await;
         result.checks.push(check);
+        // A later check restoring the file cannot validate an earlier result.
+        fresh &= fingerprint() == before;
     }
-    let after = fingerprint();
     result.verification = decide(
         &result.checks,
-        before.is_some() && before == after && required.len() == result.checks.len(),
+        fresh && required.len() == result.checks.len(),
     );
     result.evidence_id = before;
     if cancel.is_cancelled() {

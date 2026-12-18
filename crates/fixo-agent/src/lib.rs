@@ -248,6 +248,20 @@ async fn execute_checked(
     check: PreSave,
     cancel: &CancellationToken,
 ) -> Result<String> {
+    let info = preflight(tools, call, paths, policy, check, cancel).await?;
+    let mut output = tools.execute_once(call, paths)?;
+    output.push_str(&info);
+    Ok(output)
+}
+
+async fn preflight(
+    tools: &mut Tools,
+    call: &fixo_core::ToolCall,
+    paths: &[PathBuf],
+    policy: Policy,
+    check: PreSave,
+    cancel: &CancellationToken,
+) -> Result<String> {
     let mut info = String::new();
     if check != PreSave::Off
         && let Some(draft) = tools.draft(call, paths)?
@@ -297,9 +311,7 @@ async fn execute_checked(
         }
     }
     ensure!(!cancel.is_cancelled(), "cancelled");
-    let mut output = tools.execute_once(call, paths)?;
-    output.push_str(&info);
-    Ok(output)
+    Ok(info)
 }
 async fn local_tool(
     req: &Request<'_>,
@@ -439,8 +451,9 @@ pub async fn run(
         req.rules.check("run_command_async", command)?;
     }
     let mut git = req.git.clone();
+    let mut repository = None;
     if mode == AgentMode::Build {
-        git.check_start(&req).await?;
+        repository = git.check_start(&req).await?;
         if tools.ws.platform() {
             ensure!(
                 req.commands.is_empty() && !req.grants.launches_process(),
@@ -491,6 +504,10 @@ pub async fn run(
         };
     let mut extensions =
         fixo_integrations::Extensions::open(req.root, req.policy, &active, req.cancel).await?;
+    if let Some((revision, _)) = &approved_inputs {
+        ensure!(!req.cancel.is_cancelled(), "cancelled");
+        store.start_plan(req.root, *revision)?;
+    }
     emit(Event::Started { mode });
     history.push(Message::User {
         text: display_text(&task),
@@ -750,8 +767,8 @@ pub async fn run(
                     "run_command"
                     | "run_command_async"
                     | "kill_command"
-                    | "poll_command_status"
-                    | "get_command_output" => jobs.execute(&req, &call).await,
+                    | "poll_command_status" => jobs.execute(&req, &call).await,
+                    "get_command_output"=>jobs.collect(&req,&mut tools,&call).await,
                     "lsp_goto_definition" | "lsp_find_references" | "lsp_hover" => {
                         req.rules.check(
                             "read_file",
@@ -767,7 +784,8 @@ pub async fn run(
                             .await
                     }
                     "create_branch" | "commit_changes" | "push_branch" | "create_pull_request" => {
-                        let result = git.execute(&req, &tools.ws, &call, emit).await?;
+                        ensure!(!jobs.pending_edits(),"collect all editing workers before Git operations");
+                        let result = git.execute(&req, repository.as_mut().context("Git unavailable")?, &tools.ws, &call, emit).await?;
                         state_changed = true;
                         Ok(result)
                     }
@@ -781,13 +799,8 @@ pub async fn run(
                         calls += grant;
                         if child.background {
                             jobs.delegate(&req, child, background_usage.clone())
-                        } else if child.mode == AgentMode::Build {
-                            child.work(&mut tools, req.cancel, &mut usage).await
                         } else {
-                            let mut reader = Tools::new(req.root, child.mode, vec![])?;
-                            reader.rules = req.rules.clone();
-                            reader.limits = req.read_limits;
-                            child.work(&mut reader, req.cancel, &mut usage).await
+                            child.isolated(&req,&mut tools,&mut usage).await
                         }
                     }
                     "todo_read" => Ok(store.todos(req.root)?.to_string()),
@@ -823,7 +836,7 @@ pub async fn run(
                     "enter_plan_mode" => {
                         ensure!(
                             single
-                                && !jobs.invoked
+                                && !jobs.invoked && !jobs.pending_edits()
                                 && !req.grants.launches_process()
                                 && tools.ws.changes.is_empty(),
                             "enter planning separately before editing"

@@ -284,6 +284,10 @@ impl Workspace {
         }
         Ok(())
     }
+    pub fn forget_read(&mut self, path: &Path) {
+        self.reads.remove(path);
+        self.read_ranges.remove(path);
+    }
     pub fn list(&self, path: &Path) -> Result<Vec<PathBuf>> {
         let mut items = vec![];
         for entry in fs::read_dir(self.resolve(path)?)?.take(2000) {
@@ -709,6 +713,18 @@ fn scan(root: &Path, dest: Option<&Path>) -> Result<String> {
             fs::create_dir_all(file.parent().context("missing directory")?)?;
             let mut f = fs::File::create_new(&file)?;
             f.write_all(&bytes)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(fs::Permissions::from_mode(
+                    meta.permissions().mode() & 0o777,
+                ))?;
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            hasher.update((meta.permissions().mode() & 0o777).to_le_bytes());
         }
         hasher.update(rel.as_os_str().as_encoded_bytes());
         hasher.update([0]);
@@ -782,6 +798,29 @@ mod tests {
         assert!(ws.rename(p, Path::new("b")).is_err());
         assert!(ws.write(Path::new("xtask/a"), "x").is_err());
         ws.write(Path::new("notes/a"), "ok")?;
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn executable_bit_is_part_of_evidence_and_is_preserved_in_snapshots() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir()?;
+        let dest = tempfile::tempdir()?;
+        let file = root.path().join("check.sh");
+        fs::write(&file, "#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644))?;
+        let old = tree_id(root.path())?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755))?;
+        let new = snapshot(root.path(), dest.path())?;
+        assert_ne!(old, new);
+        assert_eq!(new, tree_id(dest.path())?);
+        assert_eq!(
+            fs::metadata(dest.path().join("check.sh"))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
         Ok(())
     }
     #[test]

@@ -17,7 +17,9 @@ pub fn serve(responses: Vec<Value>) -> Result<(String, thread::JoinHandle<Result
     server.set_nonblocking(true)?;
     let addr = server.local_addr()?;
     let worker = thread::spawn(move || {
-        for response in responses {
+        let mut queued = responses;
+        while !queued.is_empty() {
+            let response = &queued[0];
             let deadline = Instant::now() + Duration::from_secs(8);
             let (mut client, _) = loop {
                 match server.accept() {
@@ -80,6 +82,29 @@ pub fn serve(responses: Vec<Value>) -> Result<(String, thread::JoinHandle<Result
                 ensure!(req["model"] == "test", "wrong model");
                 req
             };
+            // A delegated task and the parent may call the same local server
+            // concurrently. Match the next response for that conversation.
+            let index = if queued.iter().any(|v| v["_background"].is_boolean()) {
+                let child = req["messages"][0]["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("You are a worker."));
+                queued
+                    .iter()
+                    .position(|v| v["_background"].as_bool() == Some(child))
+                    .ok_or_else(|| anyhow::anyhow!("unexpected worker or parent request"))?
+            } else {
+                0
+            };
+            let response = queued.remove(index);
+            if let Some(path) = response["_unchanged"].as_str() {
+                ensure!(
+                    std::fs::read_to_string(path)? == "original",
+                    "worker wrote to live checkout before collection"
+                );
+                if response["_conflict"] == true {
+                    std::fs::write(path, "user changed")?;
+                }
+            }
             if let Some(expected) = response["_auth"].as_str() {
                 ensure!(auth == [expected], "unexpected credential");
             }

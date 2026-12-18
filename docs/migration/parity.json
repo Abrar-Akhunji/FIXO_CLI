@@ -97,27 +97,27 @@
   },
   "tool:create_branch": {
     "owner": "fixo-tools",
-    "state": "partial",
+    "state": "corrected",
     "test": "apps/fixo/tests/native.rs",
     "case": "git_operations_are_scoped_to_clean_disposable_repository"
   },
   "tool:commit_changes": {
     "owner": "fixo-tools",
-    "state": "partial",
+    "state": "corrected",
     "test": "apps/fixo/tests/native.rs",
     "case": "git_operations_are_scoped_to_clean_disposable_repository"
   },
   "tool:push_branch": {
     "owner": "fixo-tools",
-    "state": "partial",
-    "test": "crates/fixo-agent/src/git.rs",
-    "case": "git_grants_require_plain_refs"
+    "state": "corrected",
+    "test": "apps/fixo/tests/native.rs",
+    "case": "git_push_is_scoped_to_a_verified_commit_and_a_single_local_destination"
   },
   "tool:create_pull_request": {
     "owner": "fixo-tools",
-    "state": "partial",
-    "test": "crates/fixo-agent/src/git.rs",
-    "case": "git_grants_require_plain_refs"
+    "state": "corrected",
+    "test": "apps/fixo/tests/native.rs",
+    "case": "draft_pull_request_requires_stable_refs_remotes_and_passing_checks"
   },
   "tool:lsp_goto_definition": {
     "owner": "fixo-tools",
@@ -157,15 +157,15 @@
   },
   "tool:todo_read": {
     "owner": "fixo-tools",
-    "state": "partial",
+    "state": "replaced",
     "test": "apps/fixo/tests/native.rs",
-    "case": "state_tools_and_decision_pause"
+    "case": "todo_commands_and_model_tools_share_one_scoped_list"
   },
   "tool:todo_write": {
     "owner": "fixo-tools",
-    "state": "partial",
+    "state": "replaced",
     "test": "apps/fixo/tests/native.rs",
-    "case": "state_tools_and_decision_pause"
+    "case": "todo_commands_and_model_tools_share_one_scoped_list"
   },
   "tool:glob_files": {
     "owner": "fixo-tools",
@@ -181,9 +181,9 @@
   },
   "tool:spawn_subagent": {
     "owner": "fixo-tools",
-    "state": "partial",
+    "state": "replaced",
     "test": "apps/fixo/tests/native.rs",
-    "case": "delegated_edit_still_requires_parent_checks"
+    "case": "background_edits_join_through_parent_verification_and_refuse_conflicts"
   },
   "tool:enter_plan_mode": {
     "owner": "fixo-tools",
@@ -427,9 +427,9 @@
   },
   "command:/todo": {
     "owner": "fixo-tui",
-    "state": "partial",
+    "state": "replaced",
     "test": "apps/fixo/tests/native.rs",
-    "case": "native_todo_and_memory_commands"
+    "case": "todo_commands_and_model_tools_share_one_scoped_list"
   },
   "command:/mcp": {
     "owner": "fixo-tui",
@@ -729,7 +729,7 @@
     "owner": "parity",
     "state": "partial",
     "test": "apps/fixo/tests/native.rs",
-    "case": "fallback_is_explicit_sticky_and_never_replays_ambiguous_calls"
+    "case": "late_worker_diagnostic_rejects_the_entire_batch"
   },
   "test:src/__tests__/api-url-regression.test.ts": {
     "owner": "parity",
@@ -739,7 +739,7 @@
   },
   "test:src/__tests__/auto-verifier.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "replaced",
     "test": "apps/fixo/tests/native.rs",
     "case": "bounded_repair_rechecks_and_preserves_first_failure"
   },
@@ -752,8 +752,8 @@
   "test:src/__tests__/background-jobs-enhancements.test.ts": {
     "owner": "parity",
     "state": "partial",
-    "test": "apps/fixo/tests/native.rs",
-    "case": "background_status_and_streams_reach_the_next_turn"
+    "test": "crates/fixo-agent/src/jobs.rs",
+    "case": "uncollected_edits_or_cancelled_workers_cannot_succeed"
   },
   "test:src/__tests__/background-jobs.test.ts": {
     "owner": "parity",
@@ -789,7 +789,7 @@
     "owner": "parity",
     "state": "partial",
     "test": "apps/fixo/tests/native.rs",
-    "case": "no_action_is_incomplete_but_chat_can_finish"
+    "case": "restoring_source_later_does_not_make_stale_checks_pass"
   },
   "test:src/__tests__/composer-input.test.ts": {
     "owner": "parity",
@@ -1201,9 +1201,9 @@
   },
   "test:src/__tests__/subagent-isolation.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "corrected",
     "test": "apps/fixo/tests/native.rs",
-    "case": "child_cannot_recurse_or_escalate_read_only"
+    "case": "foreground_workers_neither_inherit_reads_nor_publish_failed_work"
   },
   "test:src/__tests__/surgical-replace.test.ts": {
     "owner": "parity",
@@ -1225,9 +1225,9 @@
   },
   "test:src/__tests__/todo-tools.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "replaced",
     "test": "crates/fixo-storage/src/memory.rs",
-    "case": "todo_operations_are_atomic_persistent_and_scoped"
+    "case": "approved_revision_activates_the_first_phase_and_retains_manual_tasks"
   },
   "test:src/__tests__/tokenizer.test.ts": {
     "owner": "parity",

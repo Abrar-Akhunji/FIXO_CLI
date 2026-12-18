@@ -972,6 +972,13 @@ fn approved_plan_executes_only_with_current_source_and_checks() -> Result<()> {
     )?;
     assert_eq!(result["result"]["verification"], "passed");
     assert_eq!(fs::read_to_string(root.join("file"))?, "new");
+    let todos = run(cli(root).arg("todo"), 0)?;
+    ensure!(
+        todos["data"]
+            .as_str()
+            .is_some_and(|s| s.contains("in_progress")),
+        "{todos}"
+    );
     Ok(())
 }
 #[cfg(unix)]
@@ -2326,6 +2333,11 @@ fn mandatory_pre_save_rejects_unavailable_servers_for_parent_and_worker() -> Res
             "write_file",
             json!({"path":"note.txt","content":"not checked"}),
         ));
+        if worker {
+            // Worker edits now stage privately. The live project preflight
+            // happens after the worker has returned its proposal.
+            sequence.push(message("staged"));
+        }
         let mut finish = message("stopped");
         finish["_required_text"] = json!("sandbox-mock");
         sequence.push(finish);
@@ -2338,7 +2350,10 @@ fn mandatory_pre_save_rejects_unavailable_servers_for_parent_and_worker() -> Res
 
 #[test]
 fn every_adapter_discovers_models_and_round_trips_streamed_tools() -> Result<()> {
-    let reference = include_str!("../../../src/agent/providers-manager.ts");
+    let mut reference: serde_json::Map<String, Value> = serde_json::from_str(include_str!(
+        "../../../docs/migration/provider-contracts.json"
+    ))?;
+    assert_eq!(reference.len() + 1, fixo_providers::REGISTRY.len());
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     fs::write(root.join("example.txt"), "from-native-file")?;
@@ -2346,20 +2361,10 @@ fn every_adapter_discovers_models_and_round_trips_streamed_tools() -> Result<()>
         let anthropic = name == "anthropic";
         if name != "proxy" {
             let entry = reference
-                .split_once(&format!("    name: \"{name}\","))
-                .context("missing reference provider")?
-                .1
-                .split("\n  },")
-                .next()
-                .context("provider entry")?;
-            assert!(
-                entry.contains(&format!("baseUrl: \"{endpoint}\"")),
-                "{name} endpoint"
-            );
-            assert!(
-                entry.contains(&format!("openAICompat: {}", !anthropic)),
-                "{name} protocol"
-            );
+                .remove(name)
+                .context("missing reference provider")?;
+            assert_eq!(entry["endpoint"], endpoint, "{name} endpoint");
+            assert_eq!(entry["openAICompat"], !anthropic, "{name} protocol");
         }
         let decorate = |mut v: Value| {
             v["_provider"] = json!(name);
@@ -2590,5 +2595,438 @@ fn excerpt_only_task_preserves_unseen_text_and_verifies_the_change() -> Result<(
     let id = result["result"]["session_id"].as_str().context("id")?;
     run(cli(root).args(["undo", id]), 0)?;
     assert_eq!(fs::read_to_string(path)?, original);
+    Ok(())
+}
+
+#[test]
+fn restoring_source_later_does_not_make_stale_checks_pass() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("source.txt");
+    fs::write(&path, b"original")?;
+    fs::write(tmp.path().join("fixture.txt"), b"original")?;
+    let restore = if cfg!(windows) {
+        "copy /Y fixture.txt source.txt"
+    } else {
+        "cp fixture.txt source.txt"
+    };
+    let value = run(
+        cli(tmp.path()).args([
+            "verify",
+            "--check",
+            "echo changed > source.txt",
+            "--check",
+            restore,
+        ]),
+        1,
+    )?;
+    assert_eq!(fs::read(&path)?, b"original");
+    let checks = value["result"]["checks"].as_array().context("checks")?;
+    assert_eq!(checks.len(), 2);
+    assert!(checks.iter().all(|check| check["exit_code"] == 0));
+    assert_eq!(value["result"]["verification"], "stale");
+    Ok(())
+}
+
+#[test]
+fn git_push_is_scoped_to_a_verified_commit_and_a_single_local_destination() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path().join("project");
+    fs::create_dir(&root)?;
+    let git = |args: &[&str]| -> Result<String> {
+        let out = Command::new("git").current_dir(&root).args(args).output()?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+    };
+    git(&["init", "--quiet", "--initial-branch=codex/fixture"])?;
+    git(&["config", "user.name", "Fixture"])?;
+    git(&["config", "user.email", "fixture@example.invalid"])?;
+    git(&["config", "commit.gpgsign", "false"])?;
+    git(&["config", "core.hooksPath", "missing-hooks"])?;
+    fs::write(root.join(".gitignore"), ".state/\n")?;
+    git(&["add", ".gitignore"])?;
+    git(&["commit", "-m", "initial"])?;
+    git(&["init", "--bare", "--quiet", "../local.git"])?;
+    git(&["init", "--bare", "--quiet", "../alternate.git"])?;
+    git(&["remote", "add", "origin", "../local.git"])?;
+    let invoke = |check: &str, exit: i32| {
+        agent(
+            &root,
+            vec![
+                reply("push_branch", json!({"remote":"origin"})),
+                message("done"),
+            ],
+            &[
+                "--allow-push",
+                "origin:codex/fixture",
+                "--check",
+                check,
+                "publish local fixture",
+            ],
+            exit,
+        )
+    };
+    invoke(fail(), 1)?;
+    invoke("git remote set-url --push origin ../alternate.git", 1)?;
+    for repo in ["../local.git", "../alternate.git"] {
+        assert_eq!(git(&["--git-dir", repo, "branch", "--list"])?, "");
+    }
+    git(&["remote", "set-url", "--push", "origin", "../local.git"])?;
+    invoke(pass(), 0)?;
+    assert_eq!(
+        git(&["rev-parse", "HEAD"])?,
+        git(&[
+            "--git-dir",
+            "../local.git",
+            "rev-parse",
+            "refs/heads/codex/fixture"
+        ])?
+    );
+    assert_eq!(
+        git(&["--git-dir", "../alternate.git", "branch", "--list"])?,
+        ""
+    );
+    Ok(())
+}
+
+#[test]
+fn background_edits_join_through_parent_verification_and_refuse_conflicts() -> Result<()> {
+    for (conflict, check, expected) in [(false, pass(), 0), (false, fail(), 1), (true, pass(), 1)] {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let file = root.join("note.txt");
+        fs::write(&file, "original")?;
+        fs::write(root.join("context.txt"), "child-specific")?;
+        let child = |mut response: Value| {
+            response["_background"] = json!(true);
+            response["_exclude_text"] = json!("parent-only");
+            response
+        };
+        let parent = |mut response: Value| {
+            response["_background"] = json!(false);
+            response
+        };
+        let mut read = child(reply("read_file", json!({"path":"note.txt"})));
+        read["_required_text"] = json!("child-specific");
+        let mut ready = child(message("staged"));
+        ready["_unchanged"] = json!(file);
+        ready["_conflict"] = json!(conflict);
+        let mut end = parent(message("done"));
+        end["_required_text"] = json!(if conflict {
+            "worker edit conflicts"
+        } else {
+            "staged"
+        });
+        let out = agent(
+            root,
+            vec![
+                parent(reply(
+                    "spawn_subagent",
+                    json!({"task":"change the note","type":"general-purpose","contextFiles":["context.txt"],"runInBackground":true}),
+                )),
+                parent(numbered(
+                    2,
+                    "get_command_output",
+                    json!({"task_ids":["$PREVIOUS_JOB"],"timeout_ms":5000}),
+                )),
+                read,
+                child(numbered(
+                    2,
+                    "str_replace",
+                    json!({"path":"note.txt","oldString":"original","newString":"proposed"}),
+                )),
+                child(numbered(
+                    3,
+                    "write_file",
+                    json!({"path":"early.txt","content":"added"}),
+                )),
+                ready,
+                end,
+            ],
+            &[
+                "--allow-edit",
+                "note.txt",
+                "--allow-edit",
+                "early.txt",
+                "--workers",
+                "1",
+                "--check",
+                check,
+                "change note parent-only",
+            ],
+            expected,
+        )?;
+        let result = &out["result"];
+        if conflict {
+            assert_eq!(result["jobs"][0]["status"], "failed");
+            assert_eq!(fs::read_to_string(&file)?, "user changed");
+            assert!(!root.join("early.txt").exists());
+            assert_eq!(result["modified"], json!([]));
+        } else {
+            assert_eq!(result["jobs"][0]["status"], "completed");
+            assert_eq!(
+                result["verification"],
+                if expected == 0 { "passed" } else { "failed" }
+            );
+            assert_eq!(fs::read_to_string(&file)?, "proposed");
+            assert_eq!(fs::read_to_string(root.join("early.txt"))?, "added");
+            let id = result["session_id"].as_str().context("no id")?;
+            run(cli(root).args(["undo", id]), 0)?;
+            assert_eq!(fs::read_to_string(&file)?, "original");
+            assert!(!root.join("early.txt").exists());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn foreground_workers_neither_inherit_reads_nor_publish_failed_work() -> Result<()> {
+    for parent_read in [true, false] {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        fs::write(root.join("existing.txt"), "original")?;
+        let mut replies = vec![];
+        if parent_read {
+            replies.push(reply("read_file", json!({"path":"existing.txt"})));
+        }
+        replies.push(numbered(
+            2,
+            "spawn_subagent",
+            json!({"type":"statusline-setup","task":"create the files"}),
+        ));
+        replies.push(reply(
+            "write_file",
+            json!({"path":"new.txt","content":"staged"}),
+        ));
+        replies.push(numbered(
+            2,
+            "write_file",
+            json!({"path":"existing.txt","content":"without reading"}),
+        ));
+        let mut finish = message("stopped");
+        finish["_required_text"] = json!("read the file before editing");
+        replies.push(finish);
+        let out = agent(
+            root,
+            replies,
+            &[
+                "--workers",
+                "1",
+                "--allow-edit",
+                "new.txt",
+                "--allow-edit",
+                "existing.txt",
+                "--check",
+                pass(),
+                "create files",
+            ],
+            1,
+        )?;
+        assert_eq!(out["result"]["reason"], "tool failed");
+        assert!(!root.join("new.txt").exists());
+        assert_eq!(fs::read_to_string(root.join("existing.txt"))?, "original");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn late_worker_diagnostic_rejects_the_entire_batch() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let bin = root.join("rust-analyzer");
+    fs::write(
+        &bin,
+        r#"#!/bin/sh
+set -eu
+read_msg() {
+ IFS= read -r header
+ size=$(printf '%s' "$header" | tr -cd '0-9')
+ IFS= read -r blank
+ value=$(dd bs=1 count="$size" 2>/dev/null)
+}
+respond() {
+ printf 'Content-Length: %s\r\n\r\n%s' "${#1}" "$1"
+}
+read_msg
+respond '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"diagnosticProvider":{}}}}'
+read_msg
+read_msg
+case "$value" in *second.rs*) items='[{"severity":1,"message":"second candidate failed"}]' ;; *) items='[]' ;; esac
+test ! -e first.rs
+read_msg
+respond "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"kind\":\"full\",\"items\":$items}}"
+"#,
+    )?;
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?;
+    let mut last = message("stopped");
+    last["_required_text"] = json!("second candidate failed");
+    let (url, server) = serve(vec![
+        reply("spawn_subagent", json!({"task":"create files"})),
+        reply(
+            "write_file",
+            json!({"path":"first.rs","content":"fn first() {}"}),
+        ),
+        numbered(
+            2,
+            "write_file",
+            json!({"path":"second.rs","content":"fn second() {}"}),
+        ),
+        message("staged"),
+        last,
+    ])?;
+    let path = std::env::join_paths(std::iter::once(root.to_owned()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))?;
+    let output = run(
+        cli(root).env("FIXO_API_URL", url).env("PATH", path).args([
+            "--model",
+            "test",
+            "--workers",
+            "1",
+            "--allow-lsp",
+            "--syntax-check",
+            "sandbox-mock",
+            "--allow-edit",
+            "first.rs",
+            "--allow-edit",
+            "second.rs",
+            "--check",
+            "true",
+            "create files",
+        ]),
+        1,
+    )?;
+    server.join().map_err(|_| anyhow::anyhow!("fixture"))??;
+    assert_eq!(output["result"]["modified"], json!([]));
+    assert!(!root.join("first.rs").exists() && !root.join("second.rs").exists());
+    Ok(())
+}
+
+#[test]
+fn todo_commands_and_model_tools_share_one_scoped_list() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let row = run(cli(root).args(["todo", "add", "manual"]), 0)?;
+    let id = row["data"]
+        .as_str()
+        .and_then(|s| s.split_whitespace().next())
+        .context("id")?;
+    run(cli(root).args(["todo", "start", id]), 0)?;
+    let mut update = numbered(
+        2,
+        "todo_write",
+        json!({"op":"set_status","id":id,"status":"done"}),
+    );
+    update["_required_text"] = json!("in_progress");
+    let mut clear = numbered(3, "todo_write", json!({"op":"clear_done"}));
+    clear["_required_text"] = json!("done");
+    agent(
+        root,
+        vec![reply("todo_read", json!({})), update, clear, message("ok")],
+        &["manage todos"],
+        0,
+    )?;
+    assert_eq!(run(cli(root).arg("todo"), 0)?["data"], "No todos");
+    for args in [
+        json!({"op":"missing"}),
+        json!({"op":"remove","id":"wrong"}),
+        json!({"op":"add","id":"injected","content":"x"}),
+        json!({"op":"add"}),
+    ] {
+        agent(
+            root,
+            vec![reply("todo_write", args), message("ok")],
+            &["manage todos"],
+            1,
+        )?;
+    }
+    assert_eq!(run(cli(root).arg("todo"), 0)?["data"], "No todos");
+    let text = inline(root, "/todo add work\n/todo list\n/todo help\n/exit\n")?;
+    assert!(text.contains("pending") && text.contains("work") && text.contains("done ID"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn draft_pull_request_requires_stable_refs_remotes_and_passing_checks() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("project");
+    let bin = tmp.path().join("bin");
+    fs::create_dir(&root)?;
+    fs::create_dir(&bin)?;
+    let git = |args: &[&str]| -> Result<()> {
+        let out = Command::new("git").current_dir(&root).args(args).output()?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    };
+    git(&["init", "--quiet", "--initial-branch=codex/fixture"])?;
+    git(&["config", "user.name", "Fixture"])?;
+    git(&["config", "user.email", "fixture@example.invalid"])?;
+    git(&["config", "commit.gpgsign", "false"])?;
+    git(&["config", "core.hooksPath", "missing-hooks"])?;
+    fs::write(root.join(".gitignore"), ".state/\n")?;
+    git(&["add", ".gitignore"])?;
+    git(&["commit", "-m", "fixture"])?;
+    git(&["remote", "add", "origin", "../local.git"])?;
+    // Only git and the fake gh are discoverable by the child.
+    let git_path = std::env::split_paths(&std::env::var_os("PATH").context("PATH")?)
+        .map(|path| path.join("git"))
+        .find(|path| path.is_absolute() && path.is_file())
+        .context("git")?;
+    std::os::unix::fs::symlink(git_path, bin.join("git"))?;
+    let fake = bin.join("gh");
+    fs::write(
+        &fake,
+        "#!/bin/sh\nset -eu\n[ \"$GH_PROMPT_DISABLED\" = 1 ]\nprintf '%s\\n' \"$@\" >> .state/gh-args\n",
+    )?;
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    let output = root.join(".state/gh-args");
+    let invoke = |base: &str, check: &str, exit: i32| -> Result<()> {
+        let (endpoint, server) = serve(vec![
+            reply("create_pull_request", json!({"baseBranch":base})),
+            message("done"),
+        ])?;
+        run(
+            cli(&root)
+                .env("PATH", &bin)
+                .env("FIXO_API_URL", endpoint)
+                .args([
+                    "--model",
+                    "test",
+                    "--allow-pr",
+                    "codex/fixture:main",
+                    "--check",
+                    check,
+                    "create a draft",
+                ]),
+            exit,
+        )?;
+        server
+            .join()
+            .map_err(|_| anyhow::anyhow!("fixture failed"))??;
+        Ok(())
+    };
+    invoke("other", pass(), 1)?;
+    invoke("main", fail(), 1)?;
+    invoke("main", "git remote set-url origin ../changed.git", 1)?;
+    git(&["remote", "set-url", "origin", "../local.git"])?;
+    invoke("main", "git switch -c changed", 1)?;
+    git(&["switch", "codex/fixture"])?;
+    assert!(!output.exists());
+    invoke("main", pass(), 0)?;
+    assert_eq!(
+        fs::read_to_string(output)?,
+        "pr\ncreate\n--draft\n--fill\n--head\ncodex/fixture\n--base\nmain\n"
+    );
     Ok(())
 }

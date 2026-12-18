@@ -133,6 +133,7 @@ fn bounded(mut row: Value, limit: usize) -> Value {
 }
 #[derive(Default)]
 pub(super) struct Jobs {
+    proposals: BTreeMap<String, tokio::sync::oneshot::Receiver<worker::Proposal>>,
     announced: HashSet<String>,
     grants: Vec<String>,
     jobs: BTreeMap<String, Job>,
@@ -164,7 +165,7 @@ impl Jobs {
                 json!({"jobId":{"type":"string"}}),
                 &["jobId"],
             ));
-            defs.push(definition("get_command_output","Wait for jobs with a shared timeout.",json!({"task_ids":{"type":"array","items":{"type":"string"}},"timeout_ms":{"type":"integer"}}),&["task_ids"]));
+            defs.push(definition("get_command_output","Wait for jobs with a shared timeout. Collect completed BUILD workers and apply their authorized edits. Polling status alone never applies edits.",json!({"task_ids":{"type":"array","items":{"type":"string"}},"timeout_ms":{"type":"integer"}}),&["task_ids"]));
         }
     }
     pub async fn awareness(&mut self) -> Result<String> {
@@ -178,6 +179,9 @@ impl Jobs {
                     notice.push_str("\nBackground jobs (poll for untrusted output):");
                 }
                 notice.push_str(&format!("\n{id} {}", job.state()));
+                if self.proposals.contains_key(id) {
+                    notice.push_str(" · collect with get_command_output before finishing");
+                }
             }
         }
         Ok(notice)
@@ -214,6 +218,10 @@ impl Jobs {
         for id in ids {
             let id = id.as_str().context("expected job id")?;
             ensure!(seen.insert(id), "repeated prerequisite");
+            ensure!(
+                !self.proposals.contains_key(id),
+                "collect this worker with get_command_output before using its result"
+            );
             let job = self.jobs.get_mut(id).context("unknown prerequisite")?;
             tokio::select! {biased;
             _=cancel.cancelled()=>anyhow::bail!("cancelled"),
@@ -244,15 +252,29 @@ impl Jobs {
                 < 3,
             "wait for a background slot"
         );
-        let mut tools = Tools::new(req.root, child.mode, vec![])?;
-        tools.rules = req.rules.clone();
-        tools.limits = req.read_limits;
+        let id = new_id();
+        let (mut tools, scratch) = child.prepare(req)?;
+        let writable = scratch.is_some();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        if writable {
+            self.proposals.insert(id.clone(), receive);
+        }
         let cancel = req.cancel.child_token();
         let token = cancel.clone();
         let worker = tokio::spawn(async move {
             let start = std::time::Instant::now();
             let mut used = fixo_core::Usage::default();
-            let result = child.work(&mut tools, &token, &mut used).await;
+            let result = child
+                .work(&mut tools, &token, &mut used)
+                .await
+                .and_then(|output| {
+                    if writable && !token.is_cancelled() {
+                        send.send(worker::Proposal::capture(&tools)?)
+                            .map_err(|_| anyhow::anyhow!("worker collection cancelled"))?;
+                    }
+                    Ok(output)
+                });
+            drop(scratch);
             usage.lock().unwrap_or_else(|e| e.into_inner()).add(used);
             CheckResult {
                 command: "spawn_subagent".into(),
@@ -264,7 +286,6 @@ impl Jobs {
                 output: result.unwrap_or_default(),
             }
         });
-        let id = new_id();
         self.jobs.insert(
             id.clone(),
             Job {
@@ -276,6 +297,46 @@ impl Jobs {
             },
         );
         Ok(json!({"jobId":id,"status":"running"}).to_string())
+    }
+    pub fn pending_edits(&self) -> bool {
+        !self.proposals.is_empty()
+    }
+    pub async fn collect(
+        &mut self,
+        req: &Request<'_>,
+        parent: &mut Tools,
+        call: &ToolCall,
+    ) -> Result<String> {
+        let response = self.execute(req, call).await?;
+        let rows: Vec<Value> = serde_json::from_str(&response)?;
+        let ready = rows
+            .iter()
+            .filter(|r| r["status"] == "completed")
+            .filter_map(|r| r["jobId"].as_str())
+            .filter_map(|id| self.proposals.remove(id).map(|rx| (id, rx)))
+            .collect::<Vec<_>>();
+        if ready.is_empty() {
+            return Ok(response);
+        }
+        let ids = ready.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        let result: Result<()> = async {
+            let mut batch = worker::Proposal::default();
+            for (_, mut pending) in ready {
+                batch.join(pending.try_recv().context("missing worker result")?)?;
+            }
+            batch.apply(req, parent).await
+        }
+        .await;
+        if let Err(err) = result {
+            for id in ids {
+                if let Some(result) = self.jobs.get_mut(id).and_then(|j| j.result.as_mut()) {
+                    result.error = Some(display_text(&err.to_string()));
+                    result.exit_code = Some(1);
+                }
+            }
+            return Err(err);
+        }
+        Ok(response)
     }
     pub async fn execute(&mut self, req: &Request<'_>, call: &ToolCall) -> Result<String> {
         let args = &call.args;
@@ -329,6 +390,14 @@ impl Jobs {
         if name == "get_command_output" {
             let ids = args["task_ids"].as_array().context("no job ids")?;
             ensure!((1..=16).contains(&ids.len()), "specify 1 to 16 jobs");
+            let mut unique = HashSet::new();
+            for id in ids {
+                ensure!(
+                    id.as_str()
+                        .is_some_and(|s| self.jobs.contains_key(s) && unique.insert(s)),
+                    "unknown job"
+                );
+            }
             let deadline = tokio::time::Instant::now()
                 + Duration::from_millis(args["timeout_ms"].as_u64().unwrap_or(1000).min(30_000));
             let mut rows = vec![];
@@ -344,6 +413,11 @@ impl Jobs {
         let id = arg("jobId");
         let job = self.jobs.get_mut(id).context("unknown job")?;
         if name == "kill_command" {
+            if self.proposals.remove(id).is_some()
+                && let Some(result) = &mut job.result
+            {
+                result.cancelled = true;
+            }
             job.cancel.cancel();
             job.update(Duration::from_secs(2)).await?;
         } else {
@@ -353,10 +427,18 @@ impl Jobs {
     }
     pub async fn finish(&mut self) -> bool {
         let mut passed = true;
-        for job in self.jobs.values_mut() {
+        for (id, job) in &mut self.jobs {
             if job.update(Duration::from_millis(10)).await.is_err() || job.result.is_none() {
                 job.cancel.cancel();
                 let _ = job.update(Duration::from_secs(2)).await;
+            }
+            if let Some(mut proposal) = self.proposals.remove(id)
+                && let Some(result) = job.result.as_mut()
+                && result.passed()
+                && !proposal.try_recv().is_ok_and(|p| p.is_empty())
+            {
+                result.error = Some("uncollected worker edits discarded".into());
+                result.exit_code = Some(1);
             }
             passed &= job.result.as_ref().is_some_and(CheckResult::passed);
         }
@@ -490,6 +572,47 @@ mod tests {
         let row = jobs.jobs["a"].report("a", &json!({"sinceBytes":4}));
         assert!(!row.to_string().contains("jklmnop"));
         assert_eq!(jobs.snapshots(false).len(), 2);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn uncollected_edits_or_cancelled_workers_cannot_succeed() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut tools = Tools::new(tmp.path(), AgentMode::Build, vec!["note".into()])?;
+        tools.execute(&call(
+            "write_file",
+            json!({"path":"note","content":"candidate"}),
+        ))?;
+        for cancelled in [false, true] {
+            let mut jobs = Jobs::default();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            assert!(tx.send(worker::Proposal::capture(&tools)?).is_ok());
+            jobs.proposals.insert("id".into(), rx);
+            jobs.jobs.insert(
+                "id".into(),
+                Job {
+                    cancel: CancellationToken::new(),
+                    output: Output::default(),
+                    worker: None,
+                    started: std::time::SystemTime::now(),
+                    result: Some(CheckResult {
+                        command: "spawn_subagent".into(),
+                        cancelled,
+                        exit_code: Some(0),
+                        timed_out: false,
+                        duration_ms: 1,
+                        error: None,
+                        output: "worker finished".into(),
+                    }),
+                },
+            );
+            assert!(jobs.pending_edits());
+            assert!(!jobs.finish().await);
+            assert!(!jobs.pending_edits());
+            assert_eq!(
+                jobs.snapshots(true)[0]["status"],
+                if cancelled { "cancelled" } else { "failed" }
+            );
+        }
         Ok(())
     }
     #[test]

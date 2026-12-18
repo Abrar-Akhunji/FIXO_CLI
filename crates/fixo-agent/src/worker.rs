@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 pub fn definition() -> Value {
     actions::definition(
         "spawn_subagent",
-        "Delegate one focused task. Explore and Plan workers are read-only. Only read-only workers may run in background. Use get_command_output to join. dependsOn requires successful earlier job IDs before startup.",
+        "Delegate one focused task. Explore and Plan workers are read-only. Background BUILD workers edit a private snapshot of visible files. Use get_command_output to join and apply explicitly granted changes before finishing. Conflicts fail without overwriting the conflicting file. dependsOn requires successful earlier job IDs before startup.",
         json!({
         "task":{"type":"string"},"type":{"type":"string","enum":["general-purpose","statusline-setup","Explore","Plan"]},
         "dependsOn":{"type":"array","items":{"type":"string"}},"contextFiles":{"type":"array","items":{"type":"string"}},"runInBackground":{"type":"boolean"}
@@ -23,7 +23,6 @@ pub(super) struct Worker {
     task: String,
     pub allowance: usize,
     policy: Policy,
-    check: PreSave,
 }
 impl Worker {
     pub fn create(
@@ -39,10 +38,6 @@ impl Worker {
             _ => AgentMode::Build,
         };
         let background = a["runInBackground"] == true;
-        ensure!(
-            mode != AgentMode::Build || !background,
-            "background workers must be read-only"
-        );
         let mut task = a["task"]
             .as_str()
             .context("missing task")?
@@ -79,11 +74,6 @@ impl Worker {
             mode,
             background,
             policy: req.policy,
-            check: if mode == AgentMode::Build {
-                PreSave::from_request(req)
-            } else {
-                PreSave::Off
-            },
             provider: provider.clone().with_images(vec![]),
             system,
             task: display_text(&task),
@@ -97,6 +87,49 @@ impl Worker {
         );
         self.task.push_str(results);
         Ok(())
+    }
+    /// Each child gets a fresh read set. Stage writable work in a private
+    /// snapshot, then re-enter the parent's validated write path at collection.
+    pub async fn isolated(
+        self,
+        req: &Request<'_>,
+        parent: &mut Tools,
+        usage: &mut Usage,
+    ) -> Result<String> {
+        let (mut tools, scratch) = self.prepare(req)?;
+        let text = self.work(&mut tools, req.cancel, usage).await?;
+        if scratch.is_some() {
+            let proposal = Proposal::capture(&tools)?;
+            drop(scratch);
+            proposal.apply(req, parent).await?;
+        }
+        Ok(text)
+    }
+
+    pub fn prepare(&self, req: &Request<'_>) -> Result<(Tools, Option<tempfile::TempDir>)> {
+        let writable = self.mode == AgentMode::Build && !req.edits.is_empty();
+        let scratch = if writable {
+            let dir = tempfile::Builder::new().prefix("fixo-worker-").tempdir()?;
+            fixo_workspace::snapshot(req.root, dir.path())?;
+            Some(dir)
+        } else {
+            None
+        };
+        let root = scratch.as_ref().map_or(req.root, |dir| dir.path());
+        let mut tools = Tools::new(
+            root,
+            self.mode,
+            if writable { req.edits.to_vec() } else { vec![] },
+        )?;
+        tools.rules = req.rules.clone();
+        tools.limits = req.read_limits;
+        if req.syntax_check == "off" {
+            tools.ws.write_check = None;
+        }
+        tools.ws.block_invalid = matches!(req.syntax_check, "block" | "sandbox-mock");
+        // Server checks use the live project's configuration only after the
+        // parent has checked all proposed paths for conflicts.
+        Ok((tools, scratch))
     }
     pub async fn work(
         self,
@@ -133,11 +166,151 @@ impl Worker {
             for call in reply.calls {
                 ensure!(!cancel.is_cancelled(), "cancelled worker action");
                 let mut text = display_text(
-                    &execute_checked(tools, &call, &[], self.policy, self.check, cancel).await?,
+                    &execute_checked(tools, &call, &[], self.policy, PreSave::Off, cancel).await?,
                 );
                 text.truncate(text.floor_char_boundary(32_000));
                 messages.push(Message::Tool { id: call.id, text });
             }
         }
+    }
+}
+
+/// A background BUILD worker never receives the live checkout for writes.
+/// Keep just its proposed file transitions once its private copy closes.
+#[derive(Default)]
+pub(super) struct Proposal(Vec<Edit>);
+struct Edit {
+    path: PathBuf,
+    before: Option<String>,
+    after: Option<String>,
+}
+
+impl Proposal {
+    pub fn capture(tools: &Tools) -> Result<Self> {
+        tools.ws.fingerprint()?;
+        let mut changes = Vec::new();
+        for (path, change) in &tools.ws.changes {
+            let after = if change.after_hash.is_some() {
+                Some(tools.ws.inspect(path)?)
+            } else {
+                None
+            };
+            ensure!(
+                after
+                    .as_ref()
+                    .map(|text| fixo_workspace::digest(text.as_bytes()))
+                    == change.after_hash,
+                "staged edit changed"
+            );
+            changes.push(Edit {
+                path: path.clone(),
+                before: change
+                    .before
+                    .as_ref()
+                    .map(|s| fixo_workspace::digest(s.as_bytes())),
+                after,
+            });
+        }
+        Ok(Self(changes))
+    }
+    pub fn join(&mut self, other: Self) -> Result<()> {
+        for edit in other.0 {
+            ensure!(
+                !self.0.iter().any(|e| e.path == edit.path),
+                "two workers edited the same path, retry with separate targets"
+            );
+            self.0.push(edit);
+        }
+        Ok(())
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub async fn apply(self, req: &Request<'_>, parent: &mut Tools) -> Result<()> {
+        let mut actions = vec![];
+        // Reject the entire batch on any known conflict. Revalidate policy for
+        // the normalized operation as well as the worker tool that produced it.
+        for edit in &self.0 {
+            ensure!(
+                req.edits.contains(&edit.path),
+                "worker proposed an unapproved file"
+            );
+            let file = parent.ws.resolve(&edit.path)?;
+            parent.ws.ensure_editable(&edit.path)?;
+            let observed = if file.try_exists()? {
+                Some(fixo_workspace::digest(
+                    parent.ws.inspect(&edit.path)?.as_bytes(),
+                ))
+            } else {
+                None
+            };
+            ensure!(
+                observed == edit.before,
+                "worker edit conflicts with {}",
+                edit.path.display()
+            );
+            let (name, args) = if let Some(text) = &edit.after {
+                ("write_file", json!({"path":edit.path,"content":text}))
+            } else {
+                ("delete_file", json!({"path":edit.path}))
+            };
+            let call = ToolCall {
+                id: new_id(),
+                name: name.into(),
+                args,
+            };
+            ensure!(
+                parent.unapproved(&call)?.is_empty(),
+                "worker edit requires explicit permission"
+            );
+            actions.push(call);
+        }
+        // A rejected diagnostic on the last candidate must not expose an
+        // earlier edit. Use a separate read set for this validation pass.
+        let mut preview = Tools::new(req.root, AgentMode::Build, req.edits.to_vec())?;
+        preview.rules = req.rules.clone();
+        preview.ws.write_check = parent.ws.write_check;
+        preview.ws.block_invalid = parent.ws.block_invalid;
+        for (edit, call) in self.0.iter().zip(&actions) {
+            ensure!(!req.cancel.is_cancelled(), "cancelled");
+            if edit.before.is_some() {
+                preview.ws.read(&edit.path)?;
+            }
+            preflight(
+                &mut preview,
+                call,
+                &[],
+                req.policy,
+                PreSave::from_request(req),
+                req.cancel,
+            )
+            .await?;
+        }
+        for (edit, call) in self.0.into_iter().zip(actions) {
+            ensure!(!req.cancel.is_cancelled(), "cancelled");
+            // The worker's read authorizes only this precise transition. Do
+            // not give its read access to subsequent parent tool calls.
+            let applied: Result<()> = (|| {
+                if let Some(expected) = edit.before {
+                    let current = parent.ws.read(&edit.path)?;
+                    ensure!(
+                        fixo_workspace::digest(current.as_bytes()) == expected,
+                        "worker target changed"
+                    );
+                } else {
+                    ensure!(
+                        !parent.ws.resolve(&edit.path)?.try_exists()?,
+                        "worker destination appeared"
+                    );
+                }
+                parent.execute_once(&call, &[])?;
+                Ok(())
+            })();
+            parent.ws.forget_read(&edit.path);
+            parent.inspected.remove(&edit.path);
+            applied?;
+        }
+        Ok(())
     }
 }

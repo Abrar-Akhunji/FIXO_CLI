@@ -227,14 +227,19 @@ impl Policy {
         c.env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_LITERAL_PATHSPECS", "1")
             .env("GH_PROMPT_DISABLED", "1");
+        let capture = Output::default();
         let result = Self::collect(
             Ok(c),
             program,
             Duration::from_secs(120),
             cancel,
-            Output::default(),
+            capture.clone(),
         )
         .await;
+        ensure!(
+            capture.streams(false).iter().all(|s| !s.truncated),
+            "{program} output exceeded the host limit"
+        );
         ensure!(
             result.passed(),
             "{program} failed: {} {}",

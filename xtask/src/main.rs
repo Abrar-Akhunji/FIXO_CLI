@@ -85,7 +85,30 @@ fn contracts() -> Result<Value> {
     );
     Ok(fixture)
 }
+fn provider_contracts() -> Result<Value> {
+    let source = fs::read_to_string("src/agent/providers-manager.ts")?;
+    let entry = Regex::new(
+        r#"(?m)^    name: "([^"]+)",\r?\n[^\n]*\n    baseUrl: "([^"]+)",\r?\n    openAICompat: (true|false),"#,
+    )?;
+    let mut entries = serde_json::Map::new();
+    for row in entry.captures_iter(&source) {
+        let contract = json!({"endpoint": &row[2], "openAICompat": &row[3]=="true"});
+        ensure!(
+            entries.insert(row[1].to_owned(), contract).is_none(),
+            "duplicate provider"
+        );
+    }
+    ensure!(entries.len() == 13, "expected 13 v1 provider definitions");
+    Ok(Value::Object(entries))
+}
+
 fn audit(release: bool) -> Result<()> {
+    let providers: Value =
+        serde_json::from_slice(&fs::read("docs/migration/provider-contracts.json")?)?;
+    ensure!(
+        providers == provider_contracts()?,
+        "v1 provider definitions changed, review the frozen contract"
+    );
     let frozen: Value = serde_json::from_slice(&fs::read("docs/migration/tool-contracts.json")?)?;
     ensure!(
         frozen == contracts()?,
@@ -153,6 +176,9 @@ fn main() -> Result<()> {
     )?;
     match env::args().nth(1).as_deref() {
         Some("contracts") => println!("{}", serde_json::to_string_pretty(&contracts()?)?),
+        Some("provider-contracts") => {
+            println!("{}", serde_json::to_string_pretty(&provider_contracts()?)?)
+        }
         Some("inventory") => println!("{}", serde_json::to_string_pretty(&inventory()?)?),
         Some("parity") => audit(false)?,
         Some("release-gate") => audit(true)?,
@@ -179,7 +205,7 @@ fn main() -> Result<()> {
             }
         }
         _ => bail!(
-            "expected inventory, contracts, parity, release-gate, package-preview, verify-preview or startup <binary>"
+            "expected inventory, contracts, provider-contracts, parity, release-gate, package-preview, verify-preview or startup <binary>"
         ),
     }
     Ok(())

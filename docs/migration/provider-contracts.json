@@ -1,0 +1,54 @@
+{
+  "openai": {
+    "endpoint": "https://api.openai.com/v1",
+    "openAICompat": true
+  },
+  "anthropic": {
+    "endpoint": "https://api.anthropic.com/v1",
+    "openAICompat": false
+  },
+  "google": {
+    "endpoint": "https://generativelanguage.googleapis.com/v1beta/openai",
+    "openAICompat": true
+  },
+  "groq": {
+    "endpoint": "https://api.groq.com/openai/v1",
+    "openAICompat": true
+  },
+  "mistral": {
+    "endpoint": "https://api.mistral.ai/v1",
+    "openAICompat": true
+  },
+  "cohere": {
+    "endpoint": "https://api.cohere.ai/compatibility/v1",
+    "openAICompat": true
+  },
+  "openrouter": {
+    "endpoint": "https://openrouter.ai/api/v1",
+    "openAICompat": true
+  },
+  "nvidia": {
+    "endpoint": "https://integrate.api.nvidia.com/v1",
+    "openAICompat": true
+  },
+  "cerebras": {
+    "endpoint": "https://api.cerebras.ai/v1",
+    "openAICompat": true
+  },
+  "sambanova": {
+    "endpoint": "https://api.sambanova.ai/v1",
+    "openAICompat": true
+  },
+  "github": {
+    "endpoint": "https://models.github.ai/inference",
+    "openAICompat": true
+  },
+  "xai": {
+    "endpoint": "https://api.x.ai/v1",
+    "openAICompat": true
+  },
+  "zen": {
+    "endpoint": "https://opencode.ai/zen/v1",
+    "openAICompat": true
+  }
+}

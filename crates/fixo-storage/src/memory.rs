@@ -114,13 +114,39 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
-    pub(super) fn plan_todos(&self, cwd: &Path, body: &str, revision: i64) -> Result<()> {
+    pub fn start_plan(&self, cwd: &Path, revision: i64) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let (current, body) = self.plan(cwd)?;
+        ensure!(
+            current == revision,
+            "plan revision changed before execution"
+        );
+        self.plan_todos(cwd, &body, revision, true)?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub(super) fn plan_todos(
+        &self,
+        cwd: &Path,
+        body: &str,
+        revision: i64,
+        activate: bool,
+    ) -> Result<()> {
         let mut list = self.todos(cwd)?;
         let items = list["items"].as_array_mut().context("invalid todo list")?;
         items.retain(|v| !v["id"].as_str().is_some_and(|s| s.starts_with("plan:")));
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis() as u64;
+        if activate {
+            for item in items.iter_mut().filter(|t| t["status"] == "in_progress") {
+                item["status"] = json!("pending");
+                item["updatedAt"] = json!(now);
+            }
+        }
         for (i, title) in body
             .lines()
             .map(str::trim)
@@ -133,7 +159,12 @@ impl Store {
                 items.len() < 1000 && title.len() <= 4096,
                 "plan exceeds todo capacity"
             );
-            items.push(json!({"id":format!("plan:{revision}:{}",i+1),"content":title,"createdAt":now,"updatedAt":now,"status":"pending"}));
+            let status = if activate && i == 0 {
+                "in_progress"
+            } else {
+                "pending"
+            };
+            items.push(json!({"id":format!("plan:{revision}:{}",i+1),"content":title,"createdAt":now,"updatedAt":now,"status":status}));
         }
         list["updatedAt"] = json!(now);
         self.db.execute(
@@ -251,6 +282,36 @@ mod tests {
             store.update_todos(cwd, &json!({"op":"remove","id":second["id"]}))?["items"],
             json!([])
         );
+        Ok(())
+    }
+    #[test]
+    fn approved_revision_activates_the_first_phase_and_retains_manual_tasks() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let db = Store::open(root)?;
+        let list = db.update_todos(root, &json!({"op":"add","content":"manual"}))?;
+        let id = &list["items"][0]["id"];
+        db.update_todos(
+            root,
+            &json!({"op":"set_status","id":id,"status":"in_progress"}),
+        )?;
+        let sources = std::collections::BTreeMap::from([(PathBuf::from("x"), "digest".into())]);
+        let rev = db.save_plan(
+            root,
+            "## Phase 1 — Read\n- [ ] inspect\n## Phase 2 — Write\n- [ ] edit",
+            &sources,
+        )?;
+        let before = db.todos(root)?;
+        assert_eq!(before["items"][0]["status"], "in_progress");
+        assert_eq!(before["items"][1]["status"], "pending");
+        assert!(db.start_plan(root, rev + 1).is_err());
+        assert_eq!(db.todos(root)?, before);
+        db.start_plan(root, rev)?;
+        let after = db.todos(root)?;
+        assert_eq!(after["items"][0]["id"], *id);
+        assert_eq!(after["items"][0]["status"], "pending");
+        assert_eq!(after["items"][1]["status"], "in_progress");
+        assert_eq!(after["items"][2]["status"], "pending");
         Ok(())
     }
     #[test]

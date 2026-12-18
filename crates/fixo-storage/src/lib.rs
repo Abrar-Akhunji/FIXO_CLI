@@ -376,7 +376,7 @@ impl Store {
         );
         let tx = self.db.unchecked_transaction()?;
         let n=tx.query_row("INSERT INTO plans VALUES(?,1,?,?) ON CONFLICT(workspace) DO UPDATE SET revision=revision+1,content=excluded.content,files=excluded.files RETURNING revision",params![workspace(cwd)?,content,serde_json::to_string(files)?],|r|r.get(0))?;
-        self.plan_todos(cwd, content, n)?;
+        self.plan_todos(cwd, content, n, false)?;
         tx.commit()?;
         Ok(n)
     }
