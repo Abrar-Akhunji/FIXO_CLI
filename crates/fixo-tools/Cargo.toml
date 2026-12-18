@@ -16,6 +16,7 @@ path = "src/lib.rs"
 ignore.workspace = true
 regex.workspace = true
 fixo-core.workspace = true
+fixo-telemetry.workspace = true
 fixo-context.workspace = true
 fixo-workspace.workspace = true
 fixo-sandbox.workspace = true

@@ -53,6 +53,7 @@ pub enum Input {
 }
 #[derive(Default)]
 struct Editor {
+    pasted: bool,
     value: String,
     at: usize,
 }
@@ -85,12 +86,31 @@ impl Editor {
         self.at = at;
     }
     fn set(&mut self, text: String) {
+        self.pasted = false;
         self.at = text.len();
         self.value = text;
     }
     fn display(&self) -> String {
         let (left, right) = self.value.split_at(self.at);
         format!("› {left}▏{right}")
+    }
+}
+// Recolor the complete frame after rendering, including dialogs and
+// markdown spans that override widget styles.
+fn contrast(frame: &mut ratatui::Frame<'_>, inverted: bool) {
+    if !inverted {
+        return;
+    }
+    for cell in &mut frame.buffer_mut().content {
+        cell.bg = Color::White;
+        cell.fg = match cell.fg {
+            Color::LightRed | Color::Red => Color::Rgb(125, 15, 34),
+            Color::LightGreen | Color::Green => Color::Rgb(0, 78, 35),
+            Color::LightMagenta | Color::Magenta => Color::Rgb(88, 35, 114),
+            Color::LightBlue | Color::Cyan | Color::LightCyan => Color::Rgb(0, 50, 100),
+            _ => Color::Black,
+        };
+        cell.modifier.remove(ratatui::style::Modifier::DIM);
     }
 }
 pub struct Screen {
@@ -161,10 +181,12 @@ impl Screen {
             .enumerate()
             .map(|(i, s)| {
                 format!(
-                    "#{}   {} lines   {} bytes",
+                    "#{}   {} lines   {} bytes   /view {}   /edit {}",
                     i + 1,
                     s.lines().count(),
-                    s.len()
+                    s.len(),
+                    i + 1,
+                    i + 1
                 )
             })
             .collect::<Vec<_>>()
@@ -172,26 +194,44 @@ impl Screen {
     }
     fn paste(&mut self, text: &str) {
         let clean = completion::paste_text(text);
+        if clean.is_empty() {
+            return;
+        }
+        self.input.pasted = true;
         if self.pastes.len() < 32 {
             self.pastes.push(clean.clone());
         }
         self.input.insert(&clean);
     }
-    pub fn edit_paste(&mut self, id: usize) -> Result<()> {
-        let value = self
-            .pastes
+    fn paste_at(&self, id: usize) -> Result<&str> {
+        self.pastes
             .get(
                 id.checked_sub(1)
                     .ok_or_else(|| anyhow::anyhow!("invalid paste id"))?,
             )
-            .ok_or_else(|| anyhow::anyhow!("paste not found"))?;
-        self.input.set(value.clone());
+            .map(String::as_str)
+            .ok_or_else(|| anyhow::anyhow!("paste not found"))
+    }
+    pub fn view_paste(&self, id: usize) -> Result<String> {
+        let text = self.paste_at(id)?;
+        Ok(format!(
+            "Paste #{id} · {} lines\n{text}",
+            text.lines().count()
+        ))
+    }
+    pub fn clear_pastes(&mut self) {
+        self.pastes.clear();
+    }
+    pub fn edit_paste(&mut self, id: usize) -> Result<()> {
+        self.input.set(self.paste_at(id)?.to_owned());
+        self.input.pasted = true;
         Ok(())
     }
     pub fn prefill(&mut self, input: String) {
         self.input.set(input);
     }
     pub fn clear(&mut self) {
+        self.clear_pastes();
         self.log.clear();
         self.scroll = 0;
     }
@@ -277,6 +317,7 @@ impl Screen {
                 .unwrap_or_default();
             let start = (cursor + 1).saturating_sub(prompt.height as usize);
             f.render_widget(Paragraph::new(input[start..].join("\n")), prompt);
+            contrast(f, self.inverted);
         })?;
         Ok(())
     }
@@ -366,8 +407,13 @@ impl Screen {
                             self.input.insert("\n")
                         }
                         KeyCode::Enter => {
-                            let s = std::mem::take(&mut self.input).value;
-                            self.remember(&s);
+                            let submitted = std::mem::take(&mut self.input);
+                            let s = submitted.value;
+                            if !submitted.pasted {
+                                self.remember(&s);
+                            } else {
+                                self.at = self.history.len();
+                            }
                             self.push(&fixo_telemetry::display_text(&format!("› {s}")));
                             return Ok(Input::Line(s));
                         }
@@ -483,4 +529,27 @@ fn editing_preserves_unicode_boundaries() {
     editor.insert("👩🏽‍💻");
     editor.backspace();
     assert_eq!(editor.value, "ab");
+}
+
+#[cfg(test)]
+#[test]
+fn high_contrast_applies_to_every_cell_and_preserves_diff_semantics() -> Result<()> {
+    use ratatui::backend::TestBackend;
+    let mut terminal = Terminal::new(TestBackend::new(14, 5))?;
+    terminal.draw(|frame| {
+        frame.render_widget(
+            Paragraph::new("+diff").style(Style::default().fg(Color::LightGreen)),
+            ratatui::layout::Rect::new(0, 0, 5, 1),
+        );
+        contrast(frame, true);
+    })?;
+    let buf = terminal.backend().buffer();
+    assert!(
+        buf.content
+            .iter()
+            .all(|cell| cell.bg == Color::White && cell.fg != Color::White)
+    );
+    assert_eq!(buf[(0, 0)].fg, Color::Rgb(0, 78, 35));
+    assert_eq!(buf[(10, 4)].fg, Color::Black);
+    Ok(())
 }

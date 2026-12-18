@@ -514,7 +514,13 @@ pub async fn run(
     history.push(Message::User {
         text: display_text(&task),
     });
-    store.begin_run(req.root, &id, parent.as_deref(), req.model, &history)?;
+    let mut info = store.begin_run(
+        req.root,
+        &id,
+        parent.as_deref(),
+        &display_text(req.model),
+        &history,
+    )?;
     if mode == AgentMode::Build {
         tools.ws.set_journal(store.edit_journal(req.root, &id)?);
     }
@@ -794,7 +800,7 @@ pub async fn run(
                         "MCP is disabled in read-only modes"
                     );
                     return extensions
-                        .execute(req.root, req.policy, &call, req.cancel)
+                        .execute(req.policy, &call, req.cancel)
                         .await;
                 }
                 actions::validate(&defs, &call)?;
@@ -810,12 +816,12 @@ pub async fn run(
                             call.args["path"].as_str().context("missing path")?,
                         )?;
                         extensions
-                            .execute(req.root, req.policy, &call, req.cancel)
+                            .query_language(req.root,req.policy,&call,req.cancel,|path|req.rules.check("read_file",&path.to_string_lossy()).is_ok())
                             .await
                     }
                     "web_fetch" | "web_search" => {
                         extensions
-                            .execute(req.root, req.policy, &call, req.cancel)
+                            .execute(req.policy, &call, req.cancel)
                             .await
                     }
                     "create_branch" | "commit_changes" | "push_branch" | "create_pull_request" => {
@@ -1080,6 +1086,8 @@ pub async fn run(
             }
         }
     }
+    info.ended_ms = Some(fixo_core::RunInfo::now_ms());
+    result.run = Some(info);
     result.session_id = Some(id.clone());
     store.finish(req.root, &id, &history, &result)?;
     Ok(result)

@@ -158,7 +158,7 @@ fn history_safe(s: &str) -> bool {
         && !s.starts_with(' ')
         && !matches!(
             s.split_whitespace().next(),
-            Some("/remember" | "/history" | "/forget" | "/exit" | "/quit")
+            Some("/remember" | "/history" | "/forget" | "/exit" | "/quit" | "/mcp")
         )
         && fixo_telemetry::display_text(s) == s
 }
@@ -191,6 +191,7 @@ mod tests {
         assert_eq!(paste_text("ab\r\ncd\n"), "ab\ncd\n");
         assert!(
             !history_safe("/remember private")
+                && !history_safe("/mcp add server command private")
                 && !history_safe("sk-test-token")
                 && !history_safe("two\nlines")
                 && history_safe("review this")

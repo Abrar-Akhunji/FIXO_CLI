@@ -141,7 +141,25 @@ impl CheckResult {
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunInfo {
+    pub task: String,
+    pub model: String,
+    pub started_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_ms: Option<u64>,
+}
+impl RunInfo {
+    pub fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -168,6 +186,7 @@ pub struct RunResult {
 impl RunResult {
     pub fn new(outcome: TaskOutcome, response: impl Into<String>) -> Self {
         Self {
+            run: None,
             fallback: None,
             jobs: vec![],
             outcome,

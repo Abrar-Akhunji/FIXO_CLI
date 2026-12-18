@@ -3,6 +3,28 @@ use fixo_workspace::{Workspace, allowed};
 use regex::RegexBuilder;
 use serde_json::Value;
 use std::{fs, path::Path};
+// Clip only after redaction. Cutting through a long credential first could reveal its tail.
+fn excerpt(line: &str, re: &regex::Regex, offset: usize) -> String {
+    let safe = fixo_telemetry::display_text(line);
+    let at = if safe == line {
+        offset
+    } else {
+        re.find(&safe).map_or(0, |m| m.start())
+    };
+    let start = safe[..at]
+        .char_indices()
+        .rev()
+        .nth(79)
+        .map_or(0, |(i, _)| i);
+    let mut snippet = safe[start..].chars().take(240).collect::<String>();
+    if start + snippet.len() < safe.len() {
+        snippet.push('…');
+    }
+    if start > 0 {
+        snippet.insert(0, '…');
+    }
+    snippet
+}
 pub fn find(ws: &Workspace, rules: &super::Rules, a: &Value) -> Result<String> {
     let glob = a["pattern"].as_str();
     let query = a["query"].as_str();
@@ -42,7 +64,12 @@ pub fn find(ws: &Workspace, rules: &super::Rules, a: &Value) -> Result<String> {
             !pattern.starts_with('!') && !pattern.trim().is_empty(),
             "expected a positive glob"
         );
-        let mut globs = ignore::overrides::OverrideBuilder::new(&base);
+        let directory = if base.is_dir() {
+            base.as_path()
+        } else {
+            base.parent().unwrap_or(ws.root())
+        };
+        let mut globs = ignore::overrides::OverrideBuilder::new(directory);
         globs.add(pattern)?;
         for ignore in a["ignore"]
             .as_str()
@@ -67,7 +94,7 @@ pub fn find(ws: &Workspace, rules: &super::Rules, a: &Value) -> Result<String> {
         .sort_by_file_path(|a, b| a.cmp(b));
     let mut hits = vec![];
     let mut remaining = 16_000_000usize;
-    for (n, item) in builder.build().enumerate() {
+    'scan: for (n, item) in builder.build().enumerate() {
         if n >= 25_000 {
             if glob.is_none() {
                 hits.push("[entry limit reached]".into());
@@ -89,6 +116,9 @@ pub fn find(ws: &Workspace, rules: &super::Rules, a: &Value) -> Result<String> {
         }
         if let Some(re) = &matcher {
             let len = item.metadata()?.len() as usize;
+            if len > 500_000 {
+                continue;
+            }
             if len > remaining {
                 hits.push("[byte limit reached]".into());
                 break;
@@ -100,18 +130,26 @@ pub fn find(ws: &Workspace, rules: &super::Rules, a: &Value) -> Result<String> {
             if text.contains('\0') {
                 continue;
             }
-            for (n, line) in text
-                .lines()
-                .enumerate()
-                .filter(|(_, line)| re.is_match(line))
-                .take(limit - hits.len())
-            {
-                hits.push(format!(
+            for (n, line) in text.lines().enumerate() {
+                let Some(found) = re.find(line) else {
+                    continue;
+                };
+                if hits.len() == limit {
+                    hits.push("[result limit reached]".into());
+                    break 'scan;
+                }
+                let hit = format!(
                     "{}:{}: {}",
                     rel.display(),
                     n + 1,
-                    line.chars().take(240).collect::<String>()
-                ));
+                    excerpt(line, re, found.start())
+                );
+                bytes += hit.len() + 1;
+                if bytes > 55_000 {
+                    hits.push("[output byte limit reached]".into());
+                    break 'scan;
+                }
+                hits.push(hit);
             }
         } else if !rel.components().any(|p| p.as_os_str() == "dist") {
             total += 1;
@@ -123,9 +161,6 @@ pub fn find(ws: &Workspace, rules: &super::Rules, a: &Value) -> Result<String> {
             } else {
                 truncated = true;
             }
-        }
-        if matcher.is_some() && hits.len() >= limit {
-            break;
         }
     }
     if let Some(pattern) = glob {
@@ -174,6 +209,44 @@ mod tests {
             if limit > 50 {
                 assert!(raw.contains("nested/inside.ts"));
             }
+        }
+        Ok(())
+    }
+    #[test]
+    fn search_reports_real_matches_and_marks_only_incomplete_results() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ws = Workspace::new(dir.path())?;
+        let file = dir.path().join("one.rs");
+        let rules = super::super::Rules::default();
+        let args =
+            json!({"query":"[needle]","path":"one.rs","literal":true,"file_pattern":"/one.rs"});
+        fs::write(
+            &file,
+            format!(
+                "first\n{} TOKEN={} [needle] {}",
+                "字".repeat(500),
+                "private".repeat(80),
+                "🙂".repeat(500)
+            ),
+        )?;
+        let result = find(&ws, &rules, &args)?;
+        assert!(
+            result.starts_with("one.rs:2: …") && result.ends_with('…'),
+            "{result}"
+        );
+        assert!(result.contains("[redacted] [needle]") && !result.contains("private"));
+        for n in [100, 101] {
+            fs::write(&file, "[needle]\n".repeat(n))?;
+            let result = find(&ws, &rules, &args)?;
+            assert_eq!(result.matches("[needle]").count(), 100);
+            assert_eq!(result.ends_with("[result limit reached]"), n > 100);
+        }
+        fs::write(&file, format!("[needle]{}\n", "🙂".repeat(250)).repeat(100))?;
+        let result = find(&ws, &rules, &args)?;
+        assert!(result.len() < 56_000 && result.ends_with("[output byte limit reached]"));
+        assert!(find(&ws, &rules, &json!({"query":"x","file_pattern":"!"})).is_err());
+        for invalid in [" ", "("] {
+            assert!(find(&ws, &rules, &json!({"query":invalid})).is_err());
         }
         Ok(())
     }

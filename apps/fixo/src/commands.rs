@@ -1,7 +1,7 @@
 //! Local commands never send their arguments or session data to a provider.
 use super::*;
 use fixo_core::Message;
-pub const HELP: &str = "Sessions   /new  /session [list|load ID|new|rename ID NAME|delete ID confirm]  /sessions  /resume [ID or label]  /continue  /rename NAME  /snapshot [NAME]  /rewind TURN  /log  /stats  /runs  /jobs [ID]  /show-run [ID]  /usage  /compact  /context  /context-window\nWorkspace  /diff [ID]  /undo [ID]  /view PATH  /index  /map [QUERY]  /find QUERY  /explain QUERY  /select PATH  /unselect  /memory  /remember NOTE  /forget confirm  /todo help  /skills [use ID|show ID|clear]  /mcp list  /trust [yes|revoke]  /test  /review  /fix-tests  /fix-ci\nAgent      /model NAME  /model-routing [TIER MODEL]  /providers [use ID MODEL]  /image PATH  /loop 30s PROMPT  /mode PLAN|BUILD|EXPLORE|SCOUT  /plan TASK  /view-plan  /run-plan REVISION\nTerminal   /history clear  /theme  /variant  /pastes  /edit ID  /telemetry [on|off|report|recent|clear confirm]  /clear  /doctor  /help  /exit";
+pub const HELP: &str = "Sessions   /new  /session [list|load ID|new|rename ID NAME|delete ID confirm]  /sessions  /resume [ID or label]  /continue  /rename NAME  /snapshot [NAME]  /rewind TURN  /log  /stats  /runs [LIMIT]  /jobs [ID]  /show-run [ID]  /usage  /compact  /context  /context-window\nWorkspace  /diff [ID]  /undo [ID]  /view PATH|PASTE_ID  /index  /map [QUERY]  /find QUERY  /explain QUERY  /select PATH  /unselect  /memory  /remember NOTE  /forget confirm  /todo help  /skills [use ID|show ID|clear]  /mcp [list|add NAME COMMAND|remove NAME|test NAME]  /trust [yes|revoke]  /test  /review  /fix-tests  /fix-ci\nAgent      /model NAME  /model-routing [TIER MODEL]  /providers [use ID MODEL]  /image PATH  /loop 30s PROMPT  /mode PLAN|BUILD|EXPLORE|SCOUT  /plan TASK  /view-plan  /run-plan REVISION\nTerminal   /history clear  /theme  /variant  /pastes  /edit ID  /telemetry [on|off|report|recent|clear confirm]  /clear  /doctor  /help  /exit";
 impl Client<'_> {
     pub(super) fn complete_paths(&self, prefix: &str) -> Vec<String> {
         let directory = prefix.rsplit_once('/').map_or(".", |(folder, _)| folder);
@@ -132,20 +132,35 @@ impl Client<'_> {
         ))
     }
     pub(super) fn skill(&mut self, arg: &str) -> Result<String> {
-        let skills = fixo_integrations::skills(self.home, self.root, self.args.trust_project)?;
         if arg == "clear" {
             self.active_skills.clear();
             return Ok("Cleared active skills".into());
         }
+        let rules = fixo_tools::Rules::load(self.home, self.root)?;
+        let skills =
+            fixo_integrations::skills(self.home, self.root, self.args.trust_project, |p| {
+                rules.check("read_file", &p.to_string_lossy()).is_ok()
+            })?;
         if matches!(arg, "" | "list") {
+            if skills.is_empty() {
+                return Ok(
+                    "No skills registered. Add skills/NAME/SKILL.md under the state root.".into(),
+                );
+            }
             return Ok(skills
-                .keys()
-                .map(|id| {
-                    if self.active_skills.contains(id) {
-                        format!("{id}  (active)")
+                .iter()
+                .map(|(id, skill)| {
+                    let active = if self.active_skills.contains(id) {
+                        "  (active)"
                     } else {
-                        id.clone()
-                    }
+                        ""
+                    };
+                    let scope = if skill.project { "project" } else { "profile" };
+                    format!(
+                        "{id}{active}  {}  · {scope}  {}",
+                        skill.description,
+                        skill.path.display()
+                    )
                 })
                 .collect::<Vec<_>>()
                 .join("\n"));
@@ -153,9 +168,9 @@ impl Client<'_> {
         let (op, id) = arg
             .split_once(' ')
             .context("use /skills list | use ID | show ID | clear")?;
-        let text = skills.get(id).context("skill unavailable")?;
+        let skill = skills.get(id).context("skill unavailable")?;
         if op == "show" {
-            return Ok(text.clone());
+            return Ok(skill.body.clone());
         }
         ensure!(op == "use", "use /skills list | use ID | show ID | clear");
         if !self.active_skills.iter().any(|v| v == id) {
@@ -385,12 +400,42 @@ impl Client<'_> {
                 ),
             }
         }
-        if matches!(cmd, "/sessions" | "/session" | "/runs") {
+        if cmd == "/runs" {
+            let limit = if arg.is_empty() {
+                10
+            } else {
+                arg.parse::<usize>().context("use /runs LIMIT")?
+            };
+            let rows = db.runs(root, limit)?;
+            if rows.is_empty() {
+                return Ok("No runs".into());
+            }
+            let lines = rows
+                .iter()
+                .map(|row| {
+                    let status = if row["unfinished"] == true {
+                        "unfinished"
+                    } else {
+                        row["outcome"].as_str().unwrap_or_default()
+                    };
+                    format!(
+                        "{}   {}   {}   {}   {}   {}",
+                        row["id"].as_str().unwrap_or_default(),
+                        row["model"].as_str().unwrap_or_default(),
+                        status,
+                        row["verification"].as_str().unwrap_or_default(),
+                        row["started_ms"]
+                            .as_i64()
+                            .map_or_else(|| "legacy".into(), |v| v.to_string()),
+                        row["title"].as_str().unwrap_or_default()
+                    )
+                })
+                .collect::<Vec<_>>();
+            return Ok(display_text(&lines.join("\n")));
+        }
+        if matches!(cmd, "/sessions" | "/session") {
             let mut lines = vec![];
             for row in db.sessions(root)? {
-                if cmd == "/runs" && row["outcome"].is_null() {
-                    continue;
-                }
                 lines.push(Self::display_session(&row));
             }
             return Ok(if lines.is_empty() {
@@ -407,7 +452,13 @@ impl Client<'_> {
         } else {
             ""
         };
-        let id = if matches!(cmd, "/resume" | "/continue") && target.is_empty() {
+        let id = if matches!(cmd, "/show-run" | "/jobs") && target.is_empty() && resume.is_none() {
+            db.runs(root, 1)?
+                .first()
+                .and_then(|row| row["id"].as_str())
+                .context("no recorded runs")?
+                .to_owned()
+        } else if matches!(cmd, "/resume" | "/continue") && target.is_empty() {
             self.chosen("", &None)?
         } else {
             self.chosen(target, resume)?
@@ -525,18 +576,7 @@ impl Client<'_> {
             "/providers" if matches!(arg, "" | "list") => providers::names(self.home)?.join(" · "),
             "/skills" => self.skill(arg)?,
             "/todo" => self.todo(arg, mode)?,
-            "/mcp" => {
-                ensure!(
-                    matches!(arg, "" | "list"),
-                    "use /mcp list or configure v2/mcp.json"
-                );
-                let servers = self.grants().servers(self.root)?;
-                format!(
-                    "Configured servers  {:?}   Granted tools  {:?}",
-                    servers.keys(),
-                    self.args.allow_mcp
-                )
-            }
+            "/mcp" => self.mcp(arg)?,
             "/trust" => self.rule_trust(arg)?,
             "/compact" => {
                 let id = self.chosen("", resume)?;

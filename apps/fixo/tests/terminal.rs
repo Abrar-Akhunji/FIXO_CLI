@@ -135,6 +135,21 @@ fn fullscreen_switches_buffers_cancels_picker_and_restores_terminal() -> Result<
     receive(&mut master, "pty-note")?;
     master.write_all(b"\r")?;
     receive(&mut master, "locally")?;
+    master.write_all(b"/pastes\r")?;
+    receive(&mut master, "bytes")?;
+    master.write_all(b"/view 1\r")?;
+    // Ratatui can render spaces by moving the cursor between words.
+    receive(&mut master, "#1")?;
+    master.write_all(b"/edit 1\r")?;
+    receive(&mut master, "composer")?;
+    master.write_all(b"-edited\r")?;
+    receive(&mut master, "locally")?;
+    master.write_all(b"/theme\r")?;
+    receive(&mut master, "contrast")?;
+    master.write_all(b"/variant\r")?;
+    receive(&mut master, "Dark")?;
+    master.write_all(b"/new\r/pastes\r")?;
+    receive(&mut master, "attachments")?;
     master.write_all(b"/test\r")?;
     receive(&mut master, "Verifying")?;
     master.write_all(b"\x1b")?;
@@ -156,6 +171,12 @@ fn fullscreen_switches_buffers_cancels_picker_and_restores_terminal() -> Result<
         fixo_workspace::digest(root.canonicalize()?.as_os_str().as_encoded_bytes())
     );
     assert_eq!(db.session(root, "Revised")?.0, backup);
+    // The CLI resolves current_dir before computing the v1 memory key.
+    let notes = db.memory(&root.canonicalize()?)?;
+    assert!(
+        notes.iter().any(|note| note == "pty-note-edited"),
+        "{notes:?}"
+    );
     let history = db.preference(&key)?.to_string();
     ensure!(
         history.contains("/providers")

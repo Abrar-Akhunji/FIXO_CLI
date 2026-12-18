@@ -441,6 +441,19 @@ fn actual_stdio_mcp_exchange_is_opt_in() -> Result<()> {
     let id = r["result"]["session_id"].as_str().context("no id")?;
     let log = inline(root, &format!("/log {id}\n/quit\n"))?;
     assert!(log.contains("fixture output"), "{log}");
+    let registration = format!("/mcp add local {}", json!(["/bin/sh", "-c", script]));
+    run(cli(root).arg(registration), 0)?;
+    let mut finish = message("ok");
+    finish["_required_text"] = json!("fixture output");
+    agent(
+        root,
+        vec![
+            reply("mcp_local_local_lookup", json!({"q":"hello"})),
+            finish,
+        ],
+        &["--allow-mcp", "local:lookup", "hello"],
+        0,
+    )?;
     Ok(())
 }
 #[test]
@@ -998,6 +1011,14 @@ fn language_tools_use_framed_zero_based_requests() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let t = tempfile::tempdir()?;
     let root = t.path();
+    for name in ["definition.rs", "references.rs", "denied.rs", ".env"] {
+        fs::write(root.join(name), "fn test() {}\n")?;
+    }
+    fs::create_dir(root.join(".fixo"))?;
+    fs::write(
+        root.join(".fixo/permissions.json"),
+        json!({"rules":[{"pattern":"Read(denied.rs)","decision":"deny"}]}).to_string(),
+    )?;
     fs::write(root.join("lib.rs"), "fn test() {}\n")?;
     let bin = root.join("rust-analyzer");
     let script = r#"#!/bin/sh
@@ -1023,7 +1044,14 @@ case "$value" in
  *'textDocument/definition'*) method=definition ;;
  *) exit 1 ;;
 esac
-respond "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"fixture\":\"$method\"}}"
+base="file://$(pwd -P)"
+span='{"start":{"line":0,"character":3},"end":{"line":0,"character":7}}'
+case "$method" in
+ hover) result='{"contents":{"kind":"markdown","value":"hover docs"}}' ;;
+ definition) result="{\"uri\":\"$base/definition.rs\",\"range\":$span}" ;;
+ references) result="[{\"uri\":\"$base/references.rs\",\"range\":$span},{\"uri\":\"$base/denied.rs\",\"range\":$span},{\"uri\":\"$base/.env\",\"range\":$span},{\"uri\":\"file:///outside.rs\",\"range\":$span}]" ;;
+esac
+respond "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":$result}"
 read_msg
 respond '{"jsonrpc":"2.0","id":3,"result":null}'
 read_msg
@@ -1058,8 +1086,11 @@ read_msg
     server.join().map_err(|_| anyhow::anyhow!("server"))??;
     let id = out["result"]["session_id"].as_str().context("missing id")?;
     let log = inline(root, &format!("/log {id}\n/exit\n"))?;
-    for item in ["definition", "references", "hover"] {
-        assert!(log.contains(&format!(r#""fixture":"{item}""#)), "{log}");
+    for item in ["definition.rs", "references.rs", "hover docs"] {
+        assert!(log.contains(item), "{log}");
+    }
+    for denied in ["file://", "denied.rs", ".env", "outside.rs"] {
+        assert!(!log.contains(denied), "{log}");
     }
     Ok(())
 }
@@ -3560,5 +3591,287 @@ fn instruction_changes_reach_the_next_provider_request_once() -> Result<()> {
     let id = result["result"]["session_id"].as_str().context("session")?;
     let log = run(cli(root).args(["--resume", id, "/log"]), 0)?.to_string();
     assert!(!log.contains("first-rule") && !log.contains("second-rule"));
+    Ok(())
+}
+
+#[test]
+fn workspace_mcp_registry_respects_precedence_and_never_executes_during_inspection() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let other = root.join("nested");
+    fs::create_dir(&other)?;
+    fs::create_dir_all(root.join(".state/v2"))?;
+    let config = |command: &str| json!({"mcpServers":{"same":{"command":command}}}).to_string();
+    fs::write(root.join(".fixo.yaml"), config("secondary"))?;
+    fs::write(
+        root.join(".fixo.yml"),
+        json!({"mcpServers":{"same":{"command":"project"},"yml_only":{"command":"tool"}}})
+            .to_string(),
+    )?;
+    let list = |trusted: bool| -> Result<String> {
+        let mut cmd = cli(root);
+        if trusted {
+            cmd.arg("--trust-project");
+        }
+        Ok(run(cmd.arg("/mcp list"), 0)?["data"]
+            .as_str()
+            .context("list")?
+            .to_owned())
+    };
+    assert!(!list(false)?.contains("same"));
+    let trusted = list(true)?;
+    assert!(trusted.contains("yml_only") && trusted.contains("same · project"));
+    fs::rename(root.join(".fixo.yml"), root.join("ignored.yml"))?;
+    assert!(!list(true)?.contains("yml_only") && list(true)?.contains("same · project"));
+    fs::write(root.join(".state/v2/mcp.json"), config("profile"))?;
+    assert!(list(true)?.contains("same · profile"));
+    run(
+        cli(root).args(["/mcp", "add", "same", "missing program", "private arg"]),
+        0,
+    )?;
+    let entries = list(true)?;
+    assert!(entries.contains("same · workspace") && !entries.contains("private arg"));
+    let test = run(cli(root).arg("/mcp test same"), 0)?;
+    assert!(
+        test["data"]
+            .as_str()
+            .is_some_and(|s| s.contains("process not started"))
+    );
+    let outside = run(
+        cli(&other)
+            .env("FIXO_HOME", root.join(".state"))
+            .arg("/mcp list"),
+        0,
+    )?;
+    assert!(
+        outside["data"]
+            .as_str()
+            .is_some_and(|s| s.contains("same · profile"))
+    );
+    for invalid in [
+        "/mcp add same duplicate",
+        "/mcp add bad/name missing",
+        "/mcp add wrong [false]",
+        "/mcp rm unknown",
+    ] {
+        run(cli(root).arg(invalid), 1)?;
+    }
+    run(
+        cli(root).args(["--allow-mcp", "same:lookup", "/mcp rm same"]),
+        1,
+    )?;
+    let text = inline(root, "/mcp remove same\n/mcp list\n/quit\n")?;
+    assert!(
+        text.contains("Removed workspace server") && text.contains("same · profile"),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn provider_honors_retry_after_and_will_not_retry_long_waits() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let result = agent(
+        root,
+        vec![
+            json!({"_http":429,"_retry_after":"0.01"}),
+            json!({"_http":503,"_retry_after":"Sun, 06 Nov 1994 08:49:37 GMT"}),
+            message("done"),
+        ],
+        &["hi"],
+        0,
+    )?;
+    assert_eq!(result["result"]["usage"]["retries"], 2);
+    let (url, server) = serve(vec![json!({"_http":429,"_retry_after":"120"})])?;
+    let mut cmd = cli(root);
+    cmd.env("FIXO_API_URL", url).args(["--model", "test"]);
+    let text = conversation(cmd, "one\ntwo\n/exit\n")?;
+    server.join().map_err(|_| anyhow::anyhow!("fixture"))??;
+    ensure!(
+        text.contains("HTTP 429") && text.contains("Provider in cooldown"),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_during_provider_backoff_does_not_send_a_second_request() -> Result<()> {
+    use tokio_util::sync::CancellationToken;
+    let (url, server) = serve(vec![json!({"_http":503,"_retry_after":"25"})])?;
+    let provider = fixo_providers::Provider::new("openai", Some(&url), "test", String::new())?;
+    let cancel = CancellationToken::new();
+    let emit = |event| {
+        if let fixo_core::Event::Retry { attempt, delay_ms } = event {
+            assert_eq!((attempt, delay_ms), (1, 25000));
+            cancel.cancel();
+        }
+    };
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        provider.chat(
+            "test",
+            &[fixo_core::Message::User { text: "hey".into() }],
+            &[],
+            &cancel,
+            &emit,
+        ),
+    )
+    .await?;
+    server.join().map_err(|_| anyhow::anyhow!("fixture"))??;
+    ensure!(
+        cancel.is_cancelled() && result.is_err_and(|e| e.to_string().contains("cancelled")),
+        "expected cancellation"
+    );
+    assert!(provider.usage_by_route().is_empty());
+    Ok(())
+}
+
+#[test]
+fn skill_metadata_is_scoped_and_only_selected_bodies_reach_the_model() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    for (folder, content) in [
+        (
+            ".state/skills/global",
+            "---\r\nname: inspect\r\ndescription: Check source\r\n---\r\nprofile-body",
+        ),
+        (".state/skills/other", "not-selected"),
+        (".state/skills/broken", "---\nname: [\n---\ninvalid"),
+        (
+            ".fixocli/skills/project",
+            "---\nname: inspect\ndescription: Project override\n---\nproject-body",
+        ),
+        (".fixocli/skills/refused", "inaccessible"),
+    ] {
+        fs::create_dir_all(root.join(folder))?;
+        fs::write(root.join(folder).join("SKILL.md"), content)?;
+    }
+    fs::create_dir(root.join(".fixo"))?;
+    fs::write(
+        root.join(".fixo/permissions.json"),
+        json!({"rules":[{"pattern":"Read(.fixocli/skills/refused/SKILL.md)","decision":"deny"}]})
+            .to_string(),
+    )?;
+    let list = run(cli(root).arg("/skills"), 0)?;
+    let view = list["data"].as_str().context("list")?;
+    assert!(
+        view.contains("inspect")
+            && view.contains("Check source")
+            && !view.contains("broken")
+            && !view.contains("Project override"),
+        "{view}"
+    );
+    let local = run(cli(root).args(["--trust-project", "/skills"]), 0)?;
+    let view = local["data"].as_str().context("list")?;
+    assert!(
+        view.contains("Project override") && !view.contains("refused"),
+        "{view}"
+    );
+    for (flag, body, excluded) in [
+        (false, "profile-body", "project-body"),
+        (true, "project-body", "profile-body"),
+    ] {
+        let mut flags = vec!["--skill", "inspect"];
+        if flag {
+            flags.push("--trust-project");
+        }
+        flags.push("hello");
+        let mut response = message("done");
+        response["_guidance"] = json!({"include":[body],"exclude":[excluded,"not-selected","Project override","Check source"]});
+        agent(root, vec![response], &flags, 0)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn runs_record_current_tasks_and_exclude_snapshots_before_limiting() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let first = agent(root, vec![message("answer")], &["initial question"], 0)?;
+    let id = first["result"]["session_id"].as_str().context("session")?;
+    let second = agent(
+        root,
+        vec![message("followup")],
+        &["--resume", id, "next question"],
+        0,
+    )?;
+    let latest = second["result"]["session_id"].as_str().context("session")?;
+    let report = &second["result"]["run"];
+    assert_eq!(report["task"], "next question");
+    assert_eq!(report["model"], "test");
+    assert!(
+        report["started_ms"]
+            .as_u64()
+            .is_some_and(|t| t > 0 && report["ended_ms"].as_u64().is_some_and(|end| end >= t))
+    );
+    let db = fixo_storage::Store::open(&root.join(".state"))?;
+    for i in 0..102 {
+        db.snapshot(root, latest, None, &format!("copy {i}"))?;
+    }
+    let list = run(cli(root).arg("/runs 1"), 0)?;
+    let line = list["data"].as_str().context("runs")?;
+    ensure!(
+        line.contains("next question")
+            && line.contains(latest)
+            && !line.contains("initial question")
+            && !line.contains("copy"),
+        "{line}"
+    );
+    let shown = run(cli(root).arg("/show-run"), 0)?;
+    assert_eq!(
+        serde_json::from_str::<Value>(shown["data"].as_str().context("report")?)?,
+        second["result"]
+    );
+    run(cli(root).arg("/runs 0"), 1)?;
+    run(cli(root).arg("/runs 101"), 1)?;
+    let other = root.join("other");
+    fs::create_dir(&other)?;
+    run(
+        cli(&other)
+            .env("FIXO_HOME", root.join(".state"))
+            .args(["/show-run", latest]),
+        1,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn search_delivers_scoped_redacted_context_around_a_distant_match() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::create_dir(root.join("src"))?;
+    fs::write(
+        root.join("src/mod.rs"),
+        format!(
+            "{} TOKEN={} needle[1] nearby",
+            "字".repeat(500),
+            "private".repeat(120)
+        ),
+    )?;
+    for path in ["else.rs", "src/note.txt", "src/ignored.rs", "src/denied.rs"] {
+        fs::write(root.join(path), "needle[1] excluded-context")?;
+    }
+    fs::write(root.join(".gitignore"), "src/ignored.rs\n")?;
+    fs::create_dir(root.join(".fixo"))?;
+    fs::write(
+        root.join(".fixo/permissions.json"),
+        json!({"rules":[{"pattern":"Read(src/denied.rs)","decision":"deny"}]}).to_string(),
+    )?;
+    let mut finish = message("done");
+    finish["_required_text"] = json!("[redacted] needle[1] nearby");
+    finish["_exclude_text"] = json!("excluded-context");
+    agent(
+        root,
+        vec![
+            reply(
+                "search_code",
+                json!({"query":"needle[1]","path":"src","file_pattern":"*.rs","literal":true}),
+            ),
+            finish,
+        ],
+        &["look"],
+        0,
+    )?;
     Ok(())
 }

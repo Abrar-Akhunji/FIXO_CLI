@@ -14,6 +14,7 @@ path = "src/lib.rs"
 
 [dependencies]
 base64 = "0.22"
+httpdate = "1.0.4"
 fixo-core.workspace = true
 anyhow.workspace = true
 serde.workspace = true

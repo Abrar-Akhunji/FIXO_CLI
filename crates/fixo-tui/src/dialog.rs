@@ -75,6 +75,7 @@ impl Screen {
                     f.render_stateful_widget(list, body, &mut state);
                 }
                 f.render_widget(Paragraph::new(" ↑ ↓ move   Enter select   Esc close"), help);
+                super::contrast(f, self.inverted);
             })?;
             match event::read()? {
                 event::Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
@@ -177,6 +178,7 @@ impl Screen {
                     ),
                     help,
                 );
+                super::contrast(f, self.inverted);
             })?;
             if !event::poll(Duration::from_millis(100))? {
                 continue;

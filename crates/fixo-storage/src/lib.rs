@@ -63,6 +63,7 @@ impl Store {
  CREATE TABLE IF NOT EXISTS forgotten(workspace TEXT PRIMARY KEY);
  CREATE TABLE IF NOT EXISTS labels(id TEXT PRIMARY KEY,label TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS preferences(name TEXT PRIMARY KEY, value TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS workspace_servers(workspace TEXT NOT NULL,name TEXT NOT NULL,config TEXT NOT NULL,PRIMARY KEY(workspace,name));
  CREATE TABLE IF NOT EXISTS metrics(id INTEGER PRIMARY KEY, happened INTEGER DEFAULT (unixepoch()),outcome TEXT NOT NULL, calls INTEGER NOT NULL, checks INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS metric_details(sample INTEGER PRIMARY KEY,detail TEXT NOT NULL);
  CREATE TRIGGER IF NOT EXISTS clean_metric_detail AFTER DELETE ON metrics BEGIN DELETE FROM metric_details WHERE sample=OLD.id; END;
@@ -110,6 +111,43 @@ impl Store {
         )?;
         Ok(())
     }
+    pub fn workspace_servers(
+        &self,
+        cwd: &Path,
+    ) -> Result<std::collections::BTreeMap<String, Value>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT name,config FROM workspace_servers WHERE workspace=? ORDER BY name")?;
+        let mut rows = stmt.query([workspace(cwd)?])?;
+        let mut result = std::collections::BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            result.insert(
+                row.get::<_, String>(0)?,
+                serde_json::from_str(&row.get::<_, String>(1)?)?,
+            );
+        }
+        Ok(result)
+    }
+
+    pub fn register_server(&self, cwd: &Path, name: &str, config: &Value) -> Result<()> {
+        let added = self.db.execute(
+            "INSERT OR IGNORE INTO workspace_servers(workspace,name,config) VALUES(?,?,?)",
+            params![workspace(cwd)?, name, serde_json::to_string(config)?],
+        )?;
+        ensure!(
+            added == 1,
+            "server already registered here, remove it first"
+        );
+        Ok(())
+    }
+    pub fn unregister_server(&self, cwd: &Path, name: &str) -> Result<()> {
+        let removed = self.db.execute(
+            "DELETE FROM workspace_servers WHERE workspace=? AND name=?",
+            params![workspace(cwd)?, name],
+        )?;
+        ensure!(removed == 1, "no workspace registration with this name");
+        Ok(())
+    }
     pub fn metric_count(&self) -> Result<u64> {
         Ok(self
             .db
@@ -122,13 +160,24 @@ impl Store {
         parent: Option<&str>,
         model: &str,
         history: &[Message],
-    ) -> Result<()> {
+    ) -> Result<fixo_core::RunInfo> {
         let mut interrupted = RunResult::new(
             fixo_core::TaskOutcome::Failed,
             "Run did not reach completion. Check the workspace before resuming.",
         );
         interrupted.reason = Some("unfinished run".into());
         interrupted.session_id = Some(id.into());
+        let task = match history.last() {
+            Some(Message::User { text }) => text.chars().take(512).collect(),
+            _ => String::new(),
+        };
+        let info = fixo_core::RunInfo {
+            task,
+            model: model.to_owned(),
+            started_ms: fixo_core::RunInfo::now_ms(),
+            ended_ms: None,
+        };
+        interrupted.run = Some(info.clone());
         self.db.execute(
             "INSERT INTO sessions(id,workspace,parent,model,history,outcome) VALUES(?,?,?,?,?,?)",
             params![
@@ -140,7 +189,7 @@ impl Store {
                 serde_json::to_string(&interrupted)?
             ],
         )?;
-        Ok(())
+        Ok(info)
     }
     pub fn checkpoint_jobs(&self, cwd: &Path, id: &str, jobs: &[Value]) -> Result<()> {
         let changed=self.db.execute("UPDATE sessions SET outcome=json_set(outcome,'$.jobs',json(?)) WHERE workspace=? AND id=? AND original IS NULL AND json_extract(outcome,'$.reason')='unfinished run'",params![serde_json::to_string(jobs)?,workspace(cwd)?,id])?;
@@ -252,15 +301,27 @@ impl Store {
             .collect::<rusqlite::Result<Vec<String>>>()?)
     }
     pub fn sessions(&self, cwd: &Path) -> Result<Vec<Value>> {
+        self.summaries(cwd, false, 100)
+    }
+    pub fn runs(&self, cwd: &Path, limit: usize) -> Result<Vec<Value>> {
+        ensure!(
+            (1..=100).contains(&limit),
+            "use /runs with a limit from 1 to 100"
+        );
+        self.summaries(cwd, true, limit)
+    }
+    fn summaries(&self, cwd: &Path, runs_only: bool, limit: usize) -> Result<Vec<Value>> {
         let mut stmt=self.db.prepare(
             "SELECT s.id,s.parent,s.model,s.updated,l.label,json_extract(s.outcome,'$.outcome'),
              json_array_length(s.history), s.original IS NOT NULL,
-             CASE WHEN s.original IS NULL THEN substr(json_extract(s.history,'$[0].text'),1,128) END
-             FROM sessions s LEFT JOIN labels l ON l.id=s.id WHERE workspace=? ORDER BY updated DESC,s.rowid DESC LIMIT 100"
+             CASE WHEN s.original IS NULL THEN substr(coalesce(json_extract(s.outcome,'$.run.task'),json_extract(s.history,'$[0].text')),1,128) END,
+             json_extract(s.outcome,'$.verification'),json_extract(s.outcome,'$.run.started_ms'),
+             json_extract(s.outcome,'$.run.ended_ms'),json_extract(s.outcome,'$.reason') IS 'unfinished run'
+             FROM sessions s LEFT JOIN labels l ON l.id=s.id WHERE workspace=? AND (NOT ? OR (s.original IS NULL AND s.outcome IS NOT NULL)) ORDER BY updated DESC,s.rowid DESC LIMIT ?"
         )?;
-        let rows=stmt.query_map([workspace(cwd)?],|r|{
+        let rows=stmt.query_map(params![workspace(cwd)?,runs_only,limit],|r|{
             let title=r.get::<_,Option<String>>(8)?.map(|s|s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(64).collect::<String>());
-            Ok(json!({"id":r.get::<_,String>(0)?,"parent":r.get::<_,Option<String>>(1)?,"model":r.get::<_,Option<String>>(2)?,"updated":r.get::<_,i64>(3)?,"label":r.get::<_,Option<String>>(4)?,"outcome":r.get::<_,Option<String>>(5)?, "messages":r.get::<_,i64>(6)?,"imported":r.get::<_,bool>(7)?,"title":title}))
+            Ok(json!({"id":r.get::<_,String>(0)?,"parent":r.get::<_,Option<String>>(1)?,"model":r.get::<_,Option<String>>(2)?,"updated":r.get::<_,i64>(3)?,"label":r.get::<_,Option<String>>(4)?,"outcome":r.get::<_,Option<String>>(5)?, "messages":r.get::<_,i64>(6)?,"imported":r.get::<_,bool>(7)?,"title":title,"verification":r.get::<_,Option<String>>(9)?,"started_ms":r.get::<_,Option<i64>>(10)?,"ended_ms":r.get::<_,Option<i64>>(11)?,"unfinished":r.get::<_,bool>(12)?}))
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }

@@ -1,6 +1,7 @@
 //! Native preview. Keep the public fixo binary on v1 until the parity gates pass.
 mod commands;
 mod loops;
+mod mcp;
 mod providers;
 mod usage;
 mod worktree;
@@ -286,8 +287,9 @@ struct Client<'a> {
     images: Vec<fixo_providers::Attachment>,
 }
 impl Client<'_> {
-    fn grants(&self) -> fixo_integrations::Grants {
-        fixo_integrations::Grants {
+    fn grants(&self) -> Result<fixo_integrations::Grants> {
+        Ok(fixo_integrations::Grants {
+            workspace_servers: self.store.workspace_servers(self.root)?,
             home: self.home.to_owned(),
             trusted: self.args.trust_project,
             mcp: self.args.allow_mcp.clone(),
@@ -295,7 +297,7 @@ impl Client<'_> {
             lsp: self.args.allow_lsp,
             urls: self.args.allow_url.clone(),
             searches: self.args.allow_search.clone(),
-        }
+        })
     }
     fn provider(&self, model: &str) -> Result<Provider> {
         let name = self.settings.provider.as_deref().unwrap_or("openai");
@@ -396,12 +398,17 @@ impl Client<'_> {
         if mode != AgentMode::Scout {
             let ws = fixo_workspace::Workspace::new(self.root)?;
             if !self.active_skills.is_empty() {
-                let skills =
-                    fixo_integrations::skills(self.home, self.root, self.args.trust_project)?;
+                let skills = fixo_integrations::skills(
+                    self.home,
+                    self.root,
+                    self.args.trust_project,
+                    |p| rules.check("read_file", &p.to_string_lossy()).is_ok(),
+                )?;
                 ensure!(self.active_skills.len() <= 8, "select at most eight skills");
                 for id in &self.active_skills {
                     let body = skills
                         .get(id)
+                        .map(|skill| skill.body.as_str())
                         .with_context(|| format!("skill {id} is unavailable"))?;
                     ensure!(
                         context.len() + body.len() <= 256_000,
@@ -453,7 +460,7 @@ impl Client<'_> {
             approvals,
             root: self.root,
             context: &context,
-            grants: &self.grants(),
+            grants: &self.grants()?,
             rules: &rules,
             git: &fixo_agent::GitGrants {
                 branch: self.args.allow_branch.clone(),
@@ -705,6 +712,11 @@ impl Client<'_> {
                 repair = Some(TaskInput::Repair(report.checks));
             }
             let local: Result<Option<String>> = (|| {
+                if cmd == "/view"
+                    && let Ok(id) = arg.trim_start_matches('#').parse::<usize>()
+                {
+                    return Ok(Some(screen.view_paste(id)?));
+                }
                 if let Some(response) =
                     self.local_command(cmd, arg, mode, &mut resume, &mut index)?
                 {
@@ -758,6 +770,7 @@ impl Client<'_> {
                         "Cleared pinned files".into()
                     }
                     "/new" => {
+                        screen.clear_pastes();
                         resume = None;
                         "New conversation".into()
                     }
@@ -835,6 +848,8 @@ impl Client<'_> {
             let outcome = screen.wait(&title, work, &token, rx).await?;
             if timer {
                 self.images = saved_images;
+            } else {
+                screen.clear_pastes();
             }
             match outcome {
                 Ok(r) => {
@@ -1045,6 +1060,18 @@ async fn start(args: &Args) -> Result<u8> {
     };
     for path in &args.image {
         c.queue_image(path.to_str().context("invalid image path")?)?;
+    }
+    if args.task.is_empty()
+        && let [cmd, action, name, command, rest @ ..] = args.words.as_slice()
+        && cmd == "/mcp"
+        && action == "add"
+        && !command.starts_with('[')
+    {
+        let argv = std::iter::once(command)
+            .chain(rest.iter())
+            .cloned()
+            .collect::<Vec<_>>();
+        return Ok(args.info(json!(c.add_server(name, &argv)?)));
     }
     if local.starts_with('/') {
         let (cmd, arg) = local.split_once(' ').unwrap_or((local, ""));

@@ -298,9 +298,11 @@ pub fn serve(responses: Vec<Value>) -> Result<(String, thread::JoinHandle<Result
                 ensure!(!id.is_empty(), "missing job ID");
                 data = data.replace("$PREVIOUS_JOB", id);
             }
+            let retry = response["_retry_after"].as_str().unwrap_or("0");
+            ensure!(!retry.contains(['\r', '\n']), "unexpected header");
             write!(
                 client,
-                "HTTP/1.1 {status} Test\r\nRetry-After: 0\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 {status} Test\r\nRetry-After: {retry}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 data.len(),
                 data
             )?;

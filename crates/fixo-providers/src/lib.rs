@@ -1,36 +1,19 @@
 //! Normalized messages and provider framing. Never retry an ambiguous tool call.
 mod images;
+mod retry;
 use anyhow::{Context, Result, bail, ensure};
 use fixo_core::{Event, Message, Publish, Reply, ToolCall, Usage};
 use futures_util::StreamExt;
 pub use images::Attachment;
+use retry::check_cooldown;
 use serde_json::{Value, json};
 use std::sync::{
-    Arc, LazyLock, Mutex,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Instant;
 use std::{collections::BTreeMap, time::Duration};
 use tokio_util::sync::CancellationToken;
-static COOLDOWNS: LazyLock<Mutex<BTreeMap<String, Instant>>> = LazyLock::new(Default::default);
-fn check_cooldown(url: &str) -> Result<()> {
-    let now = Instant::now();
-    let mut map = COOLDOWNS.lock().unwrap_or_else(|e| e.into_inner());
-    map.retain(|_, deadline| *deadline > now);
-    if let Some(deadline) = map.get(url) {
-        bail!(
-            "Provider in cooldown for {}",
-            fixo_core::duration(deadline.duration_since(now).as_millis() as u64)
-        )
-    }
-    Ok(())
-}
-fn cooldown(url: &str, seconds: u64) {
-    let until = Instant::now() + Duration::from_secs(seconds.clamp(1, 86400));
-    let mut map = COOLDOWNS.lock().unwrap_or_else(|e| e.into_inner());
-    let deadline = map.entry(url.into()).or_insert(until);
-    *deadline = (*deadline).max(until);
-}
 pub const REGISTRY: &[(&str, &str)] = &[
     ("openai", "https://api.openai.com/v1"),
     ("anthropic", "https://api.anthropic.com/v1"),
@@ -432,6 +415,7 @@ impl Provider {
         emit: &Publish<'_>,
     ) -> Result<Reply> {
         let work = async {
+            let started = Instant::now();
             check_cooldown(&self.url).map_err(|e| Temporary {
                 reason: e.to_string(),
                 retries: 0,
@@ -447,22 +431,10 @@ impl Provider {
                     .send()
                     .await;
                 let delay = match &r {
-                    Ok(resp)
-                        if matches!(resp.status().as_u16(), 408 | 429 | 500 | 502 | 503 | 504) =>
-                    {
-                        let retry = resp.headers().get(reqwest::header::RETRY_AFTER);
-                        if let Some(header) = retry {
-                            header
-                                .to_str()
-                                .ok()
-                                .and_then(|v| v.parse::<u64>().ok())
-                                .filter(|v| *v <= 30)
-                                .map(Duration::from_secs)
-                        } else {
-                            Some(Duration::from_millis(250 << retries))
-                        }
+                    Ok(resp) if retry::transient(resp.status().as_u16()) => {
+                        retry::wait(retries, retry::after(resp))
                     }
-                    Err(e) if e.is_connect() => Some(Duration::from_millis(250 << retries)),
+                    Err(e) if e.is_connect() => retry::wait(retries, None),
                     _ => None,
                 };
                 if retries < 2
@@ -477,6 +449,7 @@ impl Provider {
                     continue;
                 }
                 if r.as_ref().is_err_and(|e| e.is_connect()) {
+                    retry::failed(&self.url, 0, None);
                     return Err(Temporary {
                         reason: "provider connection failed".into(),
                         retries,
@@ -485,17 +458,9 @@ impl Provider {
                 }
                 break r.context("provider request failed")?;
             };
-            if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                let seconds = response
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(30);
-                cooldown(&self.url, seconds);
-            }
             let status = response.status().as_u16();
-            if matches!(status, 408 | 429 | 500 | 502 | 503 | 504) {
+            if retry::transient(status) {
+                retry::failed(&self.url, status, retry::after(&response));
                 return Err(Temporary {
                     reason: format!("provider returned HTTP {status}"),
                     retries,
@@ -604,6 +569,7 @@ impl Provider {
             }
             reply.usage.requests = 1;
             reply.usage.retries = retries.into();
+            retry::succeeded(&self.url, started);
             Ok(reply)
         };
         tokio::select! {biased;_=cancel.cancelled()=>bail!("cancelled"),result=work=>result}
@@ -941,8 +907,8 @@ mod usage_tests {
 fn cooldown_is_endpoint_scoped() {
     let name = "https://provider.invalid/route";
     assert!(check_cooldown(name).is_ok());
-    cooldown(name, 134);
-    cooldown(name, 1);
+    retry::failed(name, 429, Some(Duration::from_secs(134)));
+    retry::failed(name, 429, Some(Duration::from_secs(1)));
     let text = check_cooldown(name)
         .err()
         .map(|e| e.to_string())

@@ -19,6 +19,7 @@ pub struct Grants {
     pub home: PathBuf,
     pub trusted: bool,
     pub mcp: Vec<String>,
+    pub workspace_servers: BTreeMap<String, Value>,
     pub hooks: Vec<String>,
     pub lsp: bool,
     pub urls: Vec<String>,
@@ -29,6 +30,13 @@ impl Grants {
         self.lsp || !self.mcp.is_empty() || !self.hooks.is_empty()
     }
     pub fn servers(&self, root: &Path) -> Result<BTreeMap<String, Value>> {
+        Ok(self
+            .server_sources(root)?
+            .into_iter()
+            .map(|(key, (_, value))| (key, value))
+            .collect())
+    }
+    pub fn server_sources(&self, root: &Path) -> Result<BTreeMap<String, (&'static str, Value)>> {
         fn load(path: &Path) -> Result<Value> {
             if !path.try_exists()? {
                 return Ok(Value::Null);
@@ -62,13 +70,55 @@ impl Grants {
                 }
             }
         }
-        super::merge_servers(
-            &global,
-            &project,
-            &load(&self.home.join("v2/mcp.json"))?,
-            self.trusted,
-        )
+        let profile = load(&self.home.join("v2/mcp.json"))?;
+        let mut sources = BTreeMap::new();
+        for (label, data) in [
+            ("global", &global),
+            ("project", &project),
+            ("profile", &profile),
+        ] {
+            for (name, entry) in super::merge_servers(data, &Value::Null, &Value::Null, false)? {
+                ensure!(name_ok(&name), "invalid MCP server name");
+                sources.insert(name, (label, entry));
+            }
+        }
+        for (name, entry) in &self.workspace_servers {
+            ensure!(name_ok(name), "invalid MCP server name");
+            sources.insert(name.clone(), ("workspace", entry.clone()));
+        }
+        Ok(sources)
     }
+}
+
+/// Validation is shared by /mcp test and actual dispatch. No process is
+/// started until the caller explicitly grants a server tool.
+pub fn stdio_config(name: &str, config: &Value) -> Result<(String, Vec<String>)> {
+    ensure!(name_ok(name) && name.len() <= 64, "invalid MCP server name");
+    ensure!(
+        config.get("type").is_none_or(|t| t == "stdio") && config.get("url").is_none(),
+        "only stdio MCP servers supported"
+    );
+    ensure!(
+        config
+            .get("env")
+            .is_none_or(|env| env.as_object().is_some_and(|m| m.is_empty())),
+        "server environment overrides are disabled"
+    );
+    let command = config["command"].as_str().context("missing MCP command")?;
+    let args: Vec<String> = config
+        .get("args")
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()?
+        .unwrap_or_default();
+    ensure!(
+        !command.trim().is_empty()
+            && !command.chars().any(char::is_control)
+            && args.len() <= 256
+            && args.iter().all(|s| !s.contains('\0'))
+            && config.to_string().len() <= 64 * 1024,
+        "invalid MCP command or arguments"
+    );
+    Ok((command.to_owned(), args))
 }
 
 #[derive(Default)]
@@ -126,23 +176,8 @@ impl Extensions {
         }
         for (server, names) in wanted {
             let config = configs.get(server).context("unknown MCP server")?;
-            ensure!(
-                config["type"].as_str().is_none_or(|t| t == "stdio"),
-                "only stdio MCP servers supported"
-            );
-            ensure!(
-                config
-                    .get("env")
-                    .is_none_or(|env| env.as_object().is_some_and(|m| m.is_empty())),
-                "server environment overrides are disabled"
-            );
-            let command = config["command"].as_str().context("missing MCP command")?;
-            let args: Vec<String> = config
-                .get("args")
-                .map(|v| serde_json::from_value(v.clone()))
-                .transpose()?
-                .unwrap_or_default();
-            let mut client = Rpc::new(policy.server(root, command, &args)?, false)?;
+            let (command, args) = stdio_config(server, config)?;
+            let mut client = Rpc::new(policy.server(root, &command, &args)?, false)?;
             let init=client.request("initialize",json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"fixo","version":env!("CARGO_PKG_VERSION")}})).await?;
             ensure!(
                 init["capabilities"]["tools"].is_object(),
@@ -226,9 +261,23 @@ impl Extensions {
             }
         }
     }
+    pub async fn query_language(
+        &self,
+        root: &Path,
+        policy: Policy,
+        call: &ToolCall,
+        cancel: &CancellationToken,
+        allowed: impl Fn(&Path) -> bool,
+    ) -> Result<String> {
+        ensure!(
+            self.grants.lsp && !policy.isolate,
+            "language server unavailable"
+        );
+        bounded(cancel, lsp(root, policy, call, allowed)).await
+    }
+
     pub async fn execute(
         &mut self,
-        root: &Path,
         policy: Policy,
         call: &ToolCall,
         cancel: &CancellationToken,
@@ -251,9 +300,6 @@ impl Extensions {
                 return Ok(result.to_string());
             }
             match call.name.as_str() {
-                "lsp_goto_definition" | "lsp_find_references" | "lsp_hover" if self.grants.lsp => {
-                    lsp(root, policy, call).await
-                }
                 "web_fetch" | "web_search" => super::net::execute(&self.grants, call).await,
                 _ => bail!("extension not granted"),
             }
@@ -261,19 +307,22 @@ impl Extensions {
         .await
     }
 }
-async fn lsp(root: &Path, policy: Policy, call: &ToolCall) -> Result<String> {
+async fn lsp(
+    root: &Path,
+    policy: Policy,
+    call: &ToolCall,
+    allowed: impl Fn(&Path) -> bool,
+) -> Result<String> {
     let args = &call.args;
     let ws = Workspace::new(root)?;
     let path = Path::new(args["path"].as_str().context("missing path")?);
+    ensure!(allowed(path), "language server path denied");
     let content = ws.inspect(path)?;
     let line = args["line"].as_u64().context("missing line")?;
     let character = args["character"].as_u64().context("missing character")?;
     ensure!(
-        content
-            .split('\n')
-            .nth(line as usize)
-            .is_some_and(|s| character <= s.trim_end_matches('\r').encode_utf16().count() as u64),
-        "position outside file"
+        super::locations::valid_position(&content, line, character),
+        "position outside file or invalid UTF-16 boundary"
     );
     let (mut client, uri, _) = open_document(&ws, policy, path, &content).await?;
     let mut params =
@@ -284,12 +333,13 @@ async fn lsp(root: &Path, policy: Policy, call: &ToolCall) -> Result<String> {
             params["context"] = json!({"includeDeclaration":true});
             "textDocument/references"
         }
-        _ => "textDocument/hover",
+        "lsp_hover" => "textDocument/hover",
+        _ => bail!("unsupported language query"),
     };
     let result = client.request(method, params).await?;
     let _ = client.request("shutdown", Value::Null).await;
     let _ = client.notify("exit", Value::Null).await;
-    Ok(result.to_string())
+    super::locations::present(&ws, method, &result, allowed)
 }
 async fn open_document(
     ws: &Workspace,
@@ -406,33 +456,17 @@ fn locations(ws: &Workspace, path: &Path, result: &Value) -> Vec<(PathBuf, u32)>
     let Ok(origin) = ws.resolve(path) else {
         return vec![];
     };
-    // A canonical Windows workspace can have a verbatim prefix that file:
-    // URLs do not preserve. Compare paths from the same URI representation.
-    let Ok(root) = reqwest::Url::from_directory_path(ws.root()).and_then(|u| u.to_file_path())
-    else {
-        return vec![];
-    };
     rows.iter()
         .take(128)
         .filter_map(|loc| {
-            let uri = reqwest::Url::parse(loc["uri"].as_str()?).ok()?;
-            if uri.scheme() != "file"
-                || uri.host_str().is_some()
-                || uri.query().is_some()
-                || uri.fragment().is_some()
-            {
-                return None;
-            }
-            let file = uri.to_file_path().ok()?;
-            let relative = file.strip_prefix(&root).ok()?;
-            let resolved = ws.resolve(relative).ok()?;
-            if resolved == origin || !resolved.is_file() {
+            let relative = super::locations::relative(ws, &loc["uri"])?;
+            if ws.resolve(&relative).ok()? == origin {
                 return None;
             }
             let line = u32::try_from(loc["range"]["start"]["line"].as_u64()?)
                 .ok()?
                 .checked_add(1)?;
-            Some((relative.to_owned(), line))
+            Some((relative, line))
         })
         .take(12)
         .collect()

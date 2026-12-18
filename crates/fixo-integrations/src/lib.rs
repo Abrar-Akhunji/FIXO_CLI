@@ -1,43 +1,16 @@
 //! Discover installed extensions without importing or executing untrusted project code.
 mod external;
 pub mod hooks;
+mod locations;
 mod net;
 mod rpc;
 use anyhow::{Result, ensure};
-pub use external::{Diagnostics, Extensions, Grants, pre_save};
+pub use external::{Diagnostics, Extensions, Grants, pre_save, stdio_config};
 use serde_json::Value;
-use std::{collections::BTreeMap, fs, path::Path};
+use std::collections::BTreeMap;
 
-pub fn skills(home: &Path, cwd: &Path, trusted: bool) -> Result<BTreeMap<String, String>> {
-    let mut roots = vec![home.join("skills")];
-    if trusted {
-        roots.push(cwd.join(".fixocli/skills"))
-    }
-    let mut list = BTreeMap::new();
-    for root in roots {
-        if !root.is_dir() || root.is_symlink() {
-            continue;
-        }
-        if root.starts_with(cwd) && !root.canonicalize()?.starts_with(cwd.canonicalize()?) {
-            continue;
-        }
-        for entry in fs::read_dir(root)?.take(512) {
-            let dir = entry?;
-            let path = dir.path().join("SKILL.md");
-            if dir.file_type()?.is_dir()
-                && path.is_file()
-                && !path.is_symlink()
-                && path.metadata()?.len() <= 128 * 1024
-            {
-                list.insert(
-                    dir.file_name().to_string_lossy().into_owned(),
-                    fs::read_to_string(path)?,
-                );
-            }
-        }
-    }
-    Ok(list)
-}
+mod skills;
+pub use skills::{Skill, skills};
 pub fn merge_servers(
     global: &Value,
     project: &Value,
