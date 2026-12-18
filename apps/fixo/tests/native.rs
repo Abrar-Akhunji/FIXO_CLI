@@ -563,13 +563,18 @@ fn child_cannot_recurse_or_escalate_read_only() -> Result<()> {
     }
     Ok(())
 }
-#[test]
-fn bounded_repair_rechecks_and_preserves_first_failure() -> Result<()> {
-    let check = if cfg!(windows) {
-        "findstr /x good note"
+fn check_repaired_note() -> &'static str {
+    // findstr /x expects CRLF and rejects a matching LF-only line. Compare
+    // the full file text with only line endings removed on Windows.
+    if cfg!(windows) {
+        r#"powershell.exe -NoProfile -NonInteractive -Command "if ((Get-Content -Raw -LiteralPath note).TrimEnd([char]13,[char]10) -ceq 'good') { exit 0 } else { exit 1 }""#
     } else {
         "grep -qx good note"
-    };
+    }
+}
+#[test]
+fn bounded_repair_rechecks_and_preserves_first_failure() -> Result<()> {
+    let check = check_repaired_note();
     for fixed in [true, false] {
         let t = tempfile::tempdir()?;
         let root = t.path();
@@ -3222,11 +3227,7 @@ fn inline_repairs_require_grants_and_rerun_real_checks() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     fs::write(root.join("note"), "bad\n")?;
-    let check = if cfg!(windows) {
-        "findstr /x good note"
-    } else {
-        "grep -qx good note"
-    };
+    let check = check_repaired_note();
     let mut cmd = cli(root);
     cmd.args(["--check", check]);
     let failed = conversation(cmd, "/test\n/fix-tests\n/exit\n")?;
@@ -3378,11 +3379,7 @@ fn profile_diagnostics_exclude_prompt_details_and_respect_opt_out() -> Result<()
 fn single_invocation_repair_preserves_first_failure_and_does_not_run_on_green() -> Result<()> {
     let t = tempfile::tempdir()?;
     let root = t.path();
-    let check = if cfg!(windows) {
-        "findstr /x good note"
-    } else {
-        "grep -qx good note"
-    };
+    let check = check_repaired_note();
     fs::write(root.join("note"), "bad\n")?;
     let before = run(cli(root).args(["--check", check, "/test"]), 1)?;
     assert_eq!(before["result"]["verification"], "failed");

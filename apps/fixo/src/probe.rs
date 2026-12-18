@@ -140,7 +140,8 @@ pub(super) async fn sandbox() -> Result<Value> {
             && !output.cancelled
             && !output.timed_out;
         let boundary = policy.run(&root, outside.as_ref(), timeout, &cancel).await;
-        let sibling_protected = boundary.exit_code.is_some_and(|n| n != 0)
+        let sibling_protected = read_ok
+            && boundary.exit_code.is_some_and(|n| n != 0)
             && boundary.error.is_none()
             && !boundary.timed_out
             && !boundary.cancelled
@@ -162,12 +163,12 @@ pub(super) async fn sandbox() -> Result<Value> {
             None
         } else if !control {
             Some("unsandboxed loopback control failed")
+        } else if !read_ok {
+            Some("isolated fixture read failed")
         } else if connected.is_none() {
             Some("could not confirm isolated connection result")
         } else if connected != Some(requested) {
             Some("unexpected network access")
-        } else if !read_ok {
-            Some("isolated fixture read failed")
         } else if !sibling_protected {
             Some("could not confirm protection of the sibling fixture")
         } else if output.cancelled || output.timed_out || output.error.is_some() {
@@ -175,7 +176,13 @@ pub(super) async fn sandbox() -> Result<Value> {
         } else {
             Some("unexpected workspace write behavior")
         };
-        rows.push(json!({"profile":profile,"ok":ok,"read":read_ok,"write":wrote,"sibling_protected":sibling_protected,"published":published,"reason":failure,
+        // Surface startup errors from the fixed read fixture, never the user's
+        // shell commands or the contents of their checkout.
+        let diagnostic = (!read_ok).then(|| {
+            let error = input.error.as_deref().unwrap_or(&input.output);
+            display_text(error).chars().take(400).collect::<String>()
+        });
+        rows.push(json!({"diagnostic":diagnostic,"profile":profile,"ok":ok,"read":read_ok,"write":wrote,"sibling_protected":sibling_protected,"published":published,"reason":failure,
   "network_requested":requested,"network_connected":connected}));
     }
     Ok(

@@ -583,7 +583,8 @@ impl Client<'_> {
             read_limits: self.settings.read_limits,
             cancel,
         };
-        fixo_agent::run(request, &provider, &self.store, emit).await
+        // Keep the agent state machine out of the command and interactive futures.
+        Box::pin(fixo_agent::run(request, &provider, &self.store, emit)).await
     }
     fn undo(&self, id: &str, last: bool) -> Result<Vec<std::path::PathBuf>> {
         let _lock = WorkspaceLock::acquire(self.home, self.root, Access::Exclusive)?;
@@ -1429,7 +1430,7 @@ fn main() -> ExitCode {
         .build();
     match runtime
         .map_err(anyhow::Error::from)
-        .and_then(|rt| rt.block_on(start(&args)))
+        .and_then(|rt| rt.block_on(Box::pin(start(&args))))
     {
         Ok(code) => ExitCode::from(code),
         Err(e) => ExitCode::from(args.output(&RunResult::new(

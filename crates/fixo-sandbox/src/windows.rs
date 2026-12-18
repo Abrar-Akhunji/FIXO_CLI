@@ -96,7 +96,7 @@ impl Container {
         let status = std::process::Command::new(command)
             .arg(folder)
             .arg("/grant")
-            .arg(format!("*{sid}:(OI)(CI)({access})"))
+            .arg(format!("*{sid}:(OI)(CI){access}"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -269,7 +269,8 @@ fn spawn(
             cwd.as_ptr(),
             &startup.StartupInfo,
             &mut process,
-        ))?;
+        ))
+        .context("launching Windows process")?;
         drop(OwnedHandle::from_raw_handle(process.hThread));
         Ok(OwnedHandle::from_raw_handle(process.hProcess))
     }
@@ -290,7 +291,7 @@ fn execute(
     let snapshot = if policy.isolate {
         let dir = tempfile::Builder::new().prefix("fixo-sandbox-").tempdir()?;
         fixo_workspace::snapshot_with_limit(root, dir.path(), policy.workspace_bytes)?;
-        let profile = Container::new()?;
+        let profile = Container::new().context("creating AppContainer profile")?;
         profile.grant(dir.path(), policy.profile == Profile::Devbox)?;
         Some((dir, profile))
     } else {
@@ -387,7 +388,7 @@ pub(super) async fn run(
     match tokio::task::spawn_blocking(move || {
         let start = Instant::now();
         if let Err(e) = execute(policy, &root, limit, &token, output, &mut result) {
-            result.error = Some(e.to_string())
+            result.error = Some(format!("{e:#}"))
         }
         result.duration_ms = start.elapsed().as_millis() as u64;
         result

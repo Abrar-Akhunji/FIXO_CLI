@@ -248,8 +248,9 @@ impl Policy {
             capture.clone(),
         )
         .await;
+        let [stdout, stderr] = capture.streams(false);
         ensure!(
-            capture.streams(false).iter().all(|s| !s.truncated),
+            !stdout.truncated && !stderr.truncated,
             "{program} output exceeded the host limit"
         );
         ensure!(
@@ -258,7 +259,9 @@ impl Policy {
             result.error.unwrap_or_default(),
             result.output
         );
-        Ok(result.output)
+        // Git writes warnings and progress to stderr even on successful commands.
+        // Keep those out of machine-readable path, branch and remote lists.
+        Ok(stdout.text.trim_end_matches(['\n', '\r']).to_owned())
     }
     pub async fn run(
         self,
@@ -365,7 +368,7 @@ async fn capture<R: AsyncRead + Unpin>(stream: Option<R>, output: &Output, stder
         return String::new();
     };
     let mut result = Vec::new();
-    let mut buf = [0u8; 4096];
+    let mut buf = vec![0u8; 4096];
     while let Ok(n) = stream.read(&mut buf).await {
         if n == 0 {
             break;

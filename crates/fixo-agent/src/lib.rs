@@ -526,7 +526,7 @@ pub async fn run(
     let mut git = req.git.clone();
     let mut repository = None;
     if mode == AgentMode::Build {
-        repository = git.check_start(&req).await?;
+        repository = Box::pin(git.check_start(&req)).await?;
         if tools.ws.platform() {
             ensure!(
                 req.commands.is_empty() && !req.grants.launches_process(),
@@ -911,7 +911,7 @@ pub async fn run(
                     "create_branch" | "commit_changes" | "push_branch" | "create_pull_request" => {
                         ensure!(!jobs.pending_edits(),"collect all editing workers before Git operations");
                         ensure!(failed_tools.is_empty(),"resolve failed tools before Git operations");
-                        let result = git.execute(&req, repository.as_mut().context("Git unavailable")?, &tools.ws, &call, emit).await?;
+                        let result = Box::pin(git.execute(&req, repository.as_mut().context("Git unavailable")?, &tools.ws, &call, emit)).await?;
                         state_changed = true;
                         Ok(result)
                     }

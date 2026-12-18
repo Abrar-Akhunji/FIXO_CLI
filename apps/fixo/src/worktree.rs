@@ -88,7 +88,11 @@ impl Repository<'_> {
             .parent()
             .context("no parent directory")?
             .join(format!("{repo}.fixo-{folder}"));
-        let target = path.to_str().context("checkout path must be UTF-8")?;
+        // Git for Windows rejects the verbatim prefix produced by canonicalize.
+        // Keep canonical paths for validation and pass the verified sibling
+        // relative to the repository root as a single argv element.
+        let target = format!("../{repo}.fixo-{folder}");
+        let target = target.as_str();
         let reference = format!("refs/heads/{branch}");
         match action {
             "create" => {

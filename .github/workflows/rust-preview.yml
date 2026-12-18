@@ -37,7 +37,25 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y bubblewrap
           fi
-      - run: cargo test --locked --workspace
+          # Exercise the actual namespace operations as the unprivileged runner.
+          # On Noble, allow only the distro's bwrap binary to create namespaces
+          # when the host policy otherwise prevents the sandbox from starting.
+          check_bwrap() {
+            /usr/bin/bwrap --die-with-parent --unshare-pid --unshare-net \
+              --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp -- /bin/true
+          }
+          if ! check_bwrap; then
+            test "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1
+            sudo /usr/sbin/apparmor_parser --add <<'PROFILE'
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile fixo-ci-bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+            check_bwrap
+          fi
+      - run: cargo test --locked --workspace --no-fail-fast
       - run: cargo run --locked -p xtask -- parity
       - run: cargo build --release --locked -p fixo
       - name: Measure startup
