@@ -1026,6 +1026,43 @@ impl Client<'_> {
         Ok(0)
     }
 }
+fn select_sandbox(args: &Args, settings: &Settings, available: bool) -> Result<Policy> {
+    let mode = args.sandbox_mode.as_deref();
+    let named = mode.filter(|m| matches!(*m, "strict" | "devbox" | "read-only"));
+    ensure!(
+        named.is_none()
+            || args
+                .sandbox_profile
+                .as_deref()
+                .is_none_or(|p| Some(p) == named),
+        "conflicting sandbox profiles"
+    );
+    let profile = match named.or(args.sandbox_profile.as_deref()) {
+        Some("strict") => Profile::Strict,
+        Some("read-only") => Profile::ReadOnly,
+        Some("devbox") => Profile::Devbox,
+        _ => settings.profile,
+    };
+    let profile = match (settings.os_sandbox, settings.profile, profile) {
+        (true, Profile::Strict, _) => Profile::Strict,
+        (true, Profile::ReadOnly, Profile::Devbox) => Profile::ReadOnly,
+        _ => profile,
+    };
+    let policy = Policy {
+        isolate: settings.os_sandbox
+            || mode == Some("os-sandbox")
+            || named.is_some()
+            || args.sandbox_profile.is_some(),
+        profile,
+    };
+    ensure!(
+        !policy.isolate || available,
+        "requested OS sandbox unavailable"
+    );
+
+    Ok(policy)
+}
+
 async fn start(args: &Args) -> Result<u8> {
     ensure!(
         args.words.is_empty() || args.task.is_empty(),
@@ -1168,38 +1205,7 @@ async fn start(args: &Args) -> Result<u8> {
         rules.check("run_command", cmd)?;
         rules.check("run_command_async", cmd)?;
     }
-    let mode = args.sandbox_mode.as_deref();
-    let named = mode.filter(|m| matches!(*m, "strict" | "devbox" | "read-only"));
-    ensure!(
-        named.is_none()
-            || args
-                .sandbox_profile
-                .as_deref()
-                .is_none_or(|p| Some(p) == named),
-        "conflicting sandbox profiles"
-    );
-    let profile = match named.or(args.sandbox_profile.as_deref()) {
-        Some("strict") => Profile::Strict,
-        Some("read-only") => Profile::ReadOnly,
-        Some("devbox") => Profile::Devbox,
-        _ => settings.profile,
-    };
-    let profile = match (settings.os_sandbox, settings.profile, profile) {
-        (true, Profile::Strict, _) => Profile::Strict,
-        (true, Profile::ReadOnly, Profile::Devbox) => Profile::ReadOnly,
-        _ => profile,
-    };
-    let policy = Policy {
-        isolate: settings.os_sandbox
-            || mode == Some("os-sandbox")
-            || named.is_some()
-            || args.sandbox_profile.is_some(),
-        profile,
-    };
-    ensure!(
-        !policy.isolate || fixo_sandbox::backend().is_some(),
-        "requested OS sandbox unavailable"
-    );
+    let policy = select_sandbox(args, &settings, fixo_sandbox::backend().is_some())?;
     let token = CancellationToken::new();
     let sig = token.clone();
     tokio::spawn(async move {
@@ -1418,5 +1424,54 @@ async fn task_locks_retry_transient_contention_and_stop_on_cancellation() -> Res
     });
     assert!(blocked.is_err_and(|e| e.to_string().contains("cancelled")));
     assert!(task_lock(root, root, Access::Shared, &token).await.is_err());
+    Ok(())
+}
+
+#[test]
+fn sandbox_profile_overrides_preserve_minimum_restrictions_and_fail_without_a_backend() -> Result<()>
+{
+    let defaults = Settings::default();
+    let guard = Args::try_parse_from(["fixo", "--sandbox-mode", "guard"])?;
+    assert!(!select_sandbox(&guard, &defaults, false)?.isolate);
+    for (name, profile) in [
+        ("strict", Profile::Strict),
+        ("devbox", Profile::Devbox),
+        ("read-only", Profile::ReadOnly),
+    ] {
+        for flag in ["--sandbox-mode", "--sandbox-profile"] {
+            let args = Args::try_parse_from(["fixo", flag, name])?;
+            assert!(select_sandbox(&args, &defaults, false).is_err());
+            let result = select_sandbox(&args, &defaults, true)?;
+            assert!(result.isolate);
+            assert_eq!(result.profile, profile);
+            for minimum in [Profile::Strict, Profile::ReadOnly, Profile::Devbox] {
+                let settings = Settings {
+                    profile: minimum,
+                    os_sandbox: true,
+                    ..Settings::default()
+                };
+                let selected = select_sandbox(&args, &settings, true)?;
+                assert!(selected.isolate);
+                let expected = if [minimum, profile].contains(&Profile::Strict) {
+                    Profile::Strict
+                } else if [minimum, profile].contains(&Profile::ReadOnly) {
+                    Profile::ReadOnly
+                } else {
+                    Profile::Devbox
+                };
+                assert_eq!(selected.profile, expected);
+                assert!(select_sandbox(&guard, &settings, false).is_err());
+                assert_eq!(select_sandbox(&guard, &settings, true)?.profile, minimum);
+            }
+        }
+    }
+    let args = Args::try_parse_from([
+        "fixo",
+        "--sandbox-mode",
+        "strict",
+        "--sandbox-profile",
+        "devbox",
+    ])?;
+    assert!(select_sandbox(&args, &defaults, true).is_err());
     Ok(())
 }

@@ -128,7 +128,13 @@ fn audit_cases(key: &str, row: &Value) -> Result<usize> {
     let Some(path) = key.strip_prefix("test:") else {
         return Ok(0);
     };
-    if path != "src/__tests__/runtime.test.ts" && row.get("cases").is_none() {
+    if !matches!(
+        path,
+        "src/__tests__/runtime.test.ts"
+            | "src/__tests__/os-sandbox.test.ts"
+            | "src/__tests__/sandbox-profiles.test.ts"
+    ) && row.get("cases").is_none()
+    {
         return Ok(0);
     }
     let cases = row["cases"]

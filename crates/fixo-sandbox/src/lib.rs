@@ -481,6 +481,57 @@ mod tests {
         assert!(!dir.path().join("marker").exists());
         Ok(())
     }
+    // Use the same local endpoint for positive and negative controls. A missing
+    // client, failed process launch, or unusable backend must never pass as denial.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn unix_network_profiles_control_actual_loopback_connections() -> Result<()> {
+        if backend().is_none() {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        listener.set_nonblocking(true)?;
+        let port = listener.local_addr()?.port();
+        #[cfg(target_os = "macos")]
+        let script = format!("/usr/bin/nc -z -w 2 127.0.0.1 {port}");
+        #[cfg(target_os = "linux")]
+        let script = format!("/bin/bash -c 'exec 3<>/dev/tcp/127.0.0.1/{port}'");
+        for profile in [Profile::ReadOnly, Profile::Strict, Profile::Devbox] {
+            let result = Policy {
+                isolate: true,
+                profile,
+            }
+            .run(
+                &root,
+                &script,
+                Duration::from_secs(6),
+                &CancellationToken::new(),
+            )
+            .await;
+            ensure!(
+                result.exit_code.is_some()
+                    && result.error.is_none()
+                    && !result.timed_out
+                    && !result.cancelled,
+                "{profile:?}: {result:?}"
+            );
+            let connected = match listener.accept() {
+                Ok(_) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
+                Err(e) => return Err(e.into()),
+            };
+            assert_eq!(
+                connected,
+                profile != Profile::Strict,
+                "{profile:?}: {result:?}"
+            );
+            assert_eq!(result.passed(), connected, "{profile:?}: {result:?}");
+        }
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn linux_isolation_does_not_fall_back_to_host_shell() -> Result<()> {

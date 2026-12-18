@@ -38,7 +38,7 @@ jobs:
         run: |
           binary=target/release/fixo-rs
           if [[ "$RUNNER_OS" = "Windows" ]]; then binary="$binary.exe"; fi
-          "$binary" doctor sandbox --json
+          "$binary" doctor sandbox --json | tee target/sandbox.json
           cargo run --locked -p xtask -- startup "$binary"
       - name: Package and verify unsigned host preview
         run: cargo run --locked --offline -p xtask -- package-preview
@@ -49,3 +49,9 @@ jobs:
           name: fixo-rs-preview-${{ matrix.runner }}
           if-no-files-found: error
           path: target/preview/
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('target/sandbox.json') != ''
+        with:
+          name: sandbox-${{ matrix.runner }}
+          if-no-files-found: error
+          path: target/sandbox.json

@@ -405,9 +405,67 @@ pub(super) async fn run(
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn cancelling_a_job_stops_the_nested_command_before_it_can_write() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path();
+        // A second cmd.exe waits for a local signal. Bound the loop even if the
+        // child escapes the job. No external address or user data is involved.
+        std::fs::write(
+            path.join("fixture.cmd"),
+            concat!(
+                "@echo off\r\necho ready>ready.txt\r\n",
+                "for /L %%i in (1,1,5) do (\r\n",
+                "  if exist release.txt (echo leaked>late.txt & exit /b 0)\r\n",
+                "  %SystemRoot%\\System32\\ping.exe -n 2 127.0.0.1 >nul\r\n",
+                ")\r\n"
+            ),
+        )?;
+        let cancel = CancellationToken::new();
+        let signal = async {
+            for _ in 0..200 {
+                if path.join("ready.txt").is_file() {
+                    cancel.cancel();
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            false
+        };
+        let (result, started) = tokio::join!(
+            Policy::default().run(
+                path,
+                "cmd.exe /D /C fixture.cmd",
+                Duration::from_secs(10),
+                &cancel
+            ),
+            signal
+        );
+        ensure!(
+            started && result.error.is_none() && result.cancelled && !result.timed_out,
+            "{result:?}"
+        );
+        std::fs::write(path.join("release.txt"), "")?;
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        ensure!(
+            result.duration_ms < 4500 && !path.join("late.txt").exists(),
+            "child outlived job: {result:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn windows_isolation_enforces_profile_and_never_changes_original() -> Result<()> {
         let root = tempfile::tempdir()?;
         std::fs::write(root.path().join("source.txt"), "fixture")?;
+        let outside = tempfile::tempdir()?;
+        let sibling = outside.path().join("sibling.txt");
+        std::fs::write(&sibling, "unchanged")?;
+        let target = sibling.to_str().context("non-Unicode fixture path")?;
+        ensure!(
+            !target.contains(['"', '%', '!', '\n', '\r']),
+            "unsupported fixture path"
+        );
+        let script = format!(r#"echo changed > "{target}""#);
         for profile in [Profile::Devbox, Profile::Strict, Profile::ReadOnly] {
             let p = Policy {
                 isolate: true,
@@ -436,6 +494,17 @@ mod tests {
                 "{write:?}"
             );
             assert!(!root.path().join("output.txt").exists());
+            let denied = p
+                .run(root.path(), &script, Duration::from_secs(30), &token)
+                .await;
+            ensure!(
+                denied.error.is_none()
+                    && denied.exit_code.is_some_and(|n| n != 0)
+                    && !denied.timed_out
+                    && !denied.cancelled,
+                "{denied:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&sibling)?, "unchanged");
         }
         Ok(())
     }

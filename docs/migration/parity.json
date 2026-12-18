@@ -999,7 +999,25 @@
     "owner": "parity",
     "state": "partial",
     "test": "apps/fixo/tests/native.rs",
-    "case": "explicit_sandbox_probe_measures_all_profiles_without_touching_the_checkout"
+    "case": "explicit_sandbox_probe_measures_all_profiles_without_touching_the_checkout",
+    "cases": {
+      "probeSandbox — returns a result shape regardless of platform": {
+        "test": "apps/fixo/tests/native.rs",
+        "case": "explicit_sandbox_probe_measures_all_profiles_without_touching_the_checkout"
+      },
+      "runSandboxed — throws SandboxUnavailableError on unsupported platforms": {
+        "test": "apps/fixo/src/main.rs",
+        "case": "sandbox_profile_overrides_preserve_minimum_restrictions_and_fail_without_a_backend"
+      },
+      "runSandboxed — allows writes inside the workspace root": {
+        "test": "apps/fixo/tests/native.rs",
+        "case": "explicit_sandbox_probe_measures_all_profiles_without_touching_the_checkout"
+      },
+      "runSandboxed — blocks writes outside the workspace (defeats command-parser bypass)": {
+        "test": "apps/fixo/tests/native.rs",
+        "case": "explicit_sandbox_probe_measures_all_profiles_without_touching_the_checkout"
+      }
+    }
   },
   "test:src/__tests__/parser-wasm-present.test.ts": {
     "owner": "parity",
@@ -1195,7 +1213,29 @@
     "owner": "parity",
     "state": "partial",
     "test": "apps/fixo/tests/native.rs",
-    "case": "explicit_sandbox_probe_measures_all_profiles_without_touching_the_checkout"
+    "case": "explicit_sandbox_probe_measures_all_profiles_without_touching_the_checkout",
+    "cases": {
+      "SANDBOX_PROFILES contains strict, devbox, and read-only specifications": {
+        "test": "apps/fixo/tests/native.rs",
+        "case": "explicit_sandbox_probe_measures_all_profiles_without_touching_the_checkout"
+      },
+      "resolveSandboxProfile configures devbox profile with write access and network": {
+        "test": "crates/fixo-sandbox/src/lib.rs",
+        "case": "unix_network_profiles_control_actual_loopback_connections"
+      },
+      "resolveSandboxProfile configures strict profile with read-only root and no network": {
+        "test": "crates/fixo-sandbox/src/lib.rs",
+        "case": "unix_network_profiles_control_actual_loopback_connections"
+      },
+      "resolveSandboxProfile configures read-only profile with read-only root and network enabled": {
+        "test": "crates/fixo-sandbox/src/lib.rs",
+        "case": "unix_network_profiles_control_actual_loopback_connections"
+      },
+      "resolveSandboxProfile respects overrides": {
+        "test": "apps/fixo/src/main.rs",
+        "case": "sandbox_profile_overrides_preserve_minimum_restrictions_and_fail_without_a_backend"
+      }
+    }
   },
   "test:src/__tests__/self-protection.test.ts": {
     "owner": "parity",
