@@ -47,6 +47,26 @@ pub fn project_brief(
     rules: &Rules,
     limits: fixo_core::ReadLimits,
 ) -> Result<Overview> {
+    inspect(root, rules, limits, false)
+}
+
+/// Only supply a sample for a single conventional entry point with a matching
+/// manifest. Other projects need normal inspection. Never read the README here.
+pub fn language_sample(
+    root: &Path,
+    rules: &Rules,
+    limits: fixo_core::ReadLimits,
+) -> Result<Option<String>> {
+    let sample = inspect(root, rules, limits, true)?;
+    Ok((!sample.text.is_empty()).then_some(sample.text))
+}
+
+fn inspect(
+    root: &Path,
+    rules: &Rules,
+    limits: fixo_core::ReadLimits,
+    language_only: bool,
+) -> Result<Overview> {
     rules.check("list_dir", ".")?;
     let mut tools = Tools::new(root, AgentMode::Explore, vec![])?;
     tools.rules = rules.clone();
@@ -125,6 +145,42 @@ pub fn project_brief(
             found.insert(name.to_owned());
         }
     }
+    if language_only {
+        let manifests: Vec<_> = ROOT_FILES
+            .iter()
+            .copied()
+            .filter(|p| {
+                found.contains(*p)
+                    && matches!(
+                        *p,
+                        "Cargo.toml"
+                            | "pyproject.toml"
+                            | "go.mod"
+                            | "package.json"
+                            | "deno.json"
+                            | "pom.xml"
+                            | "build.gradle"
+                            | "Gemfile"
+                            | "composer.json"
+                            | "CMakeLists.txt"
+                    )
+            })
+            .collect();
+        let entry = candidates.first().map(String::as_str).unwrap_or_default();
+        let extension = Path::new(entry).extension().and_then(|v| v.to_str());
+        if candidates.len() != 1
+            || !matches!(
+                (manifests.as_slice(), extension),
+                (["Cargo.toml"], Some("rs"))
+                    | (["pyproject.toml"], Some("py"))
+                    | (["go.mod"], Some("go"))
+                    | (["package.json"], Some("ts" | "js"))
+            )
+        {
+            return Ok(Overview::default());
+        }
+        found.retain(|name| manifests.contains(&name.as_str()));
+    }
     let mut lines = vec![];
     let mut summary = false;
     let mut source = false;
@@ -201,6 +257,9 @@ pub fn project_brief(
             break;
         }
     }
+    if language_only && !source {
+        return Ok(Overview::default());
+    }
     if !found.is_empty() {
         lines.push(format!(
             "Selected project paths · names only\n{}",
@@ -238,6 +297,7 @@ mod tests {
                 && brief.text.contains("apps/cli/src/main.rs")
                 && !brief.text.contains("legacy entry")
         );
+        assert!(language_sample(root, &Rules::default(), Default::default())?.is_none());
         assert!(text.contains("Demo") && text.contains("Cargo.toml") && text.len() < 1200);
         assert!(
             !text.contains("badge")

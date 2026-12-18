@@ -4240,6 +4240,37 @@ fn project_overview_can_answer_with_a_single_small_request() -> Result<()> {
 }
 
 #[test]
+fn project_language_uses_a_single_scoped_sample() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::create_dir(root.join("src"))?;
+    fs::write(root.join("README.md"), "Unrelated documentation")?;
+    fs::write(root.join("Cargo.toml"), "[package]")?;
+    fs::write(root.join("src/main.rs"), "fn main(){compare_prices()}")?;
+    let mut answer = message("The entry point in src/main.rs is Rust.");
+    answer["_tools"] = json!([]);
+    answer["_required_text"] = json!("compare_prices");
+    answer["_exclude_text"] = json!("Unrelated documentation");
+    let result = agent(
+        root,
+        vec![answer],
+        &["What language is the demo written in?"],
+        0,
+    )?;
+    assert_eq!(result["result"]["usage"]["requests"], 1);
+    fs::write(root.join("package.json"), "{}")?;
+    let mut inspect = message("Mixed project.");
+    inspect["_exclude_text"] = json!("compare_prices");
+    agent(
+        root,
+        vec![inspect],
+        &["What language is the demo written in?"],
+        0,
+    )?;
+    Ok(())
+}
+
+#[test]
 fn explicit_length_stop_resumes_only_valid_text() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let stop = json!({"choices":[{"delta":{"content":"Rice costs "},"finish_reason":"length"}],"x_groq":{"usage":{"prompt_tokens":12,"completion_tokens":3}}});
