@@ -33,7 +33,7 @@ fn parse(path: PathBuf, project: bool) -> Option<(String, Skill)> {
     let raw = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n");
     let (name, description, body) = if let Some(rest) = raw.strip_prefix("---\n") {
         let (header, body) = rest.split_once("\n---\n")?;
-        let data: serde_json::Value = serde_yaml_ng::from_str(header).ok()?;
+        let data: serde_json::Value = yaml_serde::from_str(header).ok()?;
         let name = data["name"].as_str()?.trim().to_string();
         let description = data["description"]
             .as_str()

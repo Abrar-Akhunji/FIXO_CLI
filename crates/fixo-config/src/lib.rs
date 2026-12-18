@@ -79,7 +79,7 @@ pub fn legacy_plugins(cwd: &Path) -> Result<Vec<(String, bool)>> {
             info.is_file() && info.len() <= 1024 * 1024,
             "invalid project plugin manifest"
         );
-        let entries: Declarations = serde_yaml_ng::from_slice(&fs::read(file)?)
+        let entries: Declarations = yaml_serde::from_slice(&fs::read(file)?)
             .map_err(|_| anyhow::anyhow!("invalid project plugin manifest"))?;
         ensure!(
             entries.plugins.len() <= 256 && entries.trusted_plugins.len() <= 256,
@@ -202,12 +202,13 @@ impl Settings {
                     continue;
                 }
                 ensure!(
-                    file.canonicalize()?.starts_with(cwd.canonicalize()?)
+                    file.symlink_metadata()?.is_file()
+                        && file.canonicalize()?.starts_with(cwd.canonicalize()?)
                         && file.metadata()?.len() <= 1024 * 1024,
                     "invalid project settings path or size"
                 );
-                let project: Project = serde_yaml_ng::from_slice(&fs::read(file)?)
-                    .context("invalid project settings")?;
+                let project: Project =
+                    yaml_serde::from_slice(&fs::read(file)?).context("invalid project settings")?;
                 if project.model.is_some() {
                     config.model = project.model
                 }
@@ -378,6 +379,36 @@ mod tests {
             r#"{"tool_calls":{"softLimit":0}}"#,
         )?;
         assert!(load().is_err());
+        Ok(())
+    }
+    #[test]
+    fn yaml_project_check_preserves_quoted_shell_text_and_rejects_ambiguous_definitions()
+    -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let config = root.join(".freellmapi.yaml");
+        fs::write(&config, "checkCommand: 'echo a: b # literal'\n")?;
+        assert_eq!(
+            Settings::load(root, root, true)?.checks,
+            ["echo a: b # literal"]
+        );
+        for invalid in [
+            "checkCommand: one\ncheckCommand: two\n",
+            "checkCommand: [one, two]\n",
+            "checkCommand: one\n---\ncheckCommand: two\n",
+        ] {
+            fs::write(&config, invalid)?;
+            assert!(Settings::load(root, root, true).is_err(), "{invalid}");
+            assert!(Settings::load(root, root, false)?.checks.is_empty());
+        }
+        #[cfg(unix)]
+        {
+            let linked = root.join("checks.yaml");
+            fs::rename(&config, &linked)?;
+            fs::write(&linked, "checkCommand: hidden")?;
+            std::os::unix::fs::symlink(&linked, &config)?;
+            assert!(Settings::load(root, root, true).is_err());
+        }
         Ok(())
     }
     #[test]

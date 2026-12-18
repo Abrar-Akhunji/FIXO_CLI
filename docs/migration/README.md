@@ -37,6 +37,7 @@ Use the full executable path if it is outside PATH. Supply the actual revision r
 - Use `--allow-edit` for each exact relative filename you authorize for the invocation. A rename needs both paths. In full-screen BUILD, an edit without a grant opens a review with Deny selected. You can approve once or allow the same operation on the displayed paths for this task. Use Page Up and Page Down for the bounded preview. Scheduled tasks, workers, pipelines and inline mode cannot prompt. Executing a saved plan still requires explicit file grants. Use `--syntax-check block` to reject parser errors before writing. The default warns. `--yes` does not expand access.
 - `--command-timeout-secs N` sets the deadline for each approved shell command, check or Git operation. It defaults to 120 seconds and accepts 1 through 86400. A longer deadline does not let background jobs survive task shutdown.
 - `--workspace-limit-mb N` sets a per-scan and per-copy limit for verification, worker workspaces and Windows sandbox copies. It defaults to 256 decimal MB and accepts 1 through 4096. File hashing and copying use a 64 KiB buffer. Larger limits can consume significant disk space with parallel workers. A partial scan can never produce passing evidence.
+- Trusted YAML project settings must be ordinary files. Duplicate `checkCommand` entries and multiple YAML documents are rejected.
 - `--check` authorizes a shell command that runs with the current user's permissions by default. Use only commands and repositories you trust. `--trust-project` also enables project-supplied checks. Do not authorize changes to the programs or test scripts that you are relying on for verification.
 - `doctor sandbox --json` starts fixed read and write checks for all three profiles in a temporary fixture. Each profile must also fail to modify a sibling file. CI saves this host report alongside the preview artifacts. A missing backend or unexpected result produces exit status 1. `network_requested` describes the selected configuration. The probe does not test network isolation. The macOS and Linux test suites make a local TCP connection under read-only and devbox and verify that strict mode blocks the same connection. Plain `doctor` only reports the backend candidate.
 - `--sandbox-profile strict` requests OS isolation for check processes. On macOS and Linux this uses platform executables. On Windows, shell processes start in a kill-on-close Job Object. Isolation adds a unique AppContainer with no network capability and a temporary copy of the fingerprinted files. Devbox can modify that copy. Shell writes there are discarded. Strict and read-only request read and execute access. Projects that depend on hidden configuration, ignored build inputs or the original checkout path can behave differently. Setup errors fail the command. This backend still needs real Windows acceptance testing. The preview has no comprehensive isolation guarantee.
@@ -160,6 +161,7 @@ cargo fmt --all -- --check
 cargo check --workspace --all-targets --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+cargo audit --deny warnings --file Cargo.lock
 cargo run --locked -p xtask -- parity
 cargo run --locked -p xtask -- startup target/release/fixo-rs
 cargo run --locked -p xtask -- package-preview
@@ -167,6 +169,8 @@ cargo run --locked -p xtask -- verify-preview
 cargo run --locked -p xtask -- archive-preview
 cargo run --locked -p xtask -- release-gate
 ```
+
+The audit job installs the same CLI with `cargo install cargo-audit --version 0.23.0 --locked --no-default-features`. It refreshes the public advisory database and checks the complete lockfile, including target-specific dependencies. The audit requires network access.
 
 After the release build, `package-preview` produces an unsigned host directory under `target/preview` with an executable, notices, a dependency list and SHA-256 checksums. The staged documentation includes the compatibility inventory and frozen tool and provider schemas. `archive-preview` needs the host `tar` utility. It checks the staged binary against the release build, creates a `.tar.gz` under `target/artifacts`, extracts it in a temporary directory, verifies the file list and checksums, and starts the extracted executable to confirm its version. An adjacent SHA-256 file covers the archive. Checksums detect corruption. They do not establish publisher identity.
 
@@ -183,4 +187,4 @@ Native tests use the installed Git and a temporary repository for local review. 
 1. Close the remaining permission, crash recovery, credential migration, sandbox and native process control gaps. Run the Windows AppContainer and Job Object tests on both native architectures and exercise Linux namespace isolation.
 2. Complete the remaining behavior gaps. These include background work between interactive prompts, broader stream recovery tests, full terminal workflows and migration of existing extensions. Reconcile all prior suites with native negative controls.
 3. Finish terminal command parity, dialogs, history management, inline accessibility and interactive acceptance. Compare full runs with the frozen reference including negative controls and real-provider tests.
-4. Run the dependency audits, cross-platform benchmarks and independent accuracy evaluation. Validate packaging, signatures, installers and rollback before switching npm aliases or retiring TypeScript. No publication or deployment is performed by the preview workflow.
+4. Repeat the dependency audit for the release lockfile. Run cross-platform benchmarks and an independent accuracy evaluation. Validate packaging, signatures, installers and rollback before switching npm aliases or retiring TypeScript. No publication or deployment is performed by the preview workflow.

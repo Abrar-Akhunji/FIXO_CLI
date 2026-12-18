@@ -17,7 +17,7 @@ fixo-core.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-serde_yaml_ng.workspace = true
+yaml_serde.workspace = true
 dirs.workspace = true
 
 [dev-dependencies]

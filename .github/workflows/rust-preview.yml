@@ -10,6 +10,13 @@ permissions:
   contents: read
 
 jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo install cargo-audit --version 0.23.0 --locked --no-default-features
+      - run: cargo audit --deny warnings --file Cargo.lock
+
   rust:
     strategy:
       fail-fast: false

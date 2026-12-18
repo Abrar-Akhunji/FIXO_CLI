@@ -52,7 +52,7 @@ impl Grants {
             if path.extension().is_some_and(|s| s == "json") {
                 Ok(serde_json::from_slice(&bytes)?)
             } else {
-                Ok(serde_yaml_ng::from_slice(&bytes)?)
+                Ok(yaml_serde::from_slice(&bytes)?)
             }
         }
         let global = if std::env::var_os("FIXO_HOME").is_none()

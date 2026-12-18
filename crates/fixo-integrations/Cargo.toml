@@ -13,9 +13,9 @@ workspace = true
 path = "src/lib.rs"
 
 [dependencies]
-scraper = { version = "0.24", default-features = false }
+scraper = { version = "0.29", default-features = false }
 fixo-workspace.workspace = true
-serde_yaml_ng.workspace = true
+yaml_serde.workspace = true
 dirs.workspace = true
 reqwest.workspace = true
 futures-util.workspace = true
