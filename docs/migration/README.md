@@ -53,7 +53,13 @@ Use the full executable path if it is outside PATH. Supply the actual revision r
 ### Open the interactive terminal
 
 - Run `fixo-rs -i` to request the full-screen UI explicitly. Add a quoted task to open it as an editable draft. Even a draft like `/exit` waits for Enter. A task without `-i` runs once.
-- With an empty prompt, press F1 or type `/` and Enter to search commands. Use the arrow keys and Enter to insert a command, add any arguments and press Enter to run it. Tab completes commands and `@` paths. Alt+Enter inserts a newline.
+- Ctrl+P, F1 and `/commands` open the command palette. Type a name or description to filter. Enter opens a picker or inserts a command for review. Esc closes the current menu. Ctrl+U clears a search.
+- Type `/` for inline suggestions. Use ↑ and ↓ to select and Tab to insert. Enter after moving through suggestions inserts the selected item. A second Enter submits it. Ctrl+R searches prompt history. Ctrl+C clears an active draft and exits at an empty prompt. Ctrl+D or Ctrl+Q exits.
+- Alt+Enter inserts a newline. The arrow keys move within multiline drafts. Ctrl+Left and Ctrl+Right move by word when your terminal forwards them. Start typing a follow-up during tool activity to keep a draft. Review it after the turn finishes.
+- Type `@` followed by a project path. Tab or a click selects a file. Up to 16 selected files can be attached to one message. Removing the token detaches the file. Typing or pasting a path without accepting a completion does not attach its contents. Normal workspace restrictions and context limits still apply. Scout skips file attachments. Content already sent can remain in conversation history.
+- Ctrl+B opens session details. At 100 columns or wider the panel docks on the right. Ctrl+F searches visible transcript text and Ctrl+G opens keyboard help. Ctrl+X followed by M, L, N, B or T opens models, opens sessions, starts a session, toggles the sidebar or changes contrast.
+- `/settings` saves appearance preferences in your FIXO profile. Use `--no-color`, `--no-mouse` and `--reduced-motion` for individual launches. Nonempty `NO_COLOR` disables color. When mouse capture is off, use your terminal's normal selection and copy controls.
+- `fixo-rs --accessible` or `FIXO_UI=accessible` starts line mode without mouse capture or screen redraws. Use `/help` to list commands. Line mode requires explicit edit permissions. Full-screen pickers and interactive edit review are unavailable in this mode.
 - F6 or `/setup` opens guided setup. Select a provider, choose how to authenticate, then enter a model ID or request the provider's catalog. Network discovery requires an explicit choice. Saving a key in the masked field writes it to the OS credential store immediately, even if you cancel a later step. Saving the provider and model as defaults is a separate choice on the last screen. A provider switch starts a new conversation. Endpoint, generic API key and routing overrides can prevent switching.
 - F5 or `/model list` requests the selected provider's model list. The current model appears first if available. Type to filter and press Enter to use a model for this session. On a temporary discovery failure FIXO can show a labeled catalog cached for less than 24 hours. Use `/model ID` to set a model manually.
 - F2 or `/providers use` opens the provider picker. Enter a model ID after the provider name. Applying the change starts a new conversation. For persistent defaults use `fixo-rs setup` in your shell. Use `fixo-rs provider login ID` for credentials. Keep keys out of chat.
@@ -62,13 +68,37 @@ Use the full executable path if it is outside PATH. Supply the actual revision r
 - Review edits with PgUp and PgDn, `[` and `]` for individual hunks, and Home or End to jump to the first or last page. Confirm with Enter. Deny is selected initially. Esc rejects the edit. Use `/diff` to inspect visible tracked changes.
 
 <details>
-<summary>See a terminal example with a local test provider</summary>
+<summary>See terminal captures from a session with a local test provider</summary>
+
+![Search commands by name or description](terminal-palette.png)
 
 ![Reviewing two proposed changes before granting permission](terminal-review.png)
 
 ![Tool events and formatted reply after the local checks passed](terminal-conversation.png)
 
 </details>
+
+### Terminal command aliases
+
+| Shortcut | FIXO operation |
+| --- | --- |
+| `/agents` | `/mode` |
+| `/models`, `/m` | `/model` |
+| `/auth`, `/connect`, `/login` | `/setup` |
+| `/home` | `/clear` |
+| `/title` | `/rename` |
+| `/fork` | `/snapshot` |
+| `/tasks` | `/jobs` |
+| `/dashboard` | `/sidebar` |
+| `/config` | `/settings` |
+| `/t` | `/theme` |
+| `/keybinds` | `/shortcuts` |
+| `/status` | `/doctor` |
+| `/mcps` | `/mcp` |
+| `/mem` | `/memory` |
+| `/quit` | `/exit` |
+
+### Line mode and project access
 
 - Use `--inline`, `FIXO_UI=inline` or `FIXO_UI=readline` for a scrolling prompt. Redirected input or output selects inline mode automatically. The `-i` flag overrides the environment preference and requires a terminal on both stdin and stdout. It cannot be combined with `--inline`, `--json`, `--jsonl`, `--diagnose` or `--task`.
 

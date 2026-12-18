@@ -23,6 +23,9 @@ impl Drop for Process {
 fn receive(master: &mut File, expected: &str) -> Result<String> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut seen = vec![];
+    // Ratatui can skip unchanged spaces with cursor movements. Decode the
+    // rendered cells as well as checking the raw alternate-screen controls.
+    let mut parser = vt100::Parser::new(26, 100, 0);
     while Instant::now() < deadline {
         let mut p = [PollFd::new(master, PollFlags::IN)];
         if poll(
@@ -41,8 +44,11 @@ fn receive(master: &mut File, expected: &str) -> Result<String> {
             break;
         }
         seen.extend_from_slice(&buf[..n]);
-        if String::from_utf8_lossy(&seen).contains(expected) {
-            return Ok(String::from_utf8_lossy(&seen).into_owned());
+        parser.process(&buf[..n]);
+        let rendered = parser.screen().contents();
+        let raw = String::from_utf8_lossy(&seen);
+        if raw.contains(expected) || rendered.contains(expected) {
+            return Ok(format!("{raw}\n{rendered}"));
         }
     }
     bail!(
@@ -289,6 +295,90 @@ fn isolated_terminal(
                 .spawn()?,
         ),
     ))
+}
+
+#[test]
+fn palette_search_sidebar_and_keyboard_navigation_keep_the_draft() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut master, mut child) = isolated_terminal(tmp.path(), &[], None)?;
+    receive(&mut master, "Commands")?;
+    master.write_all(b"unfinished-prompt\x10")?;
+    receive(&mut master, "Switch model")?;
+    master.write_all(b"\x1b")?;
+    receive(&mut master, "unfinished-prompt")?;
+    master.write_all(b"\x1b[Z")?;
+    receive(&mut master, "PLAN")?;
+    master.write_all(b"\x15\x18b")?;
+    receive(&mut master, "SESSION")?;
+    // Closing the panel can leave the footer unchanged. Synchronize
+    // with the subsequent command result instead of the footer.
+    master.write_all(b"\x02/index\r")?;
+    receive(&mut master, "reparsed")?;
+    master.write_all(b"\x06")?;
+    receive(&mut master, "Find in conversation")?;
+    master.write_all(b"reparsed\r")?;
+    receive(&mut master, "Alt+Enter")?;
+    master.write_all(b"/settings\r")?;
+    receive(&mut master, "Reduced motion")?;
+    master.write_all(b"reduced\r\x1b")?;
+    receive(&mut master, "Alt+Enter")?;
+    master.write_all(b"\x11")?;
+    receive(&mut master, "\x1b[?1049l")?;
+    ensure!(child.0.wait()?.success());
+    let db = fixo_storage::Store::open(&tmp.path().join(".state"))?;
+    ensure!(db.preference("terminal-appearance")?[2] == true);
+    Ok(())
+}
+
+#[test]
+fn only_explicit_file_completion_attaches_content_for_one_turn() -> Result<()> {
+    use common::{message, serve};
+    let tmp = tempfile::tempdir()?;
+    std::fs::write(
+        tmp.path().join("example.rs"),
+        "fn visible_to_local_fixture() {}",
+    )?;
+    let mut one = message("attached-successfully");
+    one["_required_text"] = serde_json::json!("visible_to_local_fixture");
+    let mut two = message("cleared-successfully");
+    two["_exclude_text"] = serde_json::json!("visible_to_local_fixture");
+    let (url, server) = serve(vec![one, two])?;
+    let (mut master, mut child) = isolated_terminal(
+        tmp.path(),
+        &["--provider", "openai", "--model", "test"],
+        Some(&url),
+    )?;
+    receive(&mut master, "Alt+Enter")?;
+    master.write_all(b"Review @ex")?;
+    receive(&mut master, "example.rs")?;
+    master.write_all(b"\t")?;
+    receive(&mut master, "detach")?;
+    master.write_all(b"\r")?;
+    receive(&mut master, "attached-successfully")?;
+    master.write_all(b"/new\r")?;
+    receive(&mut master, "██████")?;
+    master.write_all(b"\x1b[200~Review @example.rs\x1b[201~\r")?;
+    receive(&mut master, "cleared-successfully")?;
+    master.write_all(b"/exit\r")?;
+    receive(&mut master, "\x1b[?1049l")?;
+    ensure!(child.0.wait()?.success());
+    server
+        .join()
+        .map_err(|_| anyhow::anyhow!("fixture failed"))??;
+    Ok(())
+}
+
+#[test]
+fn accessible_mode_uses_plain_lines_on_a_terminal() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut master, mut child) = isolated_terminal(tmp.path(), &["--accessible"], None)?;
+    let start = receive(&mut master, "/help")?;
+    ensure!(!start.contains('\x1b'));
+    master.write_all(b"/index\r/exit\r")?;
+    let report = receive(&mut master, "reparsed")?;
+    ensure!(!report.contains('\x1b'));
+    ensure!(child.0.wait()?.success());
+    Ok(())
 }
 
 #[test]

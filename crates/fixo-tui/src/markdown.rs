@@ -77,7 +77,7 @@ fn paragraph(row: &str, width: usize) -> Line<'_> {
     if row.starts_with("incomplete:") || row.starts_with("FAIL ") {
         return Line::styled(row, Style::default().fg(Color::LightRed));
     }
-    if row == "done" || row.starts_with("PASS ") {
+    if row == "done" || row.starts_with("done   ·") || row.starts_with("PASS ") {
         return Line::styled(row, Style::default().fg(Color::LightGreen));
     }
     if let Some((digits, rest)) = row.split_once(". ")
@@ -399,9 +399,9 @@ pub(super) enum Role {
 
 pub(super) fn turn(role: Role, text: &str, width: usize) -> Vec<Line<'static>> {
     let (name, color) = match role {
-        Role::User => ("You", Color::LightBlue),
-        Role::Assistant => ("FIXO", Color::LightCyan),
-        Role::Activity => ("Activity", Color::LightYellow),
+        Role::User => ("You", super::home::INK),
+        Role::Assistant => ("FIXO", super::home::MINT),
+        Role::Activity => ("Activity", super::home::SUB),
         Role::Diff => {
             let patch = super::diff::Patch::new(text, width);
             if patch.hunks.is_empty() {
@@ -419,10 +419,17 @@ pub(super) fn turn(role: Role, text: &str, width: usize) -> Vec<Line<'static>> {
         Role::Local => return layout(text, width),
     };
     let accent = Style::default().fg(color);
-    let mut rows = vec![Line::from(vec![
-        Span::styled("╭─ ", accent),
-        Span::styled(name, accent.add_modifier(Modifier::BOLD)),
-    ])];
+    let user = role == Role::User;
+    let mut rows = vec![
+        Line::default(),
+        Line::from(vec![
+            Span::styled(
+                if user { "┃ " } else { "  " },
+                Style::default().fg(super::home::MINT),
+            ),
+            Span::styled(name, accent.add_modifier(Modifier::BOLD)),
+        ]),
+    ];
     let inner = width.saturating_sub(2).max(1);
     let body = if role == Role::Assistant {
         layout(text, inner)
@@ -437,8 +444,10 @@ pub(super) fn turn(role: Role, text: &str, width: usize) -> Vec<Line<'static>> {
             line.spans.insert(
                 0,
                 Span::styled(
-                    "│ ",
-                    accent.remove_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                    if user { "┃ " } else { "  " },
+                    Style::default()
+                        .fg(super::home::MINT)
+                        .remove_modifier(Modifier::BOLD | Modifier::UNDERLINED),
                 ),
             );
         }
@@ -449,17 +458,23 @@ pub(super) fn turn(role: Role, text: &str, width: usize) -> Vec<Line<'static>> {
                 .map(|s| s.content.as_ref())
                 .unwrap_or_default();
             let color = if status.starts_with('✓') {
-                Color::LightGreen
+                super::home::MINT
             } else if status.starts_with('✗') {
                 Color::LightRed
             } else {
-                Color::LightYellow
+                super::home::SUB
             };
             line.style = Style::default().fg(color);
         }
         rows.push(line);
     }
-    rows.push(Line::styled("╰─", accent));
+    if user {
+        for line in rows.iter_mut().skip(1) {
+            let space = width.saturating_sub(line.width());
+            line.spans.push(Span::raw(" ".repeat(space)));
+            line.style = line.style.bg(super::home::PANEL);
+        }
+    }
     rows
 }
 
@@ -473,6 +488,14 @@ pub(super) struct Transcript {
 impl Transcript {
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+    pub fn subject(&self) -> Option<String> {
+        self.entries
+            .iter()
+            .find(|(r, s)| *r == Role::User && !s.trim_start().starts_with('/'))
+            .map(|(_, s)| {
+                super::header::clip(&s.split_whitespace().collect::<Vec<_>>().join(" "), 64)
+            })
     }
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -566,7 +589,10 @@ mod tests {
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>();
-        assert!(rows.iter().any(|s| s == "│ **literal**") && rows.iter().any(|s| s == "╭─ You"));
+        assert!(
+            rows.iter().any(|s| s.trim_end() == "┃ **literal**")
+                && rows.iter().any(|s| s.trim_end() == "┃ You")
+        );
     }
 
     #[test]

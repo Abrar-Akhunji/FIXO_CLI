@@ -80,12 +80,19 @@ Press **F6** or enter `/setup` to choose a provider, configure access and select
 
 | With an empty prompt | Command | Action |
 | --- | --- | --- |
-| F1 | `/` then Enter | Search commands |
+| Ctrl+P or F1 | `/commands` | Search commands by name or description |
+| Ctrl+F | `/search` | Jump to a message in the current transcript |
+| Ctrl+B | `/sidebar` | Show session context and files touched |
+| Ctrl+G | `/shortcuts` | Open the keyboard guide |
 | F2 | `/providers use` | Switch provider and enter a model ID |
 | F3 | `/sessions` | Resume a conversation |
 | F4 | `/mode` | Choose Build, Plan, Explore or Scout |
 | F5 | `/model list` | Fetch and search available models |
 | F6 | `/setup` | Open guided setup |
+
+Type `/` to see commands in place. Use ↑ and ↓ to move through matches, then Tab to insert. Type `@` and select a file with Tab to include its contents in your next message. FIXO checks file permissions before reading it. Remove the reference to detach the file.
+
+Use `/settings` for high contrast, reduced motion, monochrome output or terminal mouse selection. Run `fixo-rs --accessible` for plain, scrolling line mode.
 
 Use Shift+Tab to cycle Build, Plan and Explore. During an edit request, use `[` and `]` to jump between changes. Esc denies the edit. The [terminal guide](docs/migration/README.md#open-the-interactive-terminal) covers credential storage and keyboard controls.
 

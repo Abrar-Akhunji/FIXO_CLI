@@ -21,6 +21,10 @@ impl Scroll {
         let end = rows - self.offset;
         end.saturating_sub(body.height as usize)..end
     }
+    pub fn jump(&mut self, index: usize) {
+        self.offset = self.max.saturating_sub(index);
+        self.last = None;
+    }
     pub fn page(&mut self, up: bool) {
         self.move_by(up, usize::from(self.body.height.saturating_sub(1).max(1)));
     }

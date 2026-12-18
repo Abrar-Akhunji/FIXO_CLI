@@ -94,7 +94,7 @@ impl Screen {
                     Paragraph::new(" Input hidden    Enter save    Esc cancel"),
                     help,
                 );
-                super::contrast(f, self.inverted);
+                super::finish(f, self.inverted, self.ui.mono);
             })?;
             if editor.handle(event::read()?)? {
                 return Ok(());

@@ -5,10 +5,10 @@ use ratatui::{
     text::{Line, Span},
 };
 pub struct Header {
-    mode: String,
-    provider: String,
-    model: String,
-    percent: Option<usize>,
+    pub(super) mode: String,
+    pub(super) provider: String,
+    pub(super) model: String,
+    pub(super) percent: Option<usize>,
 }
 impl Header {
     pub fn new(
@@ -48,17 +48,12 @@ impl Header {
     }
     pub(super) fn line(&self, width: usize) -> Line<'static> {
         let bold = Style::default().add_modifier(Modifier::BOLD);
-        let name = match self.provider.as_str() {
-            "openai" | "groq" | "mistral" => Color::LightGreen,
-            "anthropic" | "cerebras" => Color::LightYellow,
-            "google" | "github" => Color::LightBlue,
-            _ => Color::LightMagenta,
-        };
+        let name = home::SUB;
         let badge = match self.mode.as_str() {
-            "BUILD" => Color::LightGreen,
-            "EXPLORE" => Color::LightBlue,
-            "PLAN" => Color::LightYellow,
-            _ => Color::LightMagenta,
+            "PLAN" => Color::Rgb(239, 192, 118),
+            "EXPLORE" => Color::Rgb(155, 190, 251),
+            "SCOUT" => Color::Rgb(208, 163, 252),
+            _ => home::MINT,
         };
         let context = if width >= 50 {
             self.percent
@@ -71,13 +66,10 @@ impl Header {
         let mut spans = vec![];
         let mut left = space;
         for (label, style) in [
-            (" FIXO ", bold.fg(Color::LightCyan)),
-            (&format!(" {} ", self.mode), bold.fg(Color::Black).bg(badge)),
+            (" FIXO ", bold.fg(home::INK)),
+            (&format!(" {} ", self.mode), bold.fg(badge)),
             (&format!("  {}", self.provider), bold.fg(name)),
-            (
-                &format!("  {}", self.model),
-                Style::default().fg(Color::LightBlue),
-            ),
+            (&format!("  {}", self.model), Style::default().fg(home::INK)),
         ] {
             if left == 0 {
                 break;
@@ -90,7 +82,7 @@ impl Header {
             let color = if self.percent.is_some_and(|n| n >= 90) {
                 Color::LightYellow
             } else {
-                Color::Cyan
+                home::SUB
             };
             spans.push(Span::raw(" ".repeat(left)));
             spans.push(Span::styled(context, Style::default().fg(color)));
@@ -98,7 +90,7 @@ impl Header {
         Line::from(spans)
     }
 }
-fn clip(value: &str, limit: usize) -> String {
+pub(super) fn clip(value: &str, limit: usize) -> String {
     if value.width() <= limit {
         return value.into();
     }

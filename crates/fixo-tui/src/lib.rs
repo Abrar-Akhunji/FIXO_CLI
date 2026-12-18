@@ -7,6 +7,7 @@ mod diff;
 use markdown::Role;
 mod header;
 mod home;
+mod palette;
 pub use header::Header;
 mod markdown;
 mod scroll;
@@ -60,6 +61,7 @@ pub enum Input {
 #[derive(Default)]
 struct Editor {
     pasted: bool,
+    files: Vec<String>,
     value: String,
     at: usize,
 }
@@ -79,6 +81,51 @@ impl Editor {
             .graphemes(true)
             .next()
             .map_or(0, str::len);
+    }
+    fn vertical(&mut self, up: bool) {
+        let current = self.value[..self.at].rfind('\n').map_or(0, |i| i + 1);
+        let column = self.value[current..self.at].width();
+        let target = if up {
+            if current == 0 {
+                return;
+            }
+            self.value[..current - 1].rfind('\n').map_or(0, |i| i + 1)
+        } else {
+            let Some(i) = self.value[self.at..].find('\n') else {
+                return;
+            };
+            self.at + i + 1
+        };
+        let mut remaining = column;
+        self.at = target;
+        for g in self.value[target..].graphemes(true) {
+            if g == "\n" || g.width() > remaining {
+                break;
+            }
+            self.at += g.len();
+            remaining -= g.width();
+        }
+    }
+    fn word(&mut self, left: bool) {
+        if left {
+            let mut started = false;
+            for g in self.value[..self.at].graphemes(true).rev() {
+                if started && g.trim().is_empty() {
+                    break;
+                }
+                self.at -= g.len();
+                started |= !g.trim().is_empty();
+            }
+        } else {
+            let mut started = false;
+            for g in self.value[self.at..].graphemes(true) {
+                if started && g.trim().is_empty() {
+                    break;
+                }
+                self.at += g.len();
+                started |= !g.trim().is_empty();
+            }
+        }
     }
     fn backspace(&mut self) {
         let end = self.at;
@@ -121,6 +168,7 @@ impl Editor {
     }
     fn set(&mut self, text: String) {
         self.pasted = false;
+        self.files.clear();
         self.at = text.len();
         self.value = text;
     }
@@ -131,6 +179,19 @@ impl Editor {
 }
 // Recolor the complete frame after rendering, including dialogs and
 // markdown spans that override widget styles.
+fn finish(frame: &mut ratatui::Frame<'_>, inverted: bool, mono: bool) {
+    contrast(frame, inverted);
+    if mono {
+        for cell in &mut frame.buffer_mut().content {
+            if cell.bg == home::MINT || cell.fg == home::BASE {
+                cell.modifier.insert(ratatui::style::Modifier::REVERSED);
+            }
+            cell.fg = Color::Reset;
+            cell.bg = Color::Reset;
+            cell.modifier.remove(ratatui::style::Modifier::DIM);
+        }
+    }
+}
 fn contrast(frame: &mut ratatui::Frame<'_>, inverted: bool) {
     if !inverted {
         return;
@@ -168,8 +229,11 @@ fn screen_areas(area: ratatui::layout::Rect) -> [ratatui::layout::Rect; 4] {
     ]
 }
 fn composer_view(editor: &Editor, width: usize, height: usize) -> String {
+    composer_layout(editor, width, height).0
+}
+fn composer_layout(editor: &Editor, width: usize, height: usize) -> (String, (u16, u16)) {
     if height == 0 || width == 0 {
-        return String::new();
+        return (String::new(), (0, 0));
     }
     let line = editor.display();
     let rows = wrap(&line, width);
@@ -184,12 +248,21 @@ fn composer_view(editor: &Editor, width: usize, height: usize) -> String {
         })
         .unwrap_or_default();
     let start = (cursor + 1).saturating_sub(height);
-    rows[start..(start + height).min(rows.len())].join("\n")
+    let col = rows
+        .get(cursor)
+        .and_then(|row| row.get(..marker.saturating_sub(row.as_ptr() as usize)))
+        .map_or(0, UnicodeWidthStr::width);
+    (
+        rows[start..(start + height).min(rows.len())].join("\n"),
+        (col as u16, (cursor - start) as u16),
+    )
 }
 pub struct Screen {
     prompts: Option<tokio::sync::mpsc::Receiver<fixo_core::LocalPrompt>>,
     terminal: Option<Terminal<CrosstermBackend<Stdout>>>,
     _guard: Option<Guard>,
+    ui: home::Ui,
+    turn_files: Vec<String>,
     workspace: String,
     transcript: markdown::Transcript,
     input: Editor,
@@ -207,6 +280,8 @@ impl Screen {
             prompts: None,
             terminal: None,
             _guard: None,
+            ui: home::Ui::default(),
+            turn_files: vec![],
             workspace: String::new(),
             transcript: Default::default(),
             input: Editor::default(),
@@ -309,6 +384,10 @@ impl Screen {
     pub fn restore_draft(&mut self, input: &str) {
         self.prefill(input.to_owned());
         self.input.pasted = true;
+        self.input.files = std::mem::take(&mut self.turn_files);
+    }
+    pub fn take_turn_files(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.turn_files)
     }
     pub fn prefill(&mut self, input: String) {
         self.input.set(completion::paste_text(&input));
@@ -316,6 +395,8 @@ impl Screen {
     pub fn clear(&mut self) {
         self.clear_pastes();
         self.transcript.clear();
+        self.ui.changes.clear();
+        self.ui.summary.clear();
         self.scroll.reset();
     }
     pub fn push(&mut self, text: &str) {
@@ -326,6 +407,47 @@ impl Screen {
     }
     pub fn assistant(&mut self, text: &str) {
         self.append(Role::Assistant, text);
+    }
+    pub fn report(&mut self, result: &fixo_core::RunResult) {
+        let status = fixo_telemetry::display_text(&result.status_line());
+        if self.terminal.is_none() {
+            self.push(&status);
+            return;
+        }
+        self.ui.changes = result
+            .modified
+            .iter()
+            .take(3)
+            .map(|p| fixo_telemetry::display_text(&p.to_string_lossy()))
+            .collect();
+        let mut details = vec![];
+        if !result.modified.is_empty() {
+            let count = result.modified.len();
+            details.push(format!(
+                "{count} {} touched",
+                if count == 1 { "file" } else { "files" }
+            ));
+        }
+        if !result.rolled_back.is_empty() {
+            details.push(format!("{} rolled back", result.rolled_back.len()));
+        }
+        if !result.checks.is_empty() {
+            details.push(format!(
+                "{}/{} checks passed",
+                result.checks.iter().filter(|c| c.passed()).count(),
+                result.checks.len()
+            ));
+        }
+        self.ui.summary = if details.is_empty() {
+            status.clone()
+        } else {
+            details.join("  ·  ")
+        };
+        if details.is_empty() {
+            self.push(&status);
+        } else {
+            self.push(&format!("{status}   ·   {}", self.ui.summary));
+        }
     }
     pub fn patch(&mut self, text: &str) {
         self.append(Role::Diff, text);
@@ -342,160 +464,283 @@ impl Screen {
         self.transcript.push(role, safe);
         self.scroll.reset();
     }
+    pub fn configure(
+        &mut self,
+        light: bool,
+        mono: bool,
+        reduced: bool,
+        no_mouse: bool,
+    ) -> Result<()> {
+        self.inverted = light;
+        self.ui.mono = mono || std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+        self.ui.reduced = reduced;
+        if self.terminal.is_some() && self.ui.mouse_off != no_mouse {
+            if no_mouse {
+                execute!(io::stdout(), DisableMouseCapture)?;
+            } else {
+                execute!(io::stdout(), EnableMouseCapture)?;
+            }
+        }
+        self.ui.mouse_off = no_mouse;
+        Ok(())
+    }
+    pub fn appearance(&self) -> [bool; 4] {
+        [
+            self.inverted,
+            self.ui.mono,
+            self.ui.reduced,
+            self.ui.mouse_off,
+        ]
+    }
+    pub fn settings(&mut self) -> Result<()> {
+        loop {
+            let mut prefs = self.appearance();
+            let mut options = [
+                "High contrast",
+                "No color",
+                "Reduced motion",
+                "Native mouse selection",
+            ]
+            .into_iter()
+            .zip(prefs)
+            .map(|(label, enabled)| format!("{label:<30} {}", if enabled { "On" } else { "Off" }))
+            .collect::<Vec<_>>();
+            options.push("Done".into());
+            let Some(i) = self.choose("Settings   ·   Enter toggles", &options)? else {
+                break;
+            };
+            if i >= 4 {
+                break;
+            }
+            prefs[i] = !prefs[i];
+            self.configure(prefs[0], prefs[1], prefs[2], prefs[3])?;
+        }
+        Ok(())
+    }
+    pub fn sidebar(&mut self) -> Result<()> {
+        if self
+            .terminal
+            .as_ref()
+            .and_then(|t| t.size().ok())
+            .is_some_and(|s| s.width < 100)
+        {
+            let mut items = vec![
+                format!("Workspace   {}", self.workspace),
+                format!(
+                    "Session   {}",
+                    if self.ui.session.is_empty() {
+                        "New session"
+                    } else {
+                        &self.ui.session
+                    }
+                ),
+                format!(
+                    "{} pinned files   {} pastes",
+                    self.ui.pins.len(),
+                    self.pastes.len()
+                ),
+            ];
+            items.extend(self.ui.pins.clone());
+            self.choose("Session details", &items)?;
+        } else {
+            self.ui.sidebar = !self.ui.sidebar;
+        }
+        Ok(())
+    }
+    pub fn find_message(&mut self) -> Result<()> {
+        let Some(t) = self.terminal.as_ref() else {
+            return Ok(());
+        };
+        let width = t.size()?.width;
+        let width = width
+            .saturating_sub(if self.ui.sidebar && width >= 100 {
+                31
+            } else {
+                1
+            })
+            .clamp(1, 107);
+        let lines = self
+            .transcript
+            .lines(width.into())
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(i, l)| (i, l.to_string()))
+            .filter(|(_, s)| !s.trim().is_empty())
+            .collect::<Vec<_>>();
+        let labels = lines.iter().map(|(_, s)| s.clone()).collect::<Vec<_>>();
+        if let Some(i) = self.choose("Find in conversation", &labels)? {
+            self.scroll.jump(lines[i].0);
+        }
+        Ok(())
+    }
+    pub fn shortcuts(&mut self) -> Result<()> {
+        let list = [
+            "Ctrl+P or F1     Search commands",
+            "Ctrl+F           Find in conversation",
+            "Ctrl+B           Session details",
+            "Ctrl+R           Search history",
+            "Shift+Tab        Cycle modes",
+            "Ctrl+X then M    Switch model",
+            "Ctrl+X then L    Open sessions",
+            "Ctrl+X then N    New session",
+            "F2   Provider    F3   Sessions    F4   Mode",
+            "F5   Models      F6   Guided setup",
+            "/ or @           Complete commands or paths",
+            "↑ ↓   Tab        Select and insert",
+            "Alt+Enter        Insert a newline",
+            "Ctrl+A / E       Line start / end",
+            "Ctrl+W           Erase previous word",
+            "Ctrl+← / →       Move by word",
+            "↑ / ↓            Move between lines or recall history",
+            "PgUp / PgDn      Scroll transcript",
+            "Esc              Dismiss or cancel",
+            "Ctrl+C           Clear draft, quit if empty",
+            "Ctrl+D / Q       Quit",
+            "/settings        Appearance, motion and mouse",
+            "--accessible     Plain scrolling interface",
+        ]
+        .map(String::from);
+        self.choose("Keyboard shortcuts", &list)?;
+        Ok(())
+    }
     fn draw(
         &mut self,
         title: &Header,
         status: &str,
         progress: Option<&DashboardSnapshot>,
-        suggestions: Vec<String>,
     ) -> Result<()> {
         let Some(t) = self.terminal.as_mut() else {
             return Ok(());
         };
         t.draw(|f| {
-            let [head, body, footer, prompt] = screen_areas(f.area());
-            let accent = if self.inverted {
-                Style::default().bg(Color::White).fg(Color::Black)
-            } else {
-                Style::default().fg(Color::Cyan)
-            };
-            f.render_widget(Paragraph::new(title.line(head.width.into())), head);
-            let width = usize::from(body.width.saturating_sub(1).max(1));
-            let empty = self.transcript.is_empty();
-            let rows = self.transcript.lines(width);
-            let mut live = vec![];
-            if let Some(p) = progress {
-                if !p.recent.is_empty() {
-                    live.extend(markdown::turn(Role::Activity, &p.recent.join("\n"), width));
-                }
-                if !p.preview.is_empty() {
-                    live.extend(markdown::turn(Role::Assistant, &p.preview, width));
-                }
+            let mut area = f.area();
+            home::fill(f, area, home::BASE);
+            self.ui.clicks.clear();
+            self.ui.menu.hits.clear();
+            if self.ui.sidebar && area.width >= 100 {
+                area.width -= 30;
+                self.ui.sidebar(
+                    f,
+                    ratatui::layout::Rect::new(area.right(), area.y, 30, area.height),
+                    title,
+                    &self.workspace,
+                    self.pastes.len(),
+                );
             }
-            let total = rows.len() + live.len();
-            let range = self.scroll.viewport(body, total);
-            let start = range.start;
-            let visible = range
-                .filter_map(|i| {
-                    if i < rows.len() {
-                        rows.get(i)
-                    } else {
-                        live.get(i - rows.len())
-                    }
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            if empty && progress.is_none() {
-                let home_area = if suggestions.is_empty() || body.height < 3 {
-                    body
-                } else {
-                    ratatui::layout::Rect {
-                        height: body.height.saturating_sub(suggestions.len() as u16 + 2),
-                        ..body
-                    }
-                };
+            let start =
+                self.transcript.is_empty() && progress.is_none() && !self.workspace.is_empty();
+            if start {
+                let panel = home::home_panel(area);
                 let hint = if self.input.value.is_empty() {
                     title.home_hint()
                 } else {
                     ""
                 };
-                home::render(f, home_area, &self.workspace, hint);
-            } else {
-                f.render_widget(Paragraph::new(visible), body);
-            }
-            if total > body.height as usize && body.width > 1 {
-                use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
-                let mut rail = ScrollbarState::new(total.saturating_sub(body.height as usize) + 1)
-                    .position(start)
-                    .viewport_content_length(body.height as usize);
-                f.render_stateful_widget(
-                    Scrollbar::new(ScrollbarOrientation::VerticalRight),
-                    body,
-                    &mut rail,
-                )
-            }
-            if !suggestions.is_empty() && body.height >= 3 {
-                use ratatui::widgets::{Block, Clear};
-                let height = body.height.min(suggestions.len() as u16 + 2);
-                let panel =
-                    ratatui::layout::Rect::new(body.x, body.bottom() - height, body.width, height);
-                let block = Block::bordered()
-                    .border_style(accent)
-                    .title(format!(" {} ", suggestions[0]));
-                let rows = suggestions[1..]
-                    .iter()
-                    .map(|s| ratatui::text::Line::from(format!(" {s}")))
-                    .collect::<Vec<_>>();
-                f.render_widget(Clear, panel);
-                f.render_widget(Paragraph::new(rows).block(block), panel);
-            }
-            let status = if progress.is_none()
-                && self.input.value.is_empty()
-                && !self.workspace.is_empty()
-            {
-                match footer.width {
-                    0..=27 => "F1 help   Ctrl+D quit",
-                    28..=46 => "F1 menu   F5 models   F6 setup",
-                    47..=77 => "F1 menu   F5 models   F6 setup   Ctrl+D quit",
-                    _ => status,
-                }
-            } else {
-                status
-            };
-            let footer_style = if progress.is_some() {
-                accent.fg(Color::LightYellow)
-            } else {
-                accent
-            };
-            f.render_widget(
-                Paragraph::new(format!(" {status}")).style(footer_style),
-                footer,
-            );
-            let mut area = prompt;
-            if prompt.height == 5 {
-                use ratatui::widgets::{Block, Padding};
-                let label = match progress {
-                    Some(_) => " Activity ",
-                    None if self.input.value.starts_with("/providers use ") => " Enter model ID ",
-                    None => " Message ",
+                home::render(f, area, &self.workspace, hint);
+                let field = if self.ui.menu.open() {
+                    let h = area.height.min(7);
+                    let top = area.height.saturating_sub(h).min(10).max(
+                        (panel.y + if panel.height >= 15 { 6 } else { 0 }).min(area.height - h),
+                    );
+                    home::band(home::center(area, 76), top, h)
+                } else {
+                    home::band(panel, if panel.height >= 15 { 6 } else { 0 }, 7)
                 };
-                let border = Block::bordered()
-                    .border_type(ratatui::widgets::BorderType::Rounded)
-                    .border_style(accent)
-                    .padding(Padding::horizontal(1))
-                    .title(label);
-                area = border.inner(prompt);
-                f.render_widget(border, prompt);
-            }
-            if let Some(snapshot) = progress {
-                f.render_widget(
-                    Paragraph::new(snapshot.details(area.width.into(), area.height.into())),
-                    area,
-                );
-            } else if self.input.value.is_empty() && area.width >= 44 && !self.workspace.is_empty()
-            {
-                use ratatui::text::{Line, Span};
-                f.render_widget(
-                    Paragraph::new(Line::from(vec![
-                        Span::styled("› ▏", accent),
-                        Span::styled(
-                            "Ask a question or type / for commands",
-                            Style::default().fg(Color::DarkGray),
-                        ),
-                    ])),
-                    area,
-                );
+                self.ui
+                    .compose(f, field, &self.input, title, &self.workspace, status);
             } else {
-                f.render_widget(
-                    Paragraph::new(composer_view(
-                        &self.input,
-                        area.width.into(),
-                        area.height.into(),
-                    )),
-                    area,
-                );
+                let area = home::center(area, 108);
+                let [head, body, footer, prompt] = screen_areas(area);
+                f.render_widget(Paragraph::new(title.line(head.width.into())), head);
+                let dock = home::band(area, area.height.saturating_sub(7), 7);
+                let body = if progress.is_none() {
+                    home::band(area, head.height, dock.y.saturating_sub(head.bottom()))
+                } else {
+                    body
+                };
+                let width = usize::from(body.width.saturating_sub(1).max(1));
+                let rows = self.transcript.lines(width);
+                let mut live = vec![];
+                if let Some(p) = progress {
+                    if !p.recent.is_empty() {
+                        live.extend(markdown::turn(Role::Activity, &p.recent.join("\n"), width));
+                    }
+                    if !p.preview.is_empty() {
+                        live.extend(markdown::turn(Role::Assistant, &p.preview, width));
+                    }
+                }
+                let total = rows.len() + live.len();
+                let range = self.scroll.viewport(body, total);
+                let first = range.start;
+                let visible = range
+                    .filter_map(|i| {
+                        if i < rows.len() {
+                            rows.get(i)
+                        } else {
+                            live.get(i - rows.len())
+                        }
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                f.render_widget(Paragraph::new(visible), body);
+                if total > body.height as usize && body.width > 1 && !body.is_empty() {
+                    use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
+                    let mut bar =
+                        ScrollbarState::new(total.saturating_sub(body.height as usize) + 1)
+                            .position(first)
+                            .viewport_content_length(body.height as usize);
+                    f.render_stateful_widget(
+                        Scrollbar::new(ScrollbarOrientation::VerticalRight),
+                        body,
+                        &mut bar,
+                    );
+                }
+                if let Some(snapshot) = progress {
+                    let label = if self.ui.reduced {
+                        status
+                            .split_whitespace()
+                            .filter(|s| !s.chars().any(|c| ('\u{2800}'..='\u{28ff}').contains(&c)))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    } else {
+                        status.to_string()
+                    };
+                    f.render_widget(
+                        Paragraph::new(format!(" {label}"))
+                            .style(Style::default().fg(Color::LightYellow)),
+                        footer,
+                    );
+                    home::fill(f, prompt, home::PANEL);
+                    if self.input.value.is_empty() {
+                        f.render_widget(
+                            Paragraph::new(
+                                snapshot.details(prompt.width.into(), prompt.height.into()),
+                            ),
+                            prompt,
+                        );
+                    } else {
+                        let body = home::band(prompt, 1, prompt.height.saturating_sub(1));
+                        f.render_widget(
+                            Paragraph::new(" Next message   ·   Review when the task finishes")
+                                .style(Style::default().fg(home::MINT)),
+                            home::band(prompt, 0, 1),
+                        );
+                        f.render_widget(
+                            Paragraph::new(composer_view(
+                                &self.input,
+                                body.width.into(),
+                                body.height.into(),
+                            )),
+                            body,
+                        );
+                    }
+                } else {
+                    self.ui
+                        .compose(f, dock, &self.input, title, &self.workspace, status);
+                }
             }
-            contrast(f, self.inverted);
+            finish(f, self.inverted, self.ui.mono);
         })?;
         Ok(())
     }
@@ -506,6 +751,7 @@ impl Screen {
         help: &str,
         paths: impl Fn(&str) -> Vec<String>,
     ) -> Result<Input> {
+        self.turn_files.clear();
         if let Some(lines) = &self.lines {
             print!("› ");
             io::stdout().flush()?;
@@ -524,7 +770,14 @@ impl Screen {
             return Ok(Input::Line(line));
         }
         loop {
-            self.draw(title, &self.suggest(help), None, self.suggestions(help))?;
+            self.input.files.retain(|file| {
+                self.input
+                    .value
+                    .split_whitespace()
+                    .any(|token| token.strip_prefix('@') == Some(file.as_str()))
+            });
+            self.ui.menu.sync(&self.input, help, &paths);
+            self.draw(title, &self.suggest(help), None)?;
             if let Some(end) = deadline
                 && !event::poll(end.saturating_duration_since(std::time::Instant::now()))?
             {
@@ -534,26 +787,55 @@ impl Screen {
                 event::Event::Key(k)
                     if k.kind == KeyEventKind::Press || k.kind == KeyEventKind::Repeat =>
                 {
+                    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+                    if self.ui.leader {
+                        self.ui.leader = false;
+                        let command = match k.code {
+                            KeyCode::Char('m') => "/models",
+                            KeyCode::Char('l') => "/sessions",
+                            KeyCode::Char('b') => "/sidebar",
+                            KeyCode::Char('n') => "/new",
+                            KeyCode::Char('t') => "/theme",
+                            KeyCode::Char('a') => "/agents",
+                            KeyCode::Esc => continue,
+                            _ => "/shortcuts",
+                        };
+                        return Ok(Input::Line(command.into()));
+                    }
                     match k.code {
-                        KeyCode::Char('c' | 'd') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                            return Ok(Input::Closed);
+                        KeyCode::Char('c') if ctrl && !self.input.value.is_empty() => {
+                            self.input = Editor::default();
+                            self.at = self.history.len();
+                            self.draft = None;
                         }
-                        KeyCode::Char('r') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                            self.recall()?
+                        KeyCode::Char('c' | 'd' | 'q') if ctrl => return Ok(Input::Closed),
+                        KeyCode::Char('x') if ctrl && !help.is_empty() => self.ui.leader = true,
+                        KeyCode::Char('p') if ctrl && !help.is_empty() => {
+                            if let Some(command) = self.palette(help)? {
+                                return Ok(command);
+                            }
                         }
-                        KeyCode::Char('p') if k.modifiers == KeyModifiers::CONTROL => {
-                            self.navigate_history(true)
+                        KeyCode::Char('b' | 'f' | 'g' | ',') if ctrl && !help.is_empty() => {
+                            return Ok(Input::Line(
+                                match k.code {
+                                    KeyCode::Char('b') => "/sidebar",
+                                    KeyCode::Char('f') => "/search",
+                                    KeyCode::Char(',') => "/settings",
+                                    _ => "/shortcuts",
+                                }
+                                .into(),
+                            ));
                         }
-                        KeyCode::Char('n') if k.modifiers == KeyModifiers::CONTROL => {
-                            self.navigate_history(false)
+                        KeyCode::Char('j') if ctrl => self.input.insert("\n"),
+                        KeyCode::Char('r') if ctrl => self.recall()?,
+                        KeyCode::Char('n') if ctrl => self.navigate_history(false),
+                        KeyCode::Char(c) if ctrl => self.input.control(c),
+                        KeyCode::F(1) if !help.is_empty() => {
+                            if let Some(command) = self.palette(help)? {
+                                return Ok(command);
+                            }
                         }
-                        KeyCode::Char(c) if k.modifiers == KeyModifiers::CONTROL => {
-                            self.input.control(c)
-                        }
-                        KeyCode::F(1) if !help.is_empty() && self.input.value.is_empty() => {
-                            self.commands(help)?
-                        }
-                        KeyCode::BackTab if !help.is_empty() && self.input.value.is_empty() => {
+                        KeyCode::BackTab if !help.is_empty() => {
                             return Ok(Input::Line("/mode next".into()));
                         }
                         KeyCode::F(n @ 2..=6)
@@ -568,15 +850,42 @@ impl Screen {
                             };
                             return Ok(Input::Line(shortcut.into()));
                         }
+                        KeyCode::Esc if self.ui.menu.open() => self.ui.menu.hidden = true,
+                        KeyCode::Up | KeyCode::Down if self.ui.menu.open() => {
+                            self.ui.menu.step(k.code == KeyCode::Up)
+                        }
+                        KeyCode::Enter
+                            if self.ui.menu.open()
+                                && (self.ui.menu.moved
+                                    || (self.input.value.starts_with('/')
+                                        && self.input.value != "/"
+                                        && self.ui.menu.items[0]
+                                            .0
+                                            .starts_with(&self.input.value)
+                                        && self.input.value != self.ui.menu.items[0].0))
+                                && k.modifiers.is_empty() =>
+                        {
+                            self.ui.menu.accept(&mut self.input)
+                        }
                         KeyCode::Tab | KeyCode::Enter
                             if !help.is_empty()
                                 && self.input.value == "/"
                                 && !self.input.pasted
+                                && !self.ui.menu.moved
                                 && k.modifiers.is_empty() =>
                         {
-                            self.commands(help)?;
+                            if let Some(command) = self.palette(help)? {
+                                return Ok(command);
+                            }
                         }
+                        KeyCode::Tab if self.ui.menu.open() => self.ui.menu.accept(&mut self.input),
                         KeyCode::Tab => self.complete(help, &paths)?,
+                        KeyCode::Left | KeyCode::Right
+                            if k.modifiers
+                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                        {
+                            self.input.word(k.code == KeyCode::Left)
+                        }
                         KeyCode::Left => self.input.left(),
                         KeyCode::Right => self.input.right(),
                         KeyCode::Home => self.input.at = 0,
@@ -598,6 +907,13 @@ impl Screen {
                         KeyCode::Enter => {
                             let submitted = std::mem::take(&mut self.input);
                             let s = submitted.value;
+                            if !submitted.pasted && s.trim() == "/commands" && !help.is_empty() {
+                                if let Some(command) = self.palette(help)? {
+                                    return Ok(command);
+                                }
+                                continue;
+                            }
+                            self.turn_files = submitted.files;
                             self.draft = None;
                             if !submitted.pasted {
                                 self.remember(&s);
@@ -611,6 +927,9 @@ impl Screen {
                             self.input = self.draft.take().unwrap_or_default();
                             self.at = self.history.len();
                         }
+                        KeyCode::Up | KeyCode::Down if self.input.value.contains('\n') => {
+                            self.input.vertical(k.code == KeyCode::Up)
+                        }
                         KeyCode::Up | KeyCode::Down => self.navigate_history(k.code == KeyCode::Up),
                         KeyCode::PageUp => self.scroll.page(true),
                         KeyCode::PageDown => self.scroll.page(false),
@@ -618,7 +937,37 @@ impl Screen {
                     }
                 }
                 event::Event::Paste(s) => self.paste(&s),
-                event::Event::Mouse(m) => self.scroll.mouse(m, std::time::Instant::now()),
+                event::Event::Mouse(m) if !self.ui.mouse_off => {
+                    let hit = |r: &ratatui::layout::Rect| r.contains((m.column, m.row).into());
+                    if m.kind == MouseEventKind::Down(event::MouseButton::Left) {
+                        if let Some((_, index)) = self.ui.menu.hits.iter().find(|(r, _)| hit(r)) {
+                            self.ui.menu.at = *index;
+                            self.ui.menu.accept(&mut self.input);
+                            continue;
+                        }
+                        if !help.is_empty()
+                            && let Some((_, cmd)) = self.ui.clicks.iter().find(|(r, _)| hit(r))
+                        {
+                            if *cmd == "/commands" {
+                                if let Some(command) = self.palette(help)? {
+                                    return Ok(command);
+                                }
+                                continue;
+                            }
+                            return Ok(Input::Line((*cmd).to_owned()));
+                        }
+                    }
+                    if self.ui.menu.open()
+                        && matches!(
+                            m.kind,
+                            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                        )
+                    {
+                        self.ui.menu.step(m.kind == MouseEventKind::ScrollUp)
+                    } else {
+                        self.scroll.mouse(m, std::time::Instant::now());
+                    }
+                }
                 _ => {}
             }
         }
@@ -668,21 +1017,34 @@ impl Screen {
             }
             }
             if self.terminal.is_some(){
-            if event::poll(Duration::ZERO)? {
+            // Drain a bounded burst per frame. A single key per frame sends
+            // the rest of a fast draft to an unrelated approval dialog.
+            for _ in 0..128 {
+                if !event::poll(Duration::ZERO)? {break;}
                 match event::read()?{
                     event::Event::Key(k) if k.kind!=KeyEventKind::Release => match k.code{
                         KeyCode::Esc=>cancel.cancel(),
                         KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL)=>cancel.cancel(),
                         KeyCode::PageUp=>self.scroll.page(true),
                         KeyCode::PageDown=>self.scroll.page(false),
+                        KeyCode::Char(c) if !k.modifiers.intersects(KeyModifiers::CONTROL|KeyModifiers::ALT) && !c.is_control() && self.input.value.len()<100_000=>self.input.insert(c.encode_utf8(&mut [0;4])),
+                        KeyCode::Left=>self.input.left(),
+                        KeyCode::Right=>self.input.right(),
+                        KeyCode::Backspace=>self.input.backspace(),
+                        KeyCode::Delete=>self.input.delete(),
+                        KeyCode::Enter if k.modifiers.intersects(KeyModifiers::SHIFT|KeyModifiers::ALT)=>self.input.insert("\n"),
                         _=>{}
+                    },
+                    event::Event::Paste(s)=>{
+                        self.input.pasted=true;
+                        self.input.insert(&completion::paste_text(&s));
                     },
                     event::Event::Mouse(m)=>self.scroll.mouse(m,std::time::Instant::now()),
                     _=>{}
                 }
             }
             let width=self.terminal.as_ref().and_then(|t|t.size().ok()).map_or(80,|s|s.width as usize);
-            let frame=events.snapshot(started.elapsed(),cancel.is_cancelled(),width);self.draw(title,&frame.status,Some(&frame), vec![])?;
+            let frame=events.snapshot(started.elapsed(),cancel.is_cancelled(),width);self.draw(title,&frame.status,Some(&frame))?;
             }
             }
             }
@@ -727,6 +1089,22 @@ fn wraps_wide_input() {
 }
 
 #[cfg(test)]
+#[test]
+fn multiline_navigation_respects_display_width_and_graphemes() {
+    let mut e = Editor::default();
+    e.set("foo bar\n中xx\nab".into());
+    e.vertical(true);
+    assert_eq!(&e.value[e.at..], "xx\nab");
+    e.vertical(true);
+    assert_eq!(e.at, 2);
+    e.word(false);
+    assert_eq!(e.at, 3);
+    e.word(true);
+    assert_eq!(e.at, 0);
+    e.vertical(false);
+    assert_eq!(e.at, 8);
+}
+
 #[test]
 fn editing_preserves_unicode_boundaries() {
     let mut editor = Editor::default();

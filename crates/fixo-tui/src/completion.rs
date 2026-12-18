@@ -1,7 +1,7 @@
 use super::*;
 
-/// Rank exact commands, prefixes and then nearby spellings. Only Tab
-/// accepts a suggestion. Enter always submits exactly what was typed.
+/// Rank exact commands, prefixes and then nearby spellings. Selection inserts text.
+/// Submitting a complete command is always a separate action.
 fn distance(a: &str, b: &str) -> usize {
     let mut row = (0..=b.len()).collect::<Vec<_>>();
     for (i, x) in a.bytes().enumerate() {
@@ -57,14 +57,22 @@ pub(super) fn paste_text(value: &str) -> String {
     text
 }
 impl Editor {
-    fn token(&self) -> (usize, &str) {
+    pub(super) fn token(&self) -> (usize, &str) {
         let left = &self.value[..self.at];
         let start = left.rfind(char::is_whitespace).map_or(0, |i| {
             i + left[i..].chars().next().map_or(0, char::len_utf8)
         });
         (start, &left[start..])
     }
-    fn replace_token(&mut self, start: usize, value: &str) {
+    pub(super) fn replace_token(&mut self, start: usize, value: &str) {
+        if let Some(path) = value.strip_prefix('@')
+            && !path.ends_with('/')
+            && !path.is_empty()
+            && self.files.len() < 16
+            && !self.files.iter().any(|f| f == path)
+        {
+            self.files.push(path.to_owned());
+        }
         let rest = &self.value[self.at..];
         let end = self.at + rest.find(char::is_whitespace).unwrap_or(rest.len());
         let replacement = if value.ends_with('/') {

@@ -214,6 +214,18 @@ struct Args {
     /// Store recent single-line prompts for this workspace for Ctrl+R.
     #[arg(long)]
     save_history: bool,
+    /// Screen-reader friendly line mode without alternate screen, animation or mouse capture.
+    #[arg(long, conflicts_with = "interactive")]
+    accessible: bool,
+    /// Suppress color in the full-screen interface.
+    #[arg(long)]
+    no_color: bool,
+    /// Disable the animated spinner.
+    #[arg(long)]
+    reduced_motion: bool,
+    /// Allow the terminal to handle mouse selection and copying.
+    #[arg(long)]
+    no_mouse: bool,
     /// Use a scrolling prompt instead of the full-screen terminal.
     #[arg(long)]
     inline: bool,
@@ -617,11 +629,26 @@ impl Client<'_> {
             "provide a task when using JSON output"
         );
         let inline = self.args.inline
+            || self.args.accessible
             || !io::stdin().is_terminal()
             || !io::stdout().is_terminal()
             || (!self.args.interactive
-                && matches!(env::var("FIXO_UI").as_deref(), Ok("inline" | "readline")));
+                && matches!(
+                    env::var("FIXO_UI").as_deref(),
+                    Ok("inline" | "readline" | "accessible")
+                ));
         let mut screen = fixo_tui::Screen::open(inline)?;
+        if !inline {
+            let saved = self.store.preference("terminal-appearance")?;
+            let [light, mono, reduced, no_mouse] =
+                serde_json::from_value::<[bool; 4]>(saved).unwrap_or_default();
+            screen.configure(
+                light,
+                mono || self.args.no_color,
+                reduced || self.args.reduced_motion,
+                no_mouse || self.args.no_mouse,
+            )?;
+        }
         let history_key = format!(
             "history-{}",
             fixo_workspace::digest(self.root.canonicalize()?.as_os_str().as_encoded_bytes())
@@ -696,6 +723,7 @@ impl Client<'_> {
                 };
                 history_cache = Some((key, estimate));
             }
+            screen.session_info(resume.as_deref(), &self.selected);
             let title = fixo_tui::Header::new(
                 mode,
                 provider,
@@ -727,6 +755,47 @@ impl Client<'_> {
                     .set_preference(&history_key, &json!(screen.history()))?;
             }
             let (cmd, mut arg) = input.split_once(' ').unwrap_or((input, ""));
+            let cmd = commands::canonical(cmd);
+            if !timer
+                && matches!(
+                    cmd,
+                    "/settings" | "/sidebar" | "/search" | "/shortcuts" | "/commands"
+                )
+            {
+                if inline {
+                    screen.push(match cmd {
+                        "/shortcuts" => "Enter submits a line. /help lists commands. /exit quits.",
+                        "/commands" => commands::HELP,
+                        _ => "Full-screen control. Use /log, /stats or /help in line mode.",
+                    });
+                } else {
+                    match cmd {
+                        "/settings" => {
+                            let before = screen.appearance();
+                            screen.settings()?;
+                            let current = screen.appearance();
+                            if current != before {
+                                let mut saved = serde_json::from_value::<[bool; 4]>(
+                                    self.store.preference("terminal-appearance")?,
+                                )
+                                .unwrap_or_default();
+                                for i in 0..4 {
+                                    if current[i] != before[i] {
+                                        saved[i] = current[i];
+                                    }
+                                }
+                                self.store
+                                    .set_preference("terminal-appearance", &json!(saved))?;
+                            }
+                        }
+                        "/sidebar" => screen.sidebar()?,
+                        "/search" => screen.find_message()?,
+                        "/shortcuts" => screen.shortcuts()?,
+                        _ => screen.prefill("/".into()),
+                    }
+                }
+                continue;
+            }
             let needs_provider =
                 self.settings.provider.is_none() && self.settings.endpoint.is_none();
             let draft =
@@ -937,7 +1006,7 @@ impl Client<'_> {
                         check.output
                     )));
                 }
-                screen.push(&report.status_line());
+                screen.report(&report);
                 if cmd == "/test" || report.verification != fixo_core::VerificationStatus::Failed {
                     continue;
                 }
@@ -1099,6 +1168,15 @@ impl Client<'_> {
                 vec![]
             };
             let prompts = if timer { None } else { screen.approvals() };
+            let persistent_count = self.selected.len();
+            if !timer && mode != AgentMode::Scout {
+                for file in screen.take_turn_files() {
+                    let path = PathBuf::from(file);
+                    if !self.selected.contains(&path) {
+                        self.selected.push(path);
+                    }
+                }
+            }
             let work = self.task(
                 repair.unwrap_or(TaskInput::Prompt(input)),
                 if timer { None } else { resume.as_deref() },
@@ -1107,7 +1185,9 @@ impl Client<'_> {
                 &emit,
                 prompts,
             );
-            let outcome = screen.wait(&title, work, &token, rx).await?;
+            let outcome = screen.wait(&title, work, &token, rx).await;
+            self.selected.truncate(persistent_count);
+            let outcome = outcome?;
             if timer {
                 self.images = saved_images;
             } else {
@@ -1122,7 +1202,7 @@ impl Client<'_> {
                         screen.push(&format!("Fallback provider   {}", display_text(f)));
                     }
                     screen.assistant(&display_text(&r.response));
-                    screen.push(&r.status_line())
+                    screen.report(&r)
                 }
                 Err(e) => screen.push(&display_text(&e.to_string())),
             }

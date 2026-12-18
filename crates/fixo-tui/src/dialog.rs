@@ -1,7 +1,7 @@
 use super::*;
 use ratatui::{
     style::Modifier,
-    widgets::{Block, Borders, List, ListItem, ListState},
+    widgets::{Block, List, ListState},
 };
 #[derive(Default)]
 struct Picker {
@@ -70,7 +70,7 @@ impl Screen {
                 f.render_widget(block,field);
                 f.render_widget(Paragraph::new(composer_view(&input, area.width.into(),area.height.into())),area);
                 f.render_widget(Paragraph::new(" Enter continue   Esc cancel\n Enter a model ID only. Keep API keys out of this field."),hint);
-                super::contrast(f,self.inverted);
+                super::finish(f,self.inverted,self.ui.mono);
             })?;
             match event::read()? {
                 event::Event::Key(k) if k.kind != KeyEventKind::Release => match k.code {
@@ -112,49 +112,111 @@ impl Screen {
         let mut picker = Picker::default();
         loop {
             let found = picker.matching(rows);
-            let mut state =
-                ListState::default().with_selected((!found.is_empty()).then_some(picker.at));
+            let mut hits = vec![];
             t.draw(|f| {
-                let area = dialog_area(f.area(), rows.len());
+                let canvas = f.area();
+                home::fill(f, canvas, home::BASE);
+                let panel = home::center(canvas, 68);
+                let height = panel
+                    .height
+                    .min((rows.len().saturating_add(7)).clamp(10, 19) as u16);
+                let area = home::band(panel, (panel.height - height) / 2, height);
+                home::fill(f, area, home::PANEL);
+                let width = usize::from(area.width.saturating_sub(4).max(1));
                 let title = fixo_telemetry::display_text(title);
-                let header = format!(" {title}\n Search   {}▏", picker.query);
-                let lines = wrap(&header, usize::from(area.width.max(1)));
-                let height = (lines.len() as u16).clamp(1, (area.height / 3).max(1));
-                let [bar, body, help] = Layout::vertical([
-                    Constraint::Length(height),
+                let title = wrap(&title, width);
+                let head = title.len().min((height as usize / 3).max(1)) as u16;
+                let [heading, bar, body, help] = Layout::vertical([
+                    Constraint::Length(head),
+                    Constraint::Length(2),
                     Constraint::Min(1),
                     Constraint::Length(1),
                 ])
                 .areas(area);
                 f.render_widget(
-                    Paragraph::new(lines.join("\n")).style(Style::default().fg(Color::LightCyan)),
+                    Paragraph::new(
+                        title
+                            .iter()
+                            .map(|s| format!("  {s}"))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    )
+                    .style(Style::default().fg(home::INK).add_modifier(Modifier::BOLD)),
+                    heading,
+                );
+                let search = format!("  Search   {}▏", picker.query);
+                let count = format!("{} / {}  ", found.len(), rows.len());
+                let space = bar.width as usize;
+                let line = if search.width() + count.width() + 1 < space {
+                    format!(
+                        "{}{}{}",
+                        search,
+                        " ".repeat(space - search.width() - count.width()),
+                        count
+                    )
+                } else {
+                    search
+                };
+                f.render_widget(
+                    Paragraph::new(line).style(Style::default().fg(home::MINT)),
                     bar,
                 );
-                let block = Block::default()
-                    .borders(Borders::ALL)
-                    .border_type(ratatui::widgets::BorderType::Rounded)
-                    .border_style(Style::default().fg(Color::Cyan))
-                    .title(format!(" {} matches ", found.len()));
                 if found.is_empty() {
-                    f.render_widget(Paragraph::new("No matches").block(block), body)
+                    f.render_widget(
+                        Paragraph::new("  No matches   ·   Ctrl+U clears the search"),
+                        body,
+                    );
                 } else {
-                    let width = usize::from(body.width.saturating_sub(4).max(1));
-                    let visible = found.iter().map(|&i| {
-                        let text = fixo_telemetry::display_text(&rows[i]);
-                        ListItem::new(wrap(&text, width).join("\n"))
-                    });
-                    let list = List::new(visible)
-                        .block(block)
-                        .highlight_symbol("› ")
-                        .highlight_style(
+                    // Keep the selected row visible, including wrapped Unicode labels.
+                    let mut start = picker.at;
+                    let mut used = 0usize;
+                    let item = |i: usize| fixo_telemetry::display_text(&rows[found[i]]);
+                    for i in (0..=picker.at).rev() {
+                        used += wrap(&item(i), width).len().max(1);
+                        if used > body.height as usize {
+                            break;
+                        }
+                        start = i;
+                    }
+                    let mut y = 0;
+                    for i in start..found.len() {
+                        if y >= body.height {
+                            break;
+                        }
+                        let text = item(i);
+                        let parts = wrap(&text, width);
+                        let row = home::band(body, y, parts.len().max(1) as u16);
+                        let focused = i == picker.at;
+                        let style = if focused {
                             Style::default()
-                                .fg(Color::LightCyan)
-                                .add_modifier(Modifier::BOLD | Modifier::REVERSED),
-                        );
-                    f.render_stateful_widget(list, body, &mut state);
+                                .fg(home::BASE)
+                                .bg(home::MINT)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(home::INK)
+                        };
+                        let lines = parts
+                            .iter()
+                            .enumerate()
+                            .map(|(n, s)| {
+                                format!("{}{s}", if focused && n == 0 { "› " } else { "  " })
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        f.render_widget(Paragraph::new(lines).style(style), row);
+                        if focused && !row.is_empty() {
+                            f.set_cursor_position((row.x, row.y));
+                        }
+                        hits.push((row, i));
+                        y += row.height;
+                    }
                 }
-                f.render_widget(Paragraph::new(" ↑ ↓ move   Enter select   Esc close"), help);
-                super::contrast(f, self.inverted);
+                f.render_widget(
+                    Paragraph::new("  ↑ ↓ move   Enter select   Esc close")
+                        .style(Style::default().fg(home::SUB)),
+                    help,
+                );
+                super::finish(f, self.inverted, self.ui.mono);
             })?;
             match event::read()? {
                 event::Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
@@ -165,6 +227,11 @@ impl Screen {
                     KeyCode::Enter if !found.is_empty() => {
                         return Ok(found.get(picker.at).copied());
                     }
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        picker = Picker::default()
+                    }
+                    KeyCode::Home => picker.at = 0,
+                    KeyCode::End => picker.at = found.len().saturating_sub(1),
                     KeyCode::Char(c) => picker.append(&c.to_string()),
                     KeyCode::Backspace => {
                         picker.query.pop();
@@ -177,7 +244,15 @@ impl Screen {
                     _ => {}
                 },
                 event::Event::Paste(text) => picker.append(&text),
-                event::Event::Mouse(m) => match m.kind {
+                event::Event::Mouse(m) if !self.ui.mouse_off => match m.kind {
+                    MouseEventKind::Down(event::MouseButton::Left) => {
+                        if let Some((_, index)) = hits
+                            .iter()
+                            .find(|(r, _)| r.contains((m.column, m.row).into()))
+                        {
+                            picker.at = *index;
+                        }
+                    }
                     MouseEventKind::ScrollDown => picker.step(1, found.len()),
                     MouseEventKind::ScrollUp => picker.step(-1, found.len()),
                     _ => {}
@@ -276,7 +351,7 @@ impl Screen {
                     )),
                     help,
                 );
-                super::contrast(f, self.inverted);
+                super::finish(f, self.inverted, self.ui.mono);
             })?;
             if !event::poll(Duration::from_millis(100))? {
                 continue;
