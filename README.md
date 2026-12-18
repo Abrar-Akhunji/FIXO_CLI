@@ -1,7 +1,7 @@
 # ⚡ Fixo CLI
 > **Autonomous, Free, Multi-Provider LLM Coding Agent CLI**
 
-**Rust preview** · [Build, test and migrate locally](docs/migration/README.md) or download an unsigned host package from a [successful six-platform CI run](https://github.com/Abrar-Akhunji/FIXO_CLI/actions/workflows/rust-preview.yml?query=branch%3Acodex%2Frust-rewrite). The native CLI runs without Node.js.
+**Rust preview** · [Build, test and migrate locally](docs/migration/README.md) or verify and install a portable archive from a [successful six-platform CI run](https://github.com/Abrar-Akhunji/FIXO_CLI/actions/workflows/rust-preview.yml?query=branch%3Acodex%2Frust-rewrite). The native CLI runs without Node.js.
 
 ```sh
 cargo build --locked --release -p fixo

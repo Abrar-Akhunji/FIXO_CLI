@@ -303,7 +303,14 @@ impl Tools {
                                 break;
                             }
                         }
-                        lo.context("startLine outside file")?..hi.context("endLine outside file")?
+                        let hint = || {
+                            format!(
+                                "file has {} lines. Retry read_file with path only or request an existing range",
+                                text.lines().count()
+                            )
+                        };
+                        lo.with_context(|| format!("startLine outside file: {}", hint()))?
+                            ..hi.with_context(|| format!("endLine outside file: {}", hint()))?
                     }
                     _ => bail!("provide both startLine and endLine"),
                 };
@@ -515,6 +522,15 @@ mod tests {
         ] {
             assert!(t.execute(&call("read_file", args)).is_err());
         }
+        let problem = t
+            .execute(&call(
+                "read_file",
+                json!({"path":"a","startLine":1,"endLine":6003}),
+            ))
+            .err()
+            .context("expected range rejection")?;
+        assert!(problem.to_string().contains("6002 lines"));
+        assert!(!t.inspected.contains(Path::new("a")));
         let read = call("read_file", json!({"path":"a","startLine":2,"endLine":2}));
         assert_eq!(t.execute(&read)?, "你好\n");
         for c in [

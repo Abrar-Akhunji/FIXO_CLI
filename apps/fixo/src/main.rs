@@ -1,5 +1,6 @@
 //! Native preview. Keep the public fixo binary on v1 until the parity gates pass.
 mod commands;
+mod install;
 mod loops;
 mod mcp;
 mod probe;
@@ -70,7 +71,7 @@ fn parse_mode(input: &str) -> std::result::Result<AgentMode, String> {
     name = "fixo-rs",
     version,
     about = "FIXO native preview",
-    after_help = "Local commands: setup --provider ID --model MODEL, provider login ID, provider status ID, provider ping, doctor [sandbox], verify --check <command>, migrate [--dry-run|--status|--rollback], sessions, providers, undo <id>, worktree list|create|merge|remove|delete-branch. Use --model and FIXO_API_KEY for agent tasks."
+    after_help = "Local commands: self-install ABSOLUTE_BIN_DIR, setup --provider ID --model MODEL, provider login ID, provider status ID, provider ping, doctor [sandbox], verify --check <command>, migrate [--dry-run|--status|--rollback], sessions, providers, undo <id>, worktree list|create|merge|remove|delete-branch. Use --model and FIXO_API_KEY for agent tasks."
 )]
 struct Args {
     /// Starting task mode. SCOUT exposes only explicitly approved web tools.
@@ -1108,6 +1109,15 @@ async fn start(args: &Args) -> Result<u8> {
     if let Some(port) = args.internal_loopback {
         ensure!(local == "doctor sandbox", "invalid internal probe request");
         return probe::connect(port);
+    }
+    if args.task.is_empty() && args.words.first().is_some_and(|w| w == "self-install") {
+        ensure!(
+            args.words.len() == 2,
+            "usage: self-install ABSOLUTE_BIN_DIR"
+        );
+        return Ok(args.info(json!(install::install(std::path::Path::new(
+            &args.words[1]
+        ))?)));
     }
     if local == "doctor sandbox" {
         let result = probe::sandbox().await?;

@@ -28,6 +28,32 @@ fn run(c: &mut Command, want: i32) -> Result<Value> {
     );
     Ok(serde_json::from_slice(&out.stdout)?)
 }
+#[test]
+fn self_install_is_explicit_and_never_replaces_files() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    for args in [vec!["self-install"], vec!["self-install", "relative"]] {
+        run(cli(root).args(args), 1)?;
+    }
+    assert!(!root.join("relative").exists());
+    let dest = root.join("new bin");
+    run(cli(root).arg("self-install").arg(&dest), 0)?;
+    let path = dest.join(format!("fixo-rs{}", std::env::consts::EXE_SUFFIX));
+    assert_eq!(fs::read(&path)?, fs::read(env!("CARGO_BIN_EXE_fixo-rs"))?);
+    assert!(
+        Command::new(&path)
+            .current_dir(root)
+            .arg("--version")
+            .output()?
+            .status
+            .success()
+    );
+    fs::write(&path, "previous")?;
+    run(cli(root).arg("self-install").arg(&dest), 1)?;
+    assert_eq!(fs::read_to_string(&path)?, "previous");
+    assert!(!root.join(".state").exists());
+    Ok(())
+}
 mod common;
 use common::{message, reply, serve};
 fn agent(root: &Path, responses: Vec<Value>, args: &[&str], exit: i32) -> Result<Value> {

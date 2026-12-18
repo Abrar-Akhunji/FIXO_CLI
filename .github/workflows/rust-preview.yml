@@ -76,7 +76,7 @@ jobs:
           files=(target/preview/*/fixo-rs*)
           test "${#files[@]}" -eq 1
           "${files[0]}" doctor sandbox --json | tee "target/sandbox/$GITHUB_SHA.json"
-      - name: Archive, unpack and start the packaged binary
+      - name: Archive, unpack, install and test the packaged binary
         run: cargo run --locked --offline -p xtask -- archive-preview
       - uses: actions/upload-artifact@v4
         with:
@@ -103,3 +103,52 @@ jobs:
         run: cargo run --locked -p xtask -- verify-sandboxes target/reports
       - name: Require native evidence for all compatibility entries
         run: cargo run --locked --offline -p xtask -- release-gate
+
+  sign-installers:
+    # No pull requests, no checkout and no execution of downloaded code.
+    needs: [audit, sandbox-matrix]
+    if: github.event_name == 'push' && github.repository == 'Abrar-Akhunji/FIXO_CLI' && (github.ref == 'refs/heads/codex/rust-rewrite' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: fixo-rs-preview-*
+          path: installers
+      - name: Require exactly one self-installing archive per target
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=(installers/*/*.tar.gz)
+          test "${#archives[@]}" -eq 6
+          for host in {linux,macos,windows}-{x86_64,aarch64}; do
+            files=(installers/*/fixo-rs-*-"$host".tar.gz)
+            test "${#files[@]}" -eq 1
+            test -s "${files[0]}"
+          done
+      - name: Sign all six archives with GitHub build provenance
+        id: sign
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: 'installers/*/*.tar.gz'
+          create-storage-record: false
+      - name: Verify every signed archive against this workflow and revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.sign.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          for file in installers/*/*.tar.gz; do
+            gh attestation verify "$file" --bundle "$BUNDLE" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/rust-preview.yml" \
+              --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fixo-rs-signatures
+          path: ${{ steps.sign.outputs.bundle-path }}
+          if-no-files-found: error

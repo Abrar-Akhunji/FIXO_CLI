@@ -1,10 +1,27 @@
 # FIXO native preview
 
-This branch builds FIXO as a Rust workspace. It preserves the TypeScript reference at `62a9c30`. The npm CLI stays on v1. The Rust executable is a separate unsigned preview. Use a disposable repository without private content for initial evaluation. Choose a successful [Native preview run](https://github.com/Abrar-Akhunji/FIXO_CLI/actions/workflows/rust-preview.yml?query=branch%3Acodex%2Frust-rewrite) and download the `fixo-rs-preview-*` artifact that matches your OS and architecture.
+This branch builds FIXO as a Rust workspace. It preserves the TypeScript reference at `62a9c30`. The npm CLI stays on v1. The Rust executable is a separate preview. Use a disposable repository without private content for initial evaluation. Choose a successful [Native preview run](https://github.com/Abrar-Akhunji/FIXO_CLI/actions/workflows/rust-preview.yml?query=branch%3Acodex%2Frust-rewrite) and download the `fixo-rs-preview-*` artifact that matches your OS and architecture.
 
 ## Try it
 
-For an already downloaded native preview, compare the archive with the adjacent `.sha256` file and unpack it to a new directory with `tar -xzf ARCHIVE`. In the host directory run `./fixo-rs --version` and `./fixo-rs doctor` (on Windows use `.\fixo-rs.exe`). No installation or change to the npm command is needed. Only use an unsigned archive from a trusted build.
+Choose a push run where `sign-installers` passed. Extract the downloaded GitHub artifact ZIP. Before unpacking the enclosed tarball, set `ARCHIVE` to the path of the .tar.gz and `REVISION` to the trusted full 40-character commit SHA of the run. Authenticate GitHub CLI and verify the signed build provenance.
+
+```sh
+gh attestation verify "$ARCHIVE" --repo Abrar-Akhunji/FIXO_CLI \
+  --signer-workflow Abrar-Akhunji/FIXO_CLI/.github/workflows/rust-preview.yml \
+  --source-digest "$REVISION" --deny-self-hosted-runners
+```
+
+Stop if verification fails. The separate `fixo-rs-signatures` artifact contains the detached signature bundle for use with `--bundle`. GitHub signs the six archive digests. This does not grant Apple notarization or Windows Authenticode trust.
+
+Unpack a verified tarball into a new empty directory with `tar -xzf "$ARCHIVE"`. In its platform subdirectory run `./fixo-rs --version` and `./fixo-rs doctor`. Optional installation copies the running executable into an absolute directory you control. It never overwrites a file, changes PATH or switches the npm command.
+
+```sh
+./fixo-rs self-install "$HOME/.local/bin"
+"$HOME/.local/bin/fixo-rs" doctor
+```
+
+On Windows use PowerShell and `.\fixo-rs.exe self-install "$env:LOCALAPPDATA\Programs\FIXO"`. For upgrades, choose a new versioned directory, verify it and switch your PATH manually. To roll back, restore the prior PATH. Uninstall by removing only the executable you installed. Your profile remains available.
 
 Build with Rust 1.99.1 and a native C compiler for the bundled SQLite and Tree-sitter dependencies. No Node runtime is used by the binary.
 
@@ -155,6 +172,17 @@ The first session-backed invocation imports both session formats, Markdown, JSON
 }
 ```
 
+## Live coding benchmark
+
+Run only with an explicitly chosen model. The following example expects a running OpenAI-compatible server on loopback. For hosted access use a provider ID, model and a dedicated `FIXO_API_KEY` supplied by your environment. Unset endpoint overrides when using a built-in hosted provider. The benchmark sends synthetic prompts and file contents. Each task permits four tool calls. Model requests, including retries, can incur fees. It never runs in normal CI.
+
+```sh
+FIXO_PROVIDER=openai FIXO_MODEL=qwen3-small FIXO_API_URL=http://127.0.0.1:18976/v1 \
+  cargo run --offline --locked -p xtask -- live-bench target/release/fixo-rs
+```
+
+Each case gets a separate workspace and profile. Three single-edit Rust tasks require exact bytes, an independent comparison check and an unchanged neighboring file. The fourth requires an exact read-only answer. No generated program is executed. Standard output contains JSON with elapsed times, request counts and verdicts. A failed case causes a nonzero exit. This tiny suite measures basic tool use and instruction following. It cannot establish general coding accuracy.
+
 ## Maintenance and acceptance
 
 ```sh
@@ -175,7 +203,7 @@ The `sandbox-matrix` job validates the six archived reports from the same workfl
 
 The audit job installs the same CLI with `cargo install cargo-audit --version 0.23.0 --locked --no-default-features`. It refreshes the public advisory database and checks the complete lockfile, including target-specific dependencies. The audit requires network access.
 
-After the release build, `package-preview` produces an unsigned host directory under `target/preview` with an executable, notices, a dependency list and SHA-256 checksums. The staged documentation includes the compatibility inventory and frozen tool and provider schemas. `archive-preview` needs the host `tar` utility. It checks the staged binary against the release build, creates a `.tar.gz` under `target/artifacts`, extracts it in a temporary directory, verifies the file list and checksums, and starts the extracted executable to confirm its version. Two fresh processes then save and retrieve a note in a temporary profile with an empty project directory as the only entry on `PATH`. An adjacent SHA-256 file covers the archive. Checksums detect corruption. They do not establish publisher identity.
+After the release build, `package-preview` produces an unsigned host directory under `target/preview` with an executable, notices, a dependency list and SHA-256 checksums. The staged documentation includes the compatibility inventory and frozen tool and provider schemas. `archive-preview` needs the host `tar` utility. It checks the staged binary against the release build, creates a `.tar.gz` under `target/artifacts`, extracts it in a temporary directory, verifies the file list and checksums, and starts the extracted executable to confirm its version. The extracted installer must copy the exact release bytes into a fresh directory and refuse to replace an existing executable. Two fresh installed processes then save and retrieve a note in a temporary profile with an empty project directory as the only entry on `PATH`. An adjacent SHA-256 file covers the archive. Checksums detect corruption. They do not establish publisher identity.
 
 The native test fixture binds a loopback socket. No live provider or billing is needed. Provider rows cover the v1 endpoint and protocol, model discovery, authentication headers, a streamed file read, its tool result, usage and a 401 response. The OpenRouter, Zen, NVIDIA and Cerebras adapters identify this client as FIXO instead of inheriting third-party attribution. Live service compatibility, account-specific models, rate limits and billing remain separate release checks. The startup utility times 20 fresh processes per command, discarding a warm-up. Keep network and model timing separate.
 
@@ -190,4 +218,4 @@ Native tests use the installed Git and a temporary repository for local review. 
 1. Keep the six platform jobs, sandbox matrix and dependency audit green for the intended release commit. Test migration and rollback with disposable copies of real v1 profiles, including OS key stores, process interruption during edits and conflicting user changes.
 2. Compare representative tasks with the frozen CLI. Check interactive approvals, accessibility, history, dialogs and cancellation on physical terminals. Decide whether any workloads require jobs to survive across prompts. Native jobs currently end before verification. Review and port required JavaScript extensions to MCP or hooks.
 3. Run account-backed provider checks with explicit spending limits. Measure task accuracy and latency independently of the deterministic fixtures.
-4. Verify signed installers, upgrades and rollback on each supported host before changing npm aliases or retiring the TypeScript reference. The preview workflow uploads unsigned test artifacts only.
+4. Verify signed installers, upgrades and rollback on each supported host before changing npm aliases or retiring the TypeScript reference. The push workflow signs portable archive digests after all platform checks. It never publishes a stable release.

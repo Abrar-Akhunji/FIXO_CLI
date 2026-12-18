@@ -716,7 +716,9 @@ impl Workspace {
                     start + line + 1
                 );
             }
-            anyhow::bail!("exact target missing from the last read. Read the relevant lines again");
+            anyhow::bail!(
+                "exact target missing from the last read. Copy a unique substring verbatim from the read result into oldString, including spaces and punctuation"
+            );
         };
         ensure!(
             all || !unique || excerpt.rfind(old) == Some(first),
@@ -747,7 +749,7 @@ impl Workspace {
         self.write(path, &source)
     }
     pub fn current(&self, path: &Path) -> Result<String> {
-        let hash = self.reads.get(path).context("read before editing")?;
+        let hash = self.reads.get(path).context("read before editing: call read_file with only path, wait for its output, then retry the edit")?;
         let file = self.resolve(path)?;
         ensure!(
             file.is_file() && file.metadata()?.len() <= 500_000,

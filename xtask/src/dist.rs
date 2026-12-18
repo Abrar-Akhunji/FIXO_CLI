@@ -251,7 +251,31 @@ pub fn archive() -> Result<()> {
                 == concat!("fixo-rs ", env!("CARGO_PKG_VERSION")),
         "extracted preview failed version check"
     );
-    check_offline_commands(&exe)?;
+    let bin_dir = unpacked.path().canonicalize()?.join("installed CLI");
+    let install = || {
+        Command::new(&exe)
+            .arg("self-install")
+            .arg(&bin_dir)
+            .current_dir(&extracted)
+            .output()
+    };
+    let first = install()?;
+    ensure!(
+        first.status.success(),
+        "installation failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let installed = bin_dir.join(binary());
+    ensure!(
+        hash_file(&installed)? == hash_file(&source)?,
+        "installed binary differs"
+    );
+    check_offline_commands(&installed)?;
+    fs::write(&installed, b"keep existing version")?;
+    ensure!(
+        !install()?.status.success() && fs::read(&installed)? == b"keep existing version",
+        "installer overwrote an existing file"
+    );
     let mut manifest = tempfile::NamedTempFile::new_in(output)?;
     writeln!(manifest, "{}  {name}", hash_file(archive.path())?)?;
     manifest.flush()?;
