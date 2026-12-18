@@ -19,7 +19,9 @@ fn read(path: &Path) -> Result<Value> {
             && path.metadata()?.len() <= 1024 * 1024,
         "invalid permission file"
     );
-    Ok(serde_json::from_slice(&fs::read(path)?)?)
+    let data: Value = serde_json::from_slice(&fs::read(path)?)?;
+    ensure!(data.is_object(), "expected a permissions object");
+    Ok(data)
 }
 fn prefix(value: &str, pattern: &str) -> bool {
     let value = value.trim();
@@ -64,20 +66,29 @@ impl Rules {
             &v1["preferences"]["permissionRules"],
             &native["permissionRules"],
         ] {
+            ensure!(
+                cfg.is_null() || cfg.is_object(),
+                "invalid scoped permissions"
+            );
             for (field, dst) in [("bash", &mut result.command), ("edit", &mut result.edit)] {
                 if let Some(rules) = cfg.get(field) {
-                    for rule in rules
+                    let entries = rules
                         .as_array()
-                        .context("invalid scoped permission rules")?
-                    {
-                        if rule["decision"] == "deny" {
-                            dst.push(
-                                rule["pattern"]
-                                    .as_str()
-                                    .context("invalid deny pattern")?
-                                    .trim()
-                                    .to_owned(),
-                            );
+                        .context("invalid scoped permission rules")?;
+                    ensure!(entries.len() <= 1024, "too many permission rules");
+                    for rule in entries {
+                        let pattern = rule["pattern"]
+                            .as_str()
+                            .context("invalid permission pattern")?
+                            .trim();
+                        ensure!(
+                            !pattern.is_empty() && pattern.len() <= 4096,
+                            "invalid permission pattern"
+                        );
+                        match rule["decision"].as_str() {
+                            Some("deny" | "ask") => dst.push(pattern.to_owned()),
+                            Some("allow") => {}
+                            _ => bail!("invalid permission decision"),
                         }
                     }
                 }
@@ -113,6 +124,13 @@ impl Rules {
                     } else {
                         (p, None)
                     };
+                    ensure!(
+                        !tool.is_empty()
+                            && tool.len() <= 128
+                            && !tool.contains(['(', ')'])
+                            && !tool.contains(char::is_whitespace),
+                        "invalid permission tool"
+                    );
                     result.tool.push((tool.to_owned(), matcher));
                 }
             }
@@ -121,6 +139,29 @@ impl Rules {
     }
     pub fn check(&self, name: &str, value: &str) -> Result<()> {
         let command = matches!(name, "run_command" | "run_command_async");
+        self.check_one(name, value, command)?;
+        if command
+            && (!self.command.is_empty()
+                || self.tool.iter().any(|(tool, _)| {
+                    matches!(
+                        tool.as_str(),
+                        "Bash" | "*" | "run_command" | "run_command_async"
+                    )
+                }))
+        {
+            for mut parts in fixo_context::shell_commands(value)? {
+                self.check_one(name, &parts.join(" "), true)?;
+                if let Some(program) = parts.first_mut()
+                    && let Some((_, base)) = program.rsplit_once(['/', '\\'])
+                {
+                    *program = base.to_owned();
+                    self.check_one(name, &parts.join(" "), true)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn check_one(&self, name: &str, value: &str, command: bool) -> Result<()> {
         let edit = matches!(
             name,
             "write_file"
@@ -181,6 +222,7 @@ impl Rules {
             "command must use the project root"
         );
         let mut text = a[key].as_str().context("missing command")?.to_owned();
+        ensure!(!text.trim().is_empty(), "empty command");
         if let Some(args) = a.get("args") {
             for arg in args.as_array().context("invalid command arguments")? {
                 text.push(' ');
@@ -241,6 +283,57 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn malformed_or_unresolved_rules_do_not_silently_grant_access() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::create_dir(root.join(".fixo"))?;
+        fs::create_dir(root.join("v2"))?;
+        let path = root.join(".fixo/permissions.json");
+        for invalid in [
+            "{",
+            "null",
+            "[]",
+            r#"{"version":2}"#,
+            r#"{"rules":"bad"}"#,
+            r#"{"rules":[{"pattern":"Bash(foo","decision":"deny"}]}"#,
+            r#"{"rules":[{"pattern":"(foo)","decision":"deny"}]}"#,
+            r#"{"rules":[{"pattern":"Bash","decision":"oops"}]}"#,
+        ] {
+            fs::write(&path, invalid)?;
+            assert!(Rules::load(root, root).is_err(), "{invalid}");
+        }
+        fs::write(&path,json!({"rules":[{"pattern":"Bash","decision":"allow"},{"pattern":"run_command_async(echo **)", "decision":"deny"},{"pattern":"web_fetch", "decision":"ask"}]}).to_string())?;
+        let profile = root.join("v2/permissions.json");
+        fs::write(
+            &profile,
+            json!({"permissionRules":{"bash":[{"pattern":"npm", "decision":"bad"}]}}).to_string(),
+        )?;
+        assert!(Rules::load(root, root).is_err());
+        fs::write(&profile,json!({"permissionRules":{"bash":[{"pattern":"npm", "decision":"ask"}]},"rules":[{"pattern":"Edit(src/**)","decision":"deny"}]}).to_string())?;
+        let rules = Rules::load(root, root)?;
+        let call = |name: &str, args: Value| ToolCall {
+            id: "1".into(),
+            name: name.into(),
+            args,
+        };
+        for blocked in [
+            call("run_command", json!({"command":"echo ok"})),
+            call("run_command_async", json!({"cmd":"echo","args":["ok"]})),
+            call("run_command", json!({"command":"npm test"})),
+            call("web_fetch", json!({"url":"https://example.org/"})),
+            call("rename_file", json!({"from":"a","to":"./src/private"})),
+            call("rename_file", json!({"from":"src/input","to":"a"})),
+        ] {
+            assert!(rules.authorize(&blocked).is_err());
+        }
+        assert!(
+            rules
+                .authorize(&call("run_command", json!({"command":"npmx test"})))
+                .is_ok()
+        );
+        Ok(())
+    }
+    #[test]
     fn config_denies_override_allow_and_aliases() -> Result<()> {
         let t = tempfile::tempdir()?;
         let root = t.path();
@@ -253,6 +346,16 @@ mod tests {
                 .check("run_command", "npm publish --access public")
                 .is_err()
         );
+        for compound in [
+            "npm test && npm publish",
+            "check | /usr/bin/npm publish --tag stable",
+            "echo ok\nnpm 'publish'",
+            "MODE=test npm    publish",
+        ] {
+            assert!(rules.check("run_command", compound).is_err(), "{compound}");
+            assert!(rules.check("run_command_async", compound).is_err());
+        }
+        assert!(rules.check("run_command", "echo 'npm publish'").is_ok());
         assert!(rules.check("delete_file", "./src/test").is_err());
         assert!(rules.check("apply_patch", "./private.rs").is_err());
         assert!(rules.check("write_file", "src-other/test").is_ok());

@@ -24,6 +24,7 @@ pub struct Grants {
     pub lsp: bool,
     pub urls: Vec<String>,
     pub searches: Vec<String>,
+    pub search_plan: super::SearchPlan,
 }
 impl Grants {
     pub fn launches_process(&self) -> bool {

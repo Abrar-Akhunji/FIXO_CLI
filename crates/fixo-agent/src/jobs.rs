@@ -134,7 +134,7 @@ fn bounded(mut row: Value, limit: usize) -> Value {
 #[derive(Default)]
 pub(super) struct Jobs {
     proposals: BTreeMap<String, tokio::sync::oneshot::Receiver<worker::Proposal>>,
-    announced: HashSet<String>,
+    announced: BTreeMap<String, &'static str>,
     grants: Vec<String>,
     jobs: BTreeMap<String, Job>,
     pub invoked: bool,
@@ -151,7 +151,7 @@ impl Jobs {
             let list = json!({"type":"string","enum":self.grants});
             defs.push(definition(
                 "run_command",
-                "Run one explicitly approved command at the workspace root. Do not use shell commands to write project files. Use write_file, str_replace or apply_patch instead.",
+                "Run one explicitly approved command at the workspace root. After 60 seconds, use the returned jobId to poll the same process. Do not use shell commands to write project files. Use write_file, str_replace or apply_patch instead.",
                 json!({"command":list,"cwd":{"type":"string"},"background":{"type":"boolean"}}),
                 &["command"],
             ));
@@ -169,19 +169,41 @@ impl Jobs {
         }
     }
     pub async fn awareness(&mut self) -> Result<String> {
-        let mut notice = String::new();
+        const HEADER: &str = "\nBackground jobs (poll for untrusted output):";
+        const TRUNCATED: &str = "\n[truncated]";
+        let mut pending = Vec::new();
         for (id, job) in &mut self.jobs {
             if job.worker.as_ref().is_some_and(|h| h.is_finished()) {
                 job.update(Duration::ZERO).await?;
             }
-            if job.result.is_none() || self.announced.insert(id.clone()) {
-                if notice.is_empty() {
-                    notice.push_str("\nBackground jobs (poll for untrusted output):");
-                }
-                notice.push_str(&format!("\n{id} {}", job.state()));
-                if self.proposals.contains_key(id) {
-                    notice.push_str(" · collect with get_command_output before finishing");
-                }
+            if job.result.is_none() || self.announced.get(id).copied() != Some(job.state()) {
+                pending.push((id, job));
+            }
+        }
+        if pending.is_empty() {
+            return Ok(String::new());
+        }
+        // Send newly finished jobs before repeating running statuses. Never copy
+        // output or command text into a system message, even on failure.
+        pending.sort_by_key(|(_, job)| job.result.is_none());
+        let mut notice = HEADER.to_owned();
+        for (id, job) in pending {
+            let mut line = format!("\n{id} {}", job.state());
+            if let Some(code) = job.result.as_ref().and_then(|r| r.exit_code) {
+                line.push_str(&format!(" (exit {code})"));
+            }
+            if self.proposals.contains_key(id)
+                && job.result.as_ref().is_none_or(CheckResult::passed)
+            {
+                line.push_str(" · collect with get_command_output before finishing");
+            }
+            if notice.len() + line.len() + TRUNCATED.len() > 1500 {
+                notice.push_str(TRUNCATED);
+                break;
+            }
+            notice.push_str(&line);
+            if job.result.is_some() {
+                self.announced.insert(id.clone(), job.state());
             }
         }
         Ok(notice)
@@ -328,54 +350,71 @@ impl Jobs {
         }
         Ok(response)
     }
+    async fn start_command(
+        &mut self,
+        req: &Request<'_>,
+        call: &ToolCall,
+        wait: Duration,
+    ) -> Result<String> {
+        let command = req.rules.command(call)?;
+        let index = self
+            .grants
+            .iter()
+            .position(|c| *c == command)
+            .context("no matching command grant")?;
+        let foreground = call.name == "run_command" && call.args["background"] != true;
+        let can_detach = self.jobs.len() < 16;
+        ensure!(foreground || can_detach, "background job limit reached");
+        ensure!(!req.cancel.is_cancelled(), "command cancelled before start");
+        let command = self.grants.remove(index);
+        self.invoked = true;
+        let cancel = req.cancel.child_token();
+        let output = Output::default();
+        let token = cancel.clone();
+        let root = req.root.to_owned();
+        let policy = req.policy;
+        let log = output.clone();
+        let started = std::time::SystemTime::now();
+        let worker = tokio::spawn(async move {
+            policy
+                .run_stream(&root, &command, Duration::from_secs(120), &token, log)
+                .await
+        });
+        let mut job = Job {
+            started,
+            cancel,
+            output,
+            worker: Some(worker),
+            result: None,
+        };
+        if foreground {
+            // Wait on a borrowed handle so expiry never cancels or repeats the command.
+            if can_detach {
+                job.update(wait).await?;
+            } else if let Some(handle) = job.worker.take() {
+                job.result = Some(handle.await?);
+            }
+            if let Some(result) = &job.result {
+                ensure!(
+                    result.passed(),
+                    "command failed {:?}: {} {}",
+                    result.exit_code,
+                    result.error.as_deref().unwrap_or_default(),
+                    result.output
+                );
+                return Ok(serde_json::to_string(result)?);
+            }
+        }
+        let id = new_id();
+        self.jobs.insert(id.clone(), job);
+        Ok(json!({"jobId":id,"status":"running","movedToBackground":foreground}).to_string())
+    }
     pub async fn execute(&mut self, req: &Request<'_>, call: &ToolCall) -> Result<String> {
         let args = &call.args;
         let name = call.name.as_str();
         let arg = |k: &str| args[k].as_str().unwrap_or_default();
         if matches!(name, "run_command" | "run_command_async") {
-            let command = req.rules.command(call)?;
-            let index = self
-                .grants
-                .iter()
-                .position(|c| *c == command)
-                .context("no matching command grant")?;
-            ensure!(!command.trim().is_empty(), "empty command");
-            let command = self.grants.remove(index);
-            let limit = Duration::from_secs(120);
-            self.invoked = true;
-            if name == "run_command" && args["background"] != true {
-                let result = req.policy.run(req.root, &command, limit, req.cancel).await;
-                ensure!(
-                    result.passed(),
-                    "command failed {:?}: {} {}",
-                    result.exit_code,
-                    result.error.unwrap_or_default(),
-                    result.output
-                );
-                return Ok(serde_json::to_string(&result)?);
-            }
-            ensure!(self.jobs.len() < 16, "background job limit reached");
-            let cancel = req.cancel.child_token();
-            let output = Output::default();
-            let token = cancel.clone();
-            let root = req.root.to_owned();
-            let policy = req.policy;
-            let log = output.clone();
-            let worker = tokio::spawn(async move {
-                policy.run_stream(&root, &command, limit, &token, log).await
-            });
-            let id = new_id();
-            self.jobs.insert(
-                id.clone(),
-                Job {
-                    started: std::time::SystemTime::now(),
-                    cancel,
-                    output,
-                    worker: Some(worker),
-                    result: None,
-                },
-            );
-            return Ok(json!({"jobId":id,"status":"running"}).to_string());
+            return self.start_command(req, call, Duration::from_secs(60)).await;
         }
         if name == "get_command_output" {
             let ids = args["task_ids"].as_array().context("no job ids")?;
@@ -526,6 +565,55 @@ mod tests {
             name: name.into(),
             args,
         }
+    }
+    #[tokio::test]
+    async fn job_notices_are_bounded_repeat_running_and_never_lose_completions() -> Result<()> {
+        let mut jobs = Jobs::default();
+        assert!(jobs.awareness().await?.is_empty());
+        for i in 0..40 {
+            let id = format!("job-{i:02}-{}", "a".repeat(32));
+            jobs.jobs.insert(
+                id,
+                Job {
+                    started: std::time::SystemTime::now(),
+                    cancel: CancellationToken::new(),
+                    output: Output::default(),
+                    worker: None,
+                    result: Some(CheckResult {
+                        command: "untrusted command".into(),
+                        exit_code: Some(7),
+                        timed_out: false,
+                        cancelled: false,
+                        duration_ms: 1,
+                        output: "untrusted body".into(),
+                        error: Some("untrusted error".into()),
+                    }),
+                },
+            );
+        }
+        let first = jobs.awareness().await?;
+        assert!(first.len() <= 1500 && first.ends_with("[truncated]"));
+        let second = jobs.awareness().await?;
+        assert!(second.len() <= 1500 && jobs.awareness().await?.is_empty());
+        let both = first + &second;
+        assert!(
+            !both.contains("untrusted command")
+                && !both.contains("untrusted body")
+                && !both.contains("untrusted error")
+        );
+        assert_eq!(both.matches("failed (exit 7)").count(), 40);
+        for id in jobs.jobs.keys() {
+            assert_eq!(both.matches(id.as_str()).count(), 1);
+        }
+        let job = jobs.jobs.values_mut().next().context("missing fixture")?;
+        job.result.as_mut().context("result")?.cancelled = true;
+        assert!(jobs.awareness().await?.contains("cancelled"));
+        assert!(jobs.awareness().await?.is_empty());
+        jobs.jobs.values_mut().next().context("job")?.result = None;
+        for _ in 0..2 {
+            assert!(jobs.awareness().await?.contains("running"));
+        }
+        Ok(())
     }
     #[tokio::test]
     async fn worker_dependencies_require_success_and_hide_secrets_at_offsets() -> Result<()> {
@@ -691,6 +779,90 @@ mod tests {
     }
     #[cfg(unix)]
     #[tokio::test]
+    async fn foreground_handoff_keeps_one_process_and_one_grant() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().to_path_buf();
+        let token = CancellationToken::new();
+        let cmd =
+            "echo once >> starts.txt && sleep 0.2 && echo line1 && echo line2 && echo problem >&2";
+        let grants = [cmd.to_string()];
+        let req = Request {
+            approvals: None,
+            root: &root,
+            context: "",
+            guidance: None,
+            grants: &Default::default(),
+            rules: &Default::default(),
+            git: &Default::default(),
+            task: "",
+            model: "",
+            resume: None,
+            mode: AgentMode::Build,
+            edits: &[],
+            commands: &grants,
+            checks: &[],
+            policy: Policy::default(),
+            workers: 0,
+            repairs: 0,
+            repair_from: &[],
+            rollback_on_failure: false,
+            syntax_check: "warn",
+            context_tokens: 64000,
+            budget: fixo_core::ToolBudget::explicit(10),
+            read_limits: Default::default(),
+            cancel: &token,
+        };
+
+        let mut jobs = Jobs::new(&grants);
+        let run = call("run_command", json!({"command":cmd}));
+        let row: Value = serde_json::from_str(
+            &jobs
+                .start_command(&req, &run, Duration::from_millis(10))
+                .await?,
+        )?;
+        assert_eq!(row["movedToBackground"], true);
+        assert!(jobs.execute(&req, &run).await.is_err());
+        let id = row["jobId"].as_str().context("job id")?;
+        for ids in [json!([]), json!(["missing"]), json!([id, id])] {
+            assert!(
+                jobs.execute(&req, &call("get_command_output", json!({"task_ids":ids})))
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(
+            jobs.execute(&req, &call("kill_command", json!({"jobId":"missing"})))
+                .await
+                .is_err()
+        );
+        let results: Value = serde_json::from_str(
+            &jobs
+                .execute(
+                    &req,
+                    &call(
+                        "get_command_output",
+                        json!({"task_ids":[id],"timeout_ms":5000}),
+                    ),
+                )
+                .await?,
+        )?;
+        assert_eq!(results[0]["status"], "completed");
+        let tail: Value = serde_json::from_str(
+            &jobs
+                .execute(
+                    &req,
+                    &call("poll_command_status", json!({"jobId":id,"tailLines":1})),
+                )
+                .await?,
+        )?;
+        assert_eq!(tail["stdout"], "line2");
+        assert_eq!(tail["stderr"], "problem");
+        assert_eq!(std::fs::read_to_string(root.join("starts.txt"))?, "once\n");
+        assert!(jobs.finish().await);
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[tokio::test]
     async fn job_cancellation() -> Result<()> {
         let root = std::env::current_dir()?;
         let token = CancellationToken::new();
@@ -770,6 +942,22 @@ mod tests {
         };
         let mut jobs = Jobs::new(&grants);
 
+        for attempt in [
+            call("run_command", json!({"command":"echo hello","cwd":".."})),
+            call(
+                "run_command_async",
+                json!({"cmd":"echo hello","cwd":"elsewhere"}),
+            ),
+            call("run_command_async", json!({"cmd":"","args":["hello"]})),
+            call("run_command", json!({"command":"","cwd":"."})),
+            call("run_command_async", json!({"cmd":"echo hello","args":[1]})),
+            call(
+                "run_command",
+                json!({"command":"echo hello","args":["extra"]}),
+            ),
+        ] {
+            assert!(jobs.execute(&req, &attempt).await.is_err());
+        }
         for payload in [
             " > a",
             " >> file",

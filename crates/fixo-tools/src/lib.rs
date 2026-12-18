@@ -278,6 +278,10 @@ impl Tools {
         match e.name {
             "read_file" => {
                 let text = self.ws.inspect(path)?;
+                ensure!(
+                    !fixo_telemetry::contains_private_key(&text),
+                    "file contains private key material"
+                );
                 let range = match (a.get("startLine"), a.get("endLine")) {
                     (None, None) => 0..text.len(),
                     (Some(start), Some(end)) => {

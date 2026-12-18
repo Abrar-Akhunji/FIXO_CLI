@@ -184,22 +184,28 @@ impl Workspace {
         self.changes = applied;
         Ok(())
     }
+    fn platform_root(&self) -> Option<&Path> {
+        self.root.ancestors().find(|dir| {
+            (dir.join("src/workspace-guard.ts").is_file() && dir.join("package.json").is_file())
+                || (dir.join("crates/fixo-workspace/src/lib.rs").is_file()
+                    && dir.join("apps/fixo/Cargo.toml").is_file())
+        })
+    }
     pub fn platform(&self) -> bool {
-        (self.root.join("src/workspace-guard.ts").is_file()
-            && self.root.join("package.json").is_file())
-            || (self.root.join("crates/fixo-workspace/src/lib.rs").is_file()
-                && self.root.join("apps/fixo/Cargo.toml").is_file())
+        self.platform_root().is_some()
     }
     pub fn ensure_editable(&self, path: &Path) -> Result<()> {
-        if !self.platform() {
+        let Some(platform) = self.platform_root() else {
             return Ok(());
-        }
-        for c in path.components() {
+        };
+        let relative = self.root.strip_prefix(platform)?.join(path);
+        for c in relative.components() {
             let name = c.as_os_str().to_string_lossy().to_lowercase();
             ensure!(
                 !matches!(
                     name.as_str(),
                     "src"
+                        | "node_modules"
                         | "dist"
                         | "crates"
                         | "apps"
@@ -210,7 +216,8 @@ impl Workspace {
                         | "cargo.lock"
                         | "rust-toolchain.toml"
                 ) && !(name.starts_with("tsconfig") && name.ends_with(".json")),
-                "protected FIXO runtime path"
+                "protected FIXO runtime path {}",
+                relative.display()
             );
         }
         Ok(())
@@ -783,6 +790,86 @@ mod tests {
         ws.delete(a)?;
         ws.undo()?;
         assert_eq!(ws.read(a)?, "original\n");
+        Ok(())
+    }
+    #[test]
+    fn protected_fixo_paths_include_nested_invocations_and_both_layouts() -> Result<()> {
+        for (manifest, source) in [
+            ("package.json", "src/workspace-guard.ts"),
+            ("apps/fixo/Cargo.toml", "crates/fixo-workspace/src/lib.rs"),
+        ] {
+            let tmp = tempfile::tempdir()?;
+            for file in [manifest, source] {
+                let file = tmp.path().join(file);
+                fs::create_dir_all(file.parent().context("parent")?)?;
+                fs::write(file, "")?;
+            }
+            let mut ws = Workspace::new(tmp.path())?;
+            for path in [
+                "sRC/a",
+                "Dist/test",
+                "Package.json",
+                "package-lock.json",
+                "TSconfig.Build.JSON",
+                "node_modules/a",
+                "crates/lib.rs",
+                "apps/fixo/new",
+                "Cargo.toml",
+                "Cargo.lock",
+                "xtask/code",
+            ] {
+                let error = ws
+                    .ensure_editable(Path::new(path))
+                    .err()
+                    .context("expected rejection")?;
+                assert!(error.to_string().contains(path));
+            }
+            for path in [
+                "README.md",
+                "docs/spec.md",
+                "tests/sample.ts",
+                "resource/file",
+                "user-src/file",
+                "subsrc/file",
+            ] {
+                ws.write(Path::new(path), "ok")?;
+            }
+            let src = tmp.path().join(source);
+            let mut nested = Workspace::new(src.parent().context("directory")?)?;
+            assert!(nested.platform());
+            assert!(nested.write(Path::new("other"), "x").is_err());
+            assert!(ws.write(&src, "x").is_err());
+        }
+        Ok(())
+    }
+    #[test]
+    fn workspace_reads_only_bounded_relative_regular_text_files() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let ws = Workspace::new(root)?;
+        fs::create_dir(root.join("dir"))?;
+        fs::write(root.join("text"), "ok")?;
+        fs::write(root.join("binary"), b"ok\0binary")?;
+        fs::write(root.join("large"), vec![b'a'; 500_001])?;
+        assert_eq!(ws.inspect(Path::new("./text"))?, "ok");
+        for file in [
+            "dir",
+            "missing",
+            "binary",
+            "large",
+            "dir/../text",
+            "../outside",
+        ] {
+            assert!(ws.inspect(Path::new(file)).is_err());
+        }
+        assert!(ws.inspect(&root.join("text")).is_err());
+        #[cfg(unix)]
+        {
+            let out = tempfile::tempdir()?;
+            fs::write(out.path().join("text"), "outside")?;
+            std::os::unix::fs::symlink(out.path(), root.join("link"))?;
+            assert!(ws.inspect(Path::new("link/text")).is_err());
+        }
         Ok(())
     }
     #[test]

@@ -49,15 +49,15 @@
   },
   "tool:run_command": {
     "owner": "fixo-tools",
-    "state": "partial",
+    "state": "corrected",
     "test": "apps/fixo/tests/native.rs",
     "case": "shell_requires_explicit_exact_grant_and_checks_changes"
   },
   "tool:run_command_async": {
     "owner": "fixo-tools",
-    "state": "partial",
-    "test": "crates/fixo-agent/src/jobs.rs",
-    "case": "background_lifecycle_and_grants"
+    "state": "corrected",
+    "test": "apps/fixo/tests/native.rs",
+    "case": "background_status_and_streams_reach_the_next_turn"
   },
   "tool:poll_command_status": {
     "owner": "fixo-tools",
@@ -139,15 +139,15 @@
   },
   "tool:web_fetch": {
     "owner": "fixo-tools",
-    "state": "partial",
+    "state": "corrected",
     "test": "crates/fixo-integrations/src/net.rs",
-    "case": "documents_have_headings_links_and_literal_code_without_scripts"
+    "case": "web_transport_refuses_redirects_binary_and_oversize_responses"
   },
   "tool:web_search": {
     "owner": "fixo-tools",
-    "state": "partial",
-    "test": "crates/fixo-integrations/src/net.rs",
-    "case": "search_decodes_and_deduplicates_result_destinations"
+    "state": "corrected",
+    "test": "crates/fixo-integrations/src/web_search.rs",
+    "case": "scoped_search_stops_at_first_usable_results_and_separates_credentials"
   },
   "tool:str_replace": {
     "owner": "fixo-tools",
@@ -307,9 +307,9 @@
   },
   "command:/review": {
     "owner": "fixo-tui",
-    "state": "partial",
+    "state": "corrected",
     "test": "apps/fixo/tests/native.rs",
-    "case": "review_views_and_skills_stay_within_the_profile"
+    "case": "local_review_covers_staged_and_unstaged_changes_without_disclosing_source"
   },
   "command:/test": {
     "owner": "fixo-tui",
@@ -745,31 +745,31 @@
   },
   "test:src/__tests__/background-awareness.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "corrected",
     "test": "crates/fixo-agent/src/jobs.rs",
-    "case": "background_lifecycle_and_grants"
+    "case": "job_notices_are_bounded_repeat_running_and_never_lose_completions"
   },
   "test:src/__tests__/background-jobs-enhancements.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "replaced",
     "test": "crates/fixo-agent/src/jobs.rs",
-    "case": "uncollected_edits_or_cancelled_workers_cannot_succeed"
+    "case": "foreground_handoff_keeps_one_process_and_one_grant"
   },
   "test:src/__tests__/background-jobs.test.ts": {
     "owner": "parity",
-    "state": "partial",
-    "test": "crates/fixo-sandbox/src/lib.rs",
-    "case": "stream_snapshots_keep_complete_recent_lines_and_independent_counters"
+    "state": "replaced",
+    "test": "crates/fixo-agent/src/jobs.rs",
+    "case": "background_lifecycle_and_grants"
   },
   "test:src/__tests__/command-parser.test.ts": {
     "owner": "parity",
-    "state": "partial",
-    "test": "apps/fixo/tests/native.rs",
-    "case": "short_flags_and_task_limits"
+    "state": "replaced",
+    "test": "crates/fixo-tools/src/rules.rs",
+    "case": "config_denies_override_allow_and_aliases"
   },
   "test:src/__tests__/command-safety-bypass.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "replaced",
     "test": "crates/fixo-agent/src/jobs.rs",
     "case": "no_shell_syntax_can_extend_an_exact_grant"
   },
@@ -1003,19 +1003,19 @@
   },
   "test:src/__tests__/parser-wasm-present.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "replaced",
     "test": "crates/fixo-context/src/lib.rs",
-    "case": "native_grammars_load"
+    "case": "native_shell_grammar_distinguishes_commands_and_quoted_arguments"
   },
   "test:src/__tests__/permission-policy.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "replaced",
     "test": "crates/fixo-tools/src/rules.rs",
-    "case": "config_denies_override_allow_and_aliases"
+    "case": "malformed_or_unresolved_rules_do_not_silently_grant_access"
   },
   "test:src/__tests__/permission-rules.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "corrected",
     "test": "apps/fixo/tests/native.rs",
     "case": "deny_wins_with_yes_and_worker_grants"
   },
@@ -1069,15 +1069,15 @@
   },
   "test:src/__tests__/redaction.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "replaced",
     "test": "crates/fixo-telemetry/src/lib.rs",
-    "case": "strips_sensitive_and_control_text"
+    "case": "scrub_provider_keys_ansi_jwt_and_multiline_credentials"
   },
   "test:src/__tests__/reliable-search.test.ts": {
     "owner": "parity",
-    "state": "partial",
-    "test": "crates/fixo-tools/src/search.rs",
-    "case": "scoped_regex_globs_and_limits"
+    "state": "replaced",
+    "test": "crates/fixo-integrations/src/web_search.rs",
+    "case": "search_skips_unavailable_services_and_reports_only_safe_failure_details"
   },
   "test:src/__tests__/replacer.test.ts": {
     "owner": "parity",
@@ -1129,9 +1129,9 @@
   },
   "test:src/__tests__/self-protection.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "corrected",
     "test": "crates/fixo-workspace/src/lib.rs",
-    "case": "self_protection_applies_only_inside_fixo"
+    "case": "protected_fixo_paths_include_nested_invocations_and_both_layouts"
   },
   "test:src/__tests__/semantic-loop-trap.test.ts": {
     "owner": "parity",
@@ -1273,9 +1273,9 @@
   },
   "test:src/__tests__/workspace-guard.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "corrected",
     "test": "crates/fixo-workspace/src/lib.rs",
-    "case": "protected_paths"
+    "case": "workspace_reads_only_bounded_relative_regular_text_files"
   },
   "test:src/__tests__/worktree.test.ts": {
     "owner": "parity",

@@ -3,6 +3,8 @@ mod external;
 pub mod hooks;
 mod locations;
 mod net;
+mod web_search;
+pub use web_search::SearchPlan;
 mod rpc;
 use anyhow::{Result, ensure};
 pub use external::{Diagnostics, Extensions, Grants, pre_save, stdio_config};

@@ -253,6 +253,9 @@ impl Client<'_> {
         }
         let args = |extra: &'static str| {
             let mut args = flags.to_vec();
+            if extra == "--patch" {
+                args.extend(["--src-prefix=a/", "--dst-prefix=b/", "--unified=3"]);
+            }
             args.extend([extra, "HEAD", "--"]);
             args.extend_from_slice(&paths);
             args
@@ -277,21 +280,12 @@ impl Client<'_> {
             summary,
             match checks {
                 Ok(_) => "Whitespace check passed".into(),
-                Err(e) => e.to_string(),
+                Err(_) => {
+                    "Git whitespace check failed. Inspect the visible changes with /diff.".into()
+                }
             },
         ];
-        for (n, line) in diff
-            .lines()
-            .enumerate()
-            .filter(|(_, line)| line.starts_with('+') && !line.starts_with("+++ "))
-        {
-            if ["TODO", "FIXME", "placeholder", "not available yet"]
-                .iter()
-                .any(|k| line.contains(k))
-            {
-                notes.push(format!("Unfinished work at diff line {}", n + 1));
-            }
-        }
+        notes.extend(review::findings(&diff));
         Ok(notes.join("\n"))
     }
     pub(super) fn chosen(&self, arg: &str, resume: &Option<String>) -> Result<String> {

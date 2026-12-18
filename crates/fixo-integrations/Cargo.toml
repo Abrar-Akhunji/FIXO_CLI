@@ -19,6 +19,7 @@ serde_yaml_ng.workspace = true
 dirs.workspace = true
 reqwest.workspace = true
 futures-util.workspace = true
+zeroize = "1"
 fixo-core.workspace = true
 fixo-sandbox.workspace = true
 anyhow.workspace = true

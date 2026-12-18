@@ -4,7 +4,7 @@ use super::*;
 use fixo_storage::credentials;
 fn validate(name: &str, profile: &Value) -> Result<()> {
     ensure!(
-        !REGISTRY.iter().any(|r| r.0 == name),
+        !REGISTRY.iter().any(|r| r.0 == name) && !matches!(name, "search-brave" | "search-tavily"),
         "cannot shadow a built-in provider"
     );
     ensure!(
@@ -157,11 +157,25 @@ pub fn setup(home: &Path, args: &Args) -> Result<Value> {
         json!({"provider":name,"model":model,"configured":true,"credential":"Use provider login ID or set an environment key"}),
     )
 }
+pub fn search_key(source: &str) -> Option<String> {
+    let (env_name, account) = match source {
+        "brave" => ("BRAVE_API_KEY", "search-brave"),
+        "tavily" => ("TAVILY_API_KEY", "search-tavily"),
+        _ => return None,
+    };
+    env::var(env_name)
+        .ok()
+        .or_else(|| credentials::get(account).ok().flatten())
+}
 pub fn credential(home: &Path, args: &Args) -> Result<Value> {
     let [_, action, name, rest @ ..] = args.words.as_slice() else {
         bail!("provider login ID | provider logout ID confirm")
     };
-    let id = identity(home, name)?;
+    let id = if matches!(name.as_str(), "search-brave" | "search-tavily") {
+        name.clone()
+    } else {
+        identity(home, name)?
+    };
     match action.as_str() {
         "login" => {
             ensure!(rest.is_empty(), "never include a key in the command line");

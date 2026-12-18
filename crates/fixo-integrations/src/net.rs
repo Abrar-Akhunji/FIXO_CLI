@@ -3,21 +3,11 @@ use anyhow::{Context, Result, ensure};
 use fixo_core::ToolCall;
 use futures_util::StreamExt;
 use reqwest::{Client, Url, redirect};
-pub(super) fn target(grants: &Grants, call: &ToolCall) -> Result<Url> {
-    let mut url = if call.name == "web_fetch" {
-        let raw = call.args["url"].as_str().context("missing URL")?;
-        ensure!(grants.urls.iter().any(|s| s == raw), "URL not approved");
-        Url::parse(raw)?
-    } else {
-        let query = call.args["query"].as_str().context("missing query")?;
-        ensure!(
-            grants.searches.iter().any(|s| s == query),
-            "query not approved"
-        );
-        let mut url = Url::parse("https://html.duckduckgo.com/html/")?;
-        url.query_pairs_mut().append_pair("q", query);
-        url
-    };
+fn target(grants: &Grants, call: &ToolCall) -> Result<Url> {
+    ensure!(call.name == "web_fetch", "expected web_fetch");
+    let raw = call.args["url"].as_str().context("missing URL")?;
+    ensure!(grants.urls.iter().any(|s| s == raw), "URL not approved");
+    let mut url = Url::parse(raw)?;
     ensure!(
         url.scheme() == "https" && url.username().is_empty() && url.password().is_none(),
         "use HTTPS without URL credentials"
@@ -25,17 +15,34 @@ pub(super) fn target(grants: &Grants, call: &ToolCall) -> Result<Url> {
     url.set_fragment(None);
     Ok(url)
 }
-pub(super) async fn execute(grants: &Grants, call: &ToolCall) -> Result<String> {
-    let url = target(grants, call)?;
-    let client = Client::builder()
+fn web_client() -> Result<Client> {
+    Ok(Client::builder()
         .redirect(redirect::Policy::none())
         .user_agent(concat!("FIXO/", env!("CARGO_PKG_VERSION")))
-        .build()?;
+        .build()?)
+}
+pub(super) async fn execute(grants: &Grants, call: &ToolCall) -> Result<String> {
+    let client = web_client()?;
+    if call.name == "web_search" {
+        let query = call.args["query"].as_str().context("missing query")?;
+        ensure!(
+            grants.searches.iter().any(|s| s == query),
+            "query not approved"
+        );
+        return grants.search_plan.search(&client, query).await;
+    }
+    let url = target(grants, call)?;
+    let (content_type, text) = receive(&client, client.get(url.clone()).build()?).await?;
+    render_response(&url, &content_type, text)
+}
+pub(super) async fn receive(
+    client: &Client,
+    request: reqwest::Request,
+) -> Result<(String, String)> {
     let result = client
-        .get(url.clone())
-        .send()
+        .execute(request)
         .await
-        .context("web request failed")?;
+        .map_err(|_| anyhow::anyhow!("web request failed"))?;
     ensure!(
         result.status().is_success(),
         "web returned HTTP {}",
@@ -50,27 +57,28 @@ pub(super) async fn execute(grants: &Grants, call: &ToolCall) -> Result<String> 
     let mut chunks = result.bytes_stream();
     let mut body = vec![];
     while let Some(chunk) = chunks.next().await {
-        let bytes = chunk?;
+        let bytes = chunk.map_err(|_| anyhow::anyhow!("failed while reading page"))?;
         ensure!(body.len() + bytes.len() <= 2_000_000, "page exceeds 2 MB");
         body.extend_from_slice(&bytes);
     }
     let text = String::from_utf8(body).context("expected UTF-8 response")?;
     ensure!(!text.contains('\0'), "binary response");
+    Ok((content_type, text))
+}
+fn render_response(url: &Url, content_type: &str, text: String) -> Result<String> {
     let html = content_type.contains("html")
         || text
             .trim_start()
             .to_ascii_lowercase()
             .starts_with("<!doctype html");
-    if call.name == "web_search" {
-        search_results(&url, &text)
-    } else if html {
-        markdown(&url, &text)
+    if html {
+        markdown(url, &text)
     } else {
         Ok(bounded(text))
     }
 }
 use scraper::{ElementRef, Html, Selector};
-fn bounded(mut text: String) -> String {
+pub(super) fn bounded(mut text: String) -> String {
     if text.len() > 60_000 {
         text.truncate(text.floor_char_boundary(60_000));
         text.push_str("\n[truncated]");
@@ -79,11 +87,24 @@ fn bounded(mut text: String) -> String {
 }
 fn link(base: &Url, href: &str) -> Option<Url> {
     let url = base.join(href).ok()?;
-    (matches!(url.scheme(), "http" | "https")
+    safe_link(&url).then_some(url)
+}
+pub(super) fn safe_link(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
         && url.username().is_empty()
         && url.password().is_none()
-        && url.as_str().len() < 4096)
-        .then_some(url)
+        && url.as_str().len() < 4096
+}
+pub(super) fn format_result(title: &str, url: &Url, desc: &str) -> String {
+    let clip = |s: &str, n| {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(n)
+            .collect::<String>()
+    };
+    format!("### [{}](<{}>)\n{}", clip(title, 240), url, clip(desc, 800))
 }
 fn block(out: &mut String) {
     while out.ends_with(' ') {
@@ -221,7 +242,7 @@ fn markdown(base: &Url, source: &str) -> Result<String> {
     ensure!(!text.is_empty(), "no readable content");
     Ok(text)
 }
-fn search_results(base: &Url, source: &str) -> Result<String> {
+pub(super) fn search_results(base: &Url, source: &str) -> Result<String> {
     let page = Html::parse_document(source);
     let title = selector("a.result__a")?;
     let snippet = selector(".result__snippet")?;
@@ -249,16 +270,8 @@ fn search_results(base: &Url, source: &str) -> Result<String> {
             };
             url = target;
         }
-        if !seen.insert(url.clone()) {
-            continue;
-        }
-        let title = a
-            .text()
-            .collect::<String>()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        if title.is_empty() {
+        let title = a.text().collect::<String>();
+        if title.trim().is_empty() || !seen.insert(url.clone()) {
             continue;
         }
         let desc = result
@@ -266,13 +279,7 @@ fn search_results(base: &Url, source: &str) -> Result<String> {
             .next()
             .map(|e| e.text().collect::<String>())
             .unwrap_or_default();
-        let desc = desc.split_whitespace().collect::<Vec<_>>().join(" ");
-        rows.push(format!(
-            "### [{}](<{}>)\n{}",
-            title.chars().take(240).collect::<String>(),
-            url,
-            desc.chars().take(800).collect::<String>()
-        ));
+        rows.push(format_result(&title, &url, &desc));
         if rows.len() == 10 {
             break;
         }
@@ -321,8 +328,57 @@ mod tests {
         assert!(search_results(&base, "challenge").is_err());
         Ok(())
     }
-    #[test]
-    fn exact_grants_and_query_encoding() -> Result<()> {
+    #[tokio::test]
+    async fn web_transport_refuses_redirects_binary_and_oversize_responses() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let client = web_client()?;
+        for (status, body, ok) in [
+            (
+                "200 OK",
+                b"<main><h1>Response</h1><script>excluded</script></main>".to_vec(),
+                true,
+            ),
+            ("302 Found", b"<h1>redirect</h1>".to_vec(), false),
+            ("404 Not Found", b"not here".to_vec(), false),
+            ("200 OK", vec![0xff], false),
+            ("200 OK", vec![0], false),
+            ("200 OK", vec![b'x'; 2_000_001], false),
+        ] {
+            let socket = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+            let url = Url::parse(&format!("http://{}/fixture", socket.local_addr()?))?;
+            let request = client
+                .get(url.clone())
+                .timeout(std::time::Duration::from_secs(3))
+                .build()?;
+            let serve = async {
+                let (mut stream, _) = socket.accept().await?;
+                let mut bytes = [0; 1024];
+                let n = stream.read(&mut bytes).await?;
+                ensure!(n > 0, "missing request");
+                stream.write_all(format!("HTTP/1.1 {status}\r\nLocation: /other\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).as_bytes()).await?;
+                stream.write_all(&body).await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (served, received) = tokio::join!(serve, receive(&client, request));
+            served?;
+            if ok {
+                let (mime, source) = received?;
+                let text = render_response(&url, &mime, source)?;
+                assert!(text.contains("# Response") && !text.contains("excluded"));
+            } else {
+                assert!(received.is_err());
+            }
+        }
+        let long = render_response(
+            &Url::parse("https://example.org/")?,
+            "text/plain",
+            "界".repeat(30_000),
+        )?;
+        assert!(long.ends_with("[truncated]") && long.len() < 61_000);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn exact_grants_and_query_encoding() -> Result<()> {
         let grants = Grants {
             urls: vec!["https://example.com/".into(), "http://example.org/".into()],
             searches: vec!["a & b".into()],
@@ -340,7 +396,9 @@ mod tests {
         }
         call.name = "web_search".into();
         call.args = serde_json::json!({"query":"a & b"});
-        assert_eq!(target(&grants, &call)?.query(), Some("q=a+%26+b"));
+        assert!(target(&grants, &call).is_err());
+        call.args["query"] = serde_json::json!("a & b extra");
+        assert!(execute(&grants, &call).await.is_err());
         Ok(())
     }
 }

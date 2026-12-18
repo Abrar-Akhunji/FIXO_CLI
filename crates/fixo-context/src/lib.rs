@@ -145,6 +145,64 @@ pub fn outline(path: &Path, source: &str, imports: bool) -> Result<Vec<String>> 
     }
     Ok(result)
 }
+/// Extra candidate spellings for command denials. These never produce a grant.
+/// Walk syntax instead of splitting quoted text on pipes, spaces or semicolons.
+pub fn shell_commands(source: &str) -> Result<Vec<Vec<String>>> {
+    anyhow::ensure!(source.len() <= 128 * 1024, "command is too large");
+    let mut parser = Parser::new();
+    parser.set_language(&grammar("sh").context("missing shell grammar")?)?;
+    let tree = parser
+        .parse(source, None)
+        .context("shell parse interrupted")?;
+    let mut commands = Vec::new();
+    let mut nodes = vec![tree.root_node()];
+    let mut total = 0usize;
+    while let Some(node) = nodes.pop() {
+        if node.kind() == "command"
+            && let Some(name) = node.child_by_field_name("name")
+        {
+            let mut cursor = node.walk();
+            let mut words = Vec::new();
+            for part in
+                std::iter::once(name).chain(node.children_by_field_name("argument", &mut cursor))
+            {
+                let raw = part.utf8_text(source.as_bytes())?;
+                total += raw.len();
+                anyhow::ensure!(
+                    total <= 256 * 1024 && commands.len() < 1024,
+                    "too many command terms"
+                );
+                let word = raw
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .or_else(|| raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                    .unwrap_or(raw);
+                words.push(word.to_owned());
+            }
+            commands.push(words);
+        }
+        for i in (0..node.named_child_count()).rev() {
+            if let Some(n) = node.named_child(i) {
+                nodes.push(n);
+            }
+        }
+    }
+    Ok(commands)
+}
+#[test]
+fn native_shell_grammar_distinguishes_commands_and_quoted_arguments() -> Result<()> {
+    let commands = shell_commands("echo 'hello && world' && /usr/bin/git status --short | cat")?;
+    assert_eq!(commands.len(), 3);
+    assert_eq!(commands[0], ["echo", "hello && world"]);
+    assert_eq!(commands[1], ["/usr/bin/git", "status", "--short"]);
+    assert_eq!(commands[2], ["cat"]);
+    assert_eq!(
+        shell_commands("MODE=test npm test\nnpm run build")?[1],
+        ["npm", "run", "build"]
+    );
+    assert!(shell_commands(&"x".repeat(128 * 1024 + 1)).is_err());
+    Ok(())
+}
 #[test]
 fn native_grammars_load() -> Result<()> {
     for ext in ["ts", "tsx", "js", "go", "rs", "py", "sh"] {

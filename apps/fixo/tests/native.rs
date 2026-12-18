@@ -3875,3 +3875,132 @@ fn search_delivers_scoped_redacted_context_around_a_distant_match() -> Result<()
     )?;
     Ok(())
 }
+
+#[test]
+fn scout_uses_only_selected_search_providers_and_exact_queries() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let mut finish = message("search failed");
+    finish["_required_text"] = json!("brave (no credential)");
+    finish["_exclude_text"] = json!("ddg (");
+    let (endpoint, server) = serve(vec![reply("web_search", json!({"query":"docs"})), finish])?;
+    let result = run(
+        cli(root)
+            .env("FIXO_API_URL", endpoint)
+            .env("BRAVE_API_KEY", "")
+            .args([
+                "--model",
+                "test",
+                "--mode",
+                "scout",
+                "--allow-search",
+                "docs",
+                "--search-provider",
+                "brave",
+                "search",
+            ]),
+        1,
+    )?;
+    server.join().map_err(|_| anyhow::anyhow!("fixture"))??;
+    assert_eq!(result["result"]["reason"], "tool failed");
+    for (call, args) in [
+        (
+            reply("web_search", json!({"query":"different"})),
+            ["--allow-search", "docs"],
+        ),
+        (
+            reply("web_fetch", json!({"url":"https://example.invalid/b"})),
+            ["--allow-url", "https://example.invalid/a"],
+        ),
+        (
+            reply("web_fetch", json!({"url":"http://example.invalid/"})),
+            ["--allow-url", "http://example.invalid/"],
+        ),
+    ] {
+        let result = agent(
+            root,
+            vec![call, message("denied")],
+            &["--mode", "scout", args[0], args[1], "look"],
+            1,
+        )?;
+        assert_eq!(result["result"]["reason"], "tool failed");
+    }
+    Ok(())
+}
+
+#[test]
+fn local_review_covers_staged_and_unstaged_changes_without_disclosing_source() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let git = |args: &[&str]| -> Result<()> {
+        let out = Command::new("git")
+            .current_dir(root)
+            .args([
+                "-c",
+                "core.hooksPath=no-hooks",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()?;
+        ensure!(out.status.success(), "Git fixture failed");
+        Ok(())
+    };
+    git(&["init"])?;
+    fs::write(root.join("a file.ts"), "// TODO remove\n")?;
+    fs::write(root.join("b.ts"), "first\n")?;
+    git(&["add", "a file.ts", "b.ts"])?;
+    git(&["commit", "-m", "base"])?;
+    fs::write(
+        root.join("a file.ts"),
+        "const password = 'private-value';   \n",
+    )?;
+    git(&["add", "a file.ts"])?;
+    fs::write(root.join("b.ts"), "first\n// FIXME later\n")?;
+    let review = run(cli(root).arg("/review"), 0)?;
+    let text = review["data"].as_str().context("review")?;
+    assert!(
+        text.contains("P1 a file.ts:1")
+            && text.contains("P3 b.ts:2")
+            && text.contains("whitespace check failed"),
+        "{text}"
+    );
+    assert_eq!(text.matches("Unfinished work").count(), 1);
+    assert!(!text.contains("private-value"));
+    Ok(())
+}
+
+#[test]
+fn excerpts_and_search_never_forward_the_middle_of_a_private_key() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::write(
+        root.join("mixed.txt"),
+        "-----BEGIN PRIVATE KEY-----\ninside-fixture\n-----END PRIVATE KEY-----\n",
+    )?;
+    fs::write(root.join("public.txt"), "inside-public\n")?;
+    let mut search = numbered(2, "search_code", json!({"query":"inside-"}));
+    search["_required_text"] = json!("file contains private key material");
+    search["_exclude_text"] = json!("inside-fixture");
+    let mut finish = message("done");
+    finish["_required_text"] = json!("inside-public");
+    finish["_exclude_text"] = json!("inside-fixture");
+    agent(
+        root,
+        vec![
+            reply(
+                "read_file",
+                json!({"path":"mixed.txt","startLine":2,"endLine":2}),
+            ),
+            search,
+            finish,
+        ],
+        &["look"],
+        1,
+    )?;
+    Ok(())
+}

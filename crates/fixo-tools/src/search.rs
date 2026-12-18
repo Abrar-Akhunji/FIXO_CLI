@@ -127,7 +127,7 @@ pub fn find(ws: &Workspace, rules: &super::Rules, a: &Value) -> Result<String> {
             let Ok(text) = fs::read_to_string(ws.resolve(rel)?) else {
                 continue;
             };
-            if text.contains('\0') {
+            if text.contains('\0') || fixo_telemetry::contains_private_key(&text) {
                 continue;
             }
             for (n, line) in text.lines().enumerate() {

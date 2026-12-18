@@ -494,6 +494,7 @@ pub async fn run(
         AgentMode::Scout => fixo_integrations::Grants {
             urls: req.grants.urls.clone(),
             searches: req.grants.searches.clone(),
+            search_plan: req.grants.search_plan.clone(),
             ..Default::default()
         },
         AgentMode::Plan => Default::default(),

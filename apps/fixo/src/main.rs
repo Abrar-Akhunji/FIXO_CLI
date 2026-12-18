@@ -3,6 +3,7 @@ mod commands;
 mod loops;
 mod mcp;
 mod providers;
+mod review;
 mod usage;
 mod worktree;
 use anyhow::{Context, Result, bail, ensure};
@@ -140,9 +141,12 @@ struct Args {
     /// Allow web_fetch for this exact HTTPS URL.
     #[arg(long)]
     allow_url: Vec<String>,
-    /// Allow web_search for this exact DuckDuckGo query.
+    /// Allow web_search for this exact query. Defaults to DuckDuckGo.
     #[arg(long)]
     allow_search: Vec<String>,
+    /// Ordered web search providers (brave,tavily,ddg). Only listed services may receive approved queries.
+    #[arg(long,value_delimiter=',',value_parser=["brave","tavily","ddg"],requires="allow_search")]
+    search_provider: Vec<String>,
     /// Permit the agent to run exactly this shell command once per task at the project root.
     #[arg(long)]
     allow_command: Vec<String>,
@@ -297,6 +301,10 @@ impl Client<'_> {
             lsp: self.args.allow_lsp,
             urls: self.args.allow_url.clone(),
             searches: self.args.allow_search.clone(),
+            search_plan: fixo_integrations::SearchPlan::new(
+                &self.args.search_provider,
+                providers::search_key,
+            )?,
         })
     }
     fn provider(&self, model: &str) -> Result<Provider> {
