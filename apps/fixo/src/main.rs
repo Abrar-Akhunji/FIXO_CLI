@@ -185,6 +185,12 @@ struct Args {
     /// Permit the agent to run exactly this shell command once per task at the project root.
     #[arg(long)]
     allow_command: Vec<String>,
+    /// Per-command deadline in seconds for approved shell commands, checks and Git operations.
+    #[arg(long,default_value_t=fixo_core::DEFAULT_COMMAND_SECONDS,value_parser=clap::value_parser!(u64).range(1..=86400))]
+    command_timeout_secs: u64,
+    /// Maximum decimal MB of visible data per verification scan or private worker copy.
+    #[arg(long,default_value_t=fixo_core::DEFAULT_WORKSPACE_BYTES/1_000_000,value_parser=clap::value_parser!(u64).range(1..=4096))]
+    workspace_limit_mb: u64,
     /// Explicitly approve a shell check. Repeat to require several.
     #[arg(long)]
     check: Vec<String>,
@@ -829,7 +835,13 @@ impl Client<'_> {
                         self.policy,
                         &token,
                         &emit,
-                        || fixo_workspace::tree_id(self.root).ok(),
+                        || {
+                            fixo_workspace::tree_id_with_limit(
+                                self.root,
+                                self.policy.workspace_bytes,
+                            )
+                            .ok()
+                        },
                     )
                     .await
                 };
@@ -1049,6 +1061,8 @@ fn select_sandbox(args: &Args, settings: &Settings, available: bool) -> Result<P
         _ => profile,
     };
     let policy = Policy {
+        command_timeout: std::time::Duration::from_secs(args.command_timeout_secs),
+        workspace_bytes: args.workspace_limit_mb * 1_000_000,
         isolate: settings.os_sandbox
             || mode == Some("os-sandbox")
             || named.is_some()
@@ -1242,7 +1256,7 @@ async fn start(args: &Args) -> Result<u8> {
         let _lock = task_lock(&home, &root, Access::Exclusive, &token).await?;
         let mut r =
             fixo_verification::verify(&root, &settings.checks, policy, &token, &emit, || {
-                fixo_workspace::tree_id(&root).ok()
+                fixo_workspace::tree_id_with_limit(&root, policy.workspace_bytes).ok()
             })
             .await;
         if r.outcome == TaskOutcome::Changed {

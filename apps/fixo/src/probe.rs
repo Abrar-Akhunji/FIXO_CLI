@@ -45,6 +45,7 @@ pub(super) async fn sandbox() -> Result<Value> {
         let policy = Policy {
             isolate: true,
             profile,
+            ..Policy::default()
         };
         let timeout = Duration::from_secs(30);
         let input = policy.run(&root, read, timeout, &cancel).await;

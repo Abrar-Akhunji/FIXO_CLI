@@ -51,6 +51,9 @@ pub enum PermissionDecision {
     Ask,
     Deny,
 }
+pub const DEFAULT_WORKSPACE_BYTES: u64 = 256_000_000;
+pub const DEFAULT_COMMAND_SECONDS: u64 = 120;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum Profile {

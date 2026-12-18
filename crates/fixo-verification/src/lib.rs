@@ -1,6 +1,6 @@
 use fixo_core::{CheckResult, Event, Publish, RunResult, TaskOutcome, VerificationStatus};
 use fixo_sandbox::Policy;
-use std::{path::Path, time::Duration};
+use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
 /// Never infer success from the contents of stdout or from a model response.
@@ -25,7 +25,8 @@ pub async fn verify(
 ) -> RunResult {
     let mut result = RunResult::new(TaskOutcome::Changed, "");
     let before = fingerprint();
-    let mut fresh = before.is_some();
+    let mut readable = before.is_some();
+    let mut fresh = readable;
     for cmd in required {
         if cancel.is_cancelled() {
             break;
@@ -33,17 +34,23 @@ pub async fn verify(
         emit(Event::Checking {
             command: cmd.clone(),
         });
-        let check = policy
-            .run(root, cmd, Duration::from_secs(120), cancel)
-            .await;
+        let check = policy.run(root, cmd, policy.command_timeout, cancel).await;
         result.checks.push(check);
         // A later check restoring the file cannot validate an earlier result.
-        fresh &= fingerprint() == before;
+        let after = fingerprint();
+        readable &= after.is_some();
+        fresh &= after == before;
     }
     result.verification = decide(
         &result.checks,
         fresh && required.len() == result.checks.len(),
     );
+    if !readable && result.verification == VerificationStatus::Stale {
+        result.reason = Some(format!(
+            "could not fingerprint the full workspace, check access, concurrent edits and --workspace-limit-mb ({} MB)",
+            policy.workspace_bytes / 1_000_000
+        ));
+    }
     result.evidence_id = before;
     if cancel.is_cancelled() {
         result.outcome = TaskOutcome::Cancelled

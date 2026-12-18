@@ -5207,3 +5207,71 @@ fn explain_reports_direct_imports_and_reverse_dependencies_without_a_provider() 
     );
     Ok(())
 }
+
+#[test]
+fn verification_requires_full_workspace_evidence_within_the_configured_limit() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    fs::write(root.join("asset.bin"), vec![7u8; 1_000_001])?;
+    let verify = |size: &str, code| {
+        run(
+            cli(root).args(["verify", "--workspace-limit-mb", size, "--check", pass()]),
+            code,
+        )
+    };
+    let small = verify("1", 1)?;
+    assert_eq!(small["result"]["verification"], "stale");
+    assert!(
+        small["result"]["reason"]
+            .as_str()
+            .is_some_and(|s| s.contains("--workspace-limit-mb")),
+        "{small}"
+    );
+    assert!(small["result"]["evidence_id"].is_null());
+    let full = verify("2", 0)?;
+    assert_eq!(full["result"]["verification"], "passed");
+    assert_eq!(
+        full["result"]["evidence_id"],
+        fixo_workspace::tree_id(root)?
+    );
+    for (flag, value) in [
+        ("--workspace-limit-mb", "0"),
+        ("--workspace-limit-mb", "4097"),
+        ("--command-timeout-secs", "0"),
+        ("--command-timeout-secs", "86401"),
+    ] {
+        assert_eq!(
+            cli(root)
+                .args(["verify", flag, value])
+                .output()?
+                .status
+                .code(),
+            Some(2)
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn verification_times_out_slow_commands_and_still_reports_following_checks() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let report = run(
+        cli(t.path()).args([
+            "verify",
+            "--command-timeout-secs",
+            "1",
+            "--check",
+            "sleep 8",
+            "--check",
+            "echo done",
+        ]),
+        1,
+    )?;
+    let checks = report["result"]["checks"].as_array().context("checks")?;
+    assert_eq!(checks.len(), 2);
+    assert_eq!(checks[0]["timed_out"], true, "{report}");
+    assert_eq!(checks[1]["exit_code"], 0);
+    assert_eq!(report["result"]["verification"], "failed");
+    Ok(())
+}

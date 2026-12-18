@@ -126,7 +126,7 @@ impl Worker {
         let writable = self.mode == AgentMode::Build && !self.edits.is_empty();
         let scratch = if writable {
             let dir = tempfile::Builder::new().prefix("fixo-worker-").tempdir()?;
-            fixo_workspace::snapshot(req.root, dir.path())?;
+            fixo_workspace::snapshot_with_limit(req.root, dir.path(), req.policy.workspace_bytes)?;
             Some(dir)
         } else {
             None

@@ -198,7 +198,7 @@ impl GitGrants {
         let verified =
             fixo_verification::verify(req.root, req.checks, req.policy, req.cancel, emit, || {
                 ws.fingerprint().ok()?;
-                fixo_workspace::tree_id(req.root).ok()
+                fixo_workspace::tree_id_with_limit(req.root, req.policy.workspace_bytes).ok()
             })
             .await;
         ensure!(verified.exit_code() == 0, "current passing checks required");

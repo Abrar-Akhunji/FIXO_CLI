@@ -87,10 +87,22 @@ impl Output {
 }
 use tokio_util::sync::CancellationToken;
 
-#[derive(Default, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct Policy {
     pub isolate: bool,
     pub profile: Profile,
+    pub command_timeout: Duration,
+    pub workspace_bytes: u64,
+}
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            isolate: false,
+            profile: Profile::default(),
+            command_timeout: Duration::from_secs(fixo_core::DEFAULT_COMMAND_SECONDS),
+            workspace_bytes: fixo_core::DEFAULT_WORKSPACE_BYTES,
+        }
+    }
 }
 #[cfg(windows)]
 pub fn backend() -> Option<&'static str> {
@@ -231,7 +243,7 @@ impl Policy {
         let result = Self::collect(
             Ok(c),
             program,
-            Duration::from_secs(120),
+            self.command_timeout,
             cancel,
             capture.clone(),
         )
@@ -502,6 +514,7 @@ mod tests {
             let result = Policy {
                 isolate: true,
                 profile,
+                ..Policy::default()
             }
             .run(
                 &root,
@@ -544,6 +557,7 @@ mod tests {
             Policy {
                 isolate: true,
                 profile,
+                ..Policy::default()
             }
             .run(&root, script, Duration::from_secs(8), &token)
         };

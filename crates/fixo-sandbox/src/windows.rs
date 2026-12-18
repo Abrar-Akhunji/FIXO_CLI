@@ -289,7 +289,7 @@ fn execute(
     }
     let snapshot = if policy.isolate {
         let dir = tempfile::Builder::new().prefix("fixo-sandbox-").tempdir()?;
-        fixo_workspace::snapshot(root, dir.path())?;
+        fixo_workspace::snapshot_with_limit(root, dir.path(), policy.workspace_bytes)?;
         let profile = Container::new()?;
         profile.grant(dir.path(), policy.profile == Profile::Devbox)?;
         Some((dir, profile))
@@ -470,6 +470,7 @@ mod tests {
             let p = Policy {
                 isolate: true,
                 profile,
+                ..Policy::default()
             };
             let token = CancellationToken::new();
             let read = p

@@ -428,7 +428,7 @@ impl Jobs {
         let started = std::time::SystemTime::now();
         let worker = tokio::spawn(async move {
             policy
-                .run_stream(&root, &command, Duration::from_secs(120), &token, log)
+                .run_stream(&root, &command, policy.command_timeout, &token, log)
                 .await
         });
         let mut job = Job {

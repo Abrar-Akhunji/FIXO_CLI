@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -906,26 +906,34 @@ impl Workspace {
 }
 /// Hash the non-ignored source tree. A partial scan must never count as evidence.
 pub fn tree_id(root: &Path) -> Result<String> {
-    scan(root, None)
+    tree_id_with_limit(root, fixo_core::DEFAULT_WORKSPACE_BYTES)
+}
+pub fn tree_id_with_limit(root: &Path, limit: u64) -> Result<String> {
+    scan(root, None, limit)
 }
 /// Copy the exact set of files covered by verification into a new private directory.
 pub fn snapshot(root: &Path, destination: &Path) -> Result<String> {
+    snapshot_with_limit(root, destination, fixo_core::DEFAULT_WORKSPACE_BYTES)
+}
+
+pub fn snapshot_with_limit(root: &Path, destination: &Path, limit: u64) -> Result<String> {
     let dest = destination.canonicalize()?;
     let root = root.canonicalize()?;
     ensure!(
         dest.is_dir() && !dest.starts_with(&root) && fs::read_dir(&dest)?.next().is_none(),
         "snapshot requires an empty destination outside the project"
     );
-    let id = scan(&root, Some(&dest))?;
+    let id = scan(&root, Some(&dest), limit)?;
     ensure!(
-        tree_id(&root)? == id && tree_id(&dest)? == id,
+        tree_id_with_limit(&root, limit)? == id && tree_id_with_limit(&dest, limit)? == id,
         "workspace changed during snapshot"
     );
     Ok(id)
 }
-fn scan(root: &Path, dest: Option<&Path>) -> Result<String> {
+fn scan(root: &Path, dest: Option<&Path>, limit: u64) -> Result<String> {
     let mut hasher = Sha256::new();
-    let mut remaining = 256_000_000usize;
+    let mut remaining = limit;
+    let mut buffer = vec![0u8; 64 * 1024];
     let mut walker = ignore::WalkBuilder::new(root);
     walker
         .require_git(false)
@@ -938,27 +946,48 @@ fn scan(root: &Path, dest: Option<&Path>) -> Result<String> {
         if !allowed(rel) || !item.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
-        let meta = path.symlink_metadata()?;
         ensure!(
-            meta.is_file() && meta.len() <= remaining as u64,
-            "workspace exceeds verification budget"
+            path.symlink_metadata()?.is_file(),
+            "workspace entry changed type"
         );
-        let bytes = fs::read(path)?;
-        remaining = remaining
-            .checked_sub(bytes.len())
-            .context("workspace exceeds verification budget")?;
-        if let Some(base) = dest {
+        let mut source = fs::File::open(path)?;
+        let meta = source.metadata()?;
+        ensure!(meta.is_file(), "not a regular workspace file");
+        remaining = remaining.checked_sub(meta.len()).with_context(||format!(
+            "workspace exceeds {limit} bytes, adjust --workspace-limit-mb or ignore generated files"
+        ))?;
+        let mut output = if let Some(base) = dest {
             let file = base.join(rel);
             fs::create_dir_all(file.parent().context("missing directory")?)?;
-            let mut f = fs::File::create_new(&file)?;
-            f.write_all(&bytes)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                f.set_permissions(fs::Permissions::from_mode(
-                    meta.permissions().mode() & 0o777,
-                ))?;
+            Some(fs::File::create_new(file)?)
+        } else {
+            None
+        };
+        // Hash exactly the bytes written. A concurrent append cannot allocate
+        // beyond the budget or be mistaken for an unchanged snapshot.
+        let mut file_hash = Sha256::new();
+        let mut unread = meta.len();
+        loop {
+            let count = source.read(&mut buffer)?;
+            if count == 0 {
+                break;
             }
+            unread = unread
+                .checked_sub(count as u64)
+                .context("file grew during workspace scan")?;
+            let chunk = &buffer[..count];
+            file_hash.update(chunk);
+            if let Some(file) = &mut output {
+                file.write_all(chunk)?;
+            }
+        }
+        ensure!(unread == 0, "file shrank during workspace scan");
+        #[cfg(unix)]
+        if let Some(file) = output {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(
+                meta.permissions().mode() & 0o777,
+            ))?;
         }
         #[cfg(unix)]
         {
@@ -967,7 +996,7 @@ fn scan(root: &Path, dest: Option<&Path>) -> Result<String> {
         }
         hasher.update(rel.as_os_str().as_encoded_bytes());
         hasher.update([0]);
-        hasher.update(Sha256::digest(&bytes));
+        hasher.update(file_hash.finalize());
     }
     Ok(format!("{:x}", hasher.finalize()))
 }
@@ -1194,6 +1223,38 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn multi_chunk_snapshots_respect_exact_limits_and_match_legacy_hashes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dest = tempfile::tempdir()?;
+        let bytes = (0..195_123usize)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>();
+        let size = bytes.len() as u64;
+        let source = root.path().join("asset.bin");
+        fs::write(&source, &bytes)?;
+        let mut legacy = Sha256::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            legacy.update((source.metadata()?.permissions().mode() & 0o777).to_le_bytes());
+        }
+        legacy.update(b"asset.bin\0");
+        legacy.update(Sha256::digest(&bytes));
+        let expected = format!("{:x}", legacy.finalize());
+        assert!(tree_id_with_limit(root.path(), size - 1).is_err());
+        assert!(snapshot_with_limit(root.path(), dest.path(), size - 1).is_err());
+        assert_eq!(
+            snapshot_with_limit(root.path(), dest.path(), size)?,
+            expected
+        );
+        assert_eq!(fs::read(dest.path().join("asset.bin"))?, bytes);
+        fs::write(root.path().join("next"), "x")?;
+        assert!(tree_id_with_limit(root.path(), size).is_err());
+        assert_ne!(tree_id_with_limit(root.path(), size + 1)?, expected);
+        Ok(())
+    }
+
     #[test]
     fn isolated_snapshot_preserves_visible_source_and_omits_ignored_data() -> Result<()> {
         let root = tempfile::tempdir()?;

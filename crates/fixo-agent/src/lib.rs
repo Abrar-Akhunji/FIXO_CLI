@@ -573,7 +573,10 @@ pub async fn run(
     };
     let initial =
         if (mode == AgentMode::Build && !req.commands.is_empty()) || active.launches_process() {
-            Some(fixo_workspace::tree_id(req.root)?)
+            Some(fixo_workspace::tree_id_with_limit(
+                req.root,
+                req.policy.workspace_bytes,
+            )?)
         } else {
             None
         };
@@ -749,7 +752,10 @@ pub async fn run(
             if tools.ws.changes.is_empty()
                 && (!(jobs.invoked || active.launches_process())
                     || initial.as_ref().is_some_and(|before| {
-                        fixo_workspace::tree_id(req.root).as_ref().ok() == Some(before)
+                        fixo_workspace::tree_id_with_limit(req.root, req.policy.workspace_bytes)
+                            .as_ref()
+                            .ok()
+                            == Some(before)
                     }))
             {
                 if mode == AgentMode::Build
@@ -772,7 +778,7 @@ pub async fn run(
                 emit,
                 || {
                     tools.ws.fingerprint().ok()?;
-                    fixo_workspace::tree_id(req.root).ok()
+                    fixo_workspace::tree_id_with_limit(req.root, req.policy.workspace_bytes).ok()
                 },
             )
             .await;
