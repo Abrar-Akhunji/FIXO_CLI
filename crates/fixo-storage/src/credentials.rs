@@ -81,8 +81,46 @@ fn with_entry<T>(vault: &Entry, consume: impl FnOnce(&str) -> Result<T>) -> Resu
         ),
     }
 }
+// macOS controls Keychain interaction for the entire process. Serialize reads,
+// explicit unlocks and writes, and never re-enable interaction if the caller
+// had already disabled it. Drop both guards before running any user callback.
+#[cfg(target_os = "macos")]
+static KEYCHAIN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(target_os = "macos")]
+fn quiet_keychain<T>(operation: impl FnOnce() -> Result<T>) -> Result<T> {
+    use security_framework::os::macos::keychain::SecKeychain;
+    let _guard = KEYCHAIN
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Keychain unavailable"))?;
+    let _quiet = SecKeychain::user_interaction_allowed()?
+        .then(SecKeychain::disable_user_interaction)
+        .transpose()?;
+    ensure!(
+        !SecKeychain::user_interaction_allowed()?,
+        "Could not disable Keychain prompts"
+    );
+    operation()
+}
+
 pub fn with_key<T>(provider: &str, consume: impl FnOnce(&str) -> Result<T>) -> Result<Option<T>> {
+    #[cfg(target_os = "macos")]
+    {
+        let key = quiet_keychain(|| with_entry(&entry(provider)?, |k| Ok(Secret::new(k.to_owned()))))
+            .context("Keychain access unavailable. Run /unlock once in fixo-rs -i, or use /connect for a session key.")?;
+        key.map(|k| consume(&k)).transpose()
+    }
+    #[cfg(not(target_os = "macos"))]
     with_entry(&entry(provider)?, consume)
+}
+
+/// Explicit interactive action only. Automatic reads must use with_key.
+pub fn unlock_key(provider: &str) -> Result<Option<Secret>> {
+    #[cfg(target_os = "macos")]
+    let _guard = KEYCHAIN
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Keychain unavailable"))?;
+    with_entry(&entry(provider)?, |key| Ok(Secret::new(key.to_owned())))
 }
 
 /// v1 JSON can contain several unrelated plaintext credentials. Clear parsed
@@ -186,6 +224,10 @@ pub fn validate_secret(secret: &str) -> Result<()> {
 }
 fn save_entry(vault: &Entry, secret: &str) -> Result<()> {
     validate_secret(secret)?;
+    #[cfg(target_os = "macos")]
+    let _guard = KEYCHAIN
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Keychain unavailable"))?;
     match vault.get_password() {
         Ok(current) => {
             ensure!(
@@ -215,6 +257,10 @@ pub fn login(provider: &str, read: impl FnOnce(&mut String) -> Result<()>) -> Re
     save_entry(&entry(provider)?, secret.trim())
 }
 pub fn logout(provider: &str) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let _guard = KEYCHAIN
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Keychain unavailable"))?;
     match entry(provider)?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(_) => bail!("could not delete the v2 credential"),
@@ -223,6 +269,22 @@ pub fn logout(provider: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn quiet_reads_restore_interaction_even_on_errors() -> Result<()> {
+        use security_framework::os::macos::keychain::SecKeychain;
+        let before = SecKeychain::user_interaction_allowed()?;
+        for fail in [false, true] {
+            let result = quiet_keychain(|| {
+                assert!(!SecKeychain::user_interaction_allowed()?);
+                ensure!(!fail, "fixture failure");
+                Ok(())
+            });
+            assert_eq!(result.is_err(), fail);
+            assert_eq!(SecKeychain::user_interaction_allowed()?, before);
+        }
+        Ok(())
+    }
     #[test]
     fn inaccessible_vault_never_reports_a_successful_write() -> Result<()> {
         let vault = Entry::new_with_credential(Box::<keyring::mock::MockCredential>::default());

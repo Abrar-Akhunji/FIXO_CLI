@@ -209,7 +209,7 @@ pub(super) fn tool_preview(
 
 /// Prefer a bounded head and tail to dropping an entire turn. A current
 /// file read can authorize an edit, so its exact contents must stay visible.
-fn shorten_outputs(messages: &mut [Message], cap: usize) -> bool {
+pub(super) fn shorten_outputs(messages: &mut [Message], cap: usize) -> bool {
     let active = messages
         .iter()
         .rposition(|m| matches!(m, Message::User { .. }))

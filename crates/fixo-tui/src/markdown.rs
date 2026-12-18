@@ -360,7 +360,7 @@ pub(super) fn layout(text: &str, width: usize) -> Vec<Line<'static>> {
             i += count;
             continue;
         } else {
-            for part in parts(row, width) {
+            for part in prose(row, width) {
                 let line = paragraph(part, width);
                 let spans = line
                     .spans
@@ -380,6 +380,66 @@ pub(super) fn layout(text: &str, width: usize) -> Vec<Line<'static>> {
     }
     out
 }
+// Prefer whole words for prose. Split only oversized words, and never split
+// an extended grapheme. Code, patch lines, and the live cursor stay literal.
+fn prose(text: &str, width: usize) -> Vec<&str> {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+    let width = width.max(1);
+    let mut lines = vec![];
+    for line in text.split('\n') {
+        let mut start = 0;
+        let mut cols = 0;
+        let mut boundary = None;
+        for (i, g) in line.grapheme_indices(true) {
+            let size = g.width();
+            if i > start && cols + size > width {
+                if g == " " {
+                    lines.push(&line[start..i]);
+                    start = i + 1;
+                    cols = 0;
+                    boundary = None;
+                    continue;
+                }
+                if let Some((at, before)) = boundary.take() {
+                    lines.push(&line[start..at]);
+                    start = at + 1;
+                    cols -= before + 1;
+                } else {
+                    lines.push(&line[start..i]);
+                    start = i;
+                    cols = 0;
+                }
+                if cols + size > width && i > start {
+                    lines.push(&line[start..i]);
+                    start = i;
+                    cols = 0;
+                }
+            }
+            if g == " " && i > start {
+                boundary = Some((i, cols));
+            }
+            cols += size;
+        }
+        if start < line.len() || line.is_empty() {
+            lines.push(&line[start..]);
+        }
+    }
+    lines
+}
+
+#[test]
+fn wraps_prose_on_spaces_but_keeps_wide_characters_and_paths() {
+    assert_eq!(
+        prose("Start by interacting with files", 15),
+        ["Start by", "interacting", "with files"]
+    );
+    assert_eq!(prose("hi 猫猫猫 ok", 5), ["hi", "猫猫", "猫 ok"]);
+    assert_eq!(prose("abcde fghij", 5), ["abcde", "fghij"]);
+    assert_eq!(prose("a\n\nb", 4), ["a", "", "b"]);
+    assert_eq!(prose("src/verylong", 5), ["src/v", "erylo", "ng"]);
+}
+
 fn parts(row: &str, width: usize) -> Vec<&str> {
     if row.is_empty() {
         vec![""]
@@ -434,7 +494,7 @@ pub(super) fn turn(role: Role, text: &str, width: usize) -> Vec<Line<'static>> {
     let body = if role == Role::Assistant {
         layout(text, inner)
     } else {
-        super::wrap(text, inner)
+        prose(text, inner)
             .into_iter()
             .map(|s| Line::from(s.to_owned()))
             .collect()

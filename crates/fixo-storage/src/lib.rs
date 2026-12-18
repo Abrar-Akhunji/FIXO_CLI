@@ -278,12 +278,23 @@ impl Store {
         Ok(())
     }
     pub fn changes(&self, cwd: &Path, id: &str) -> Result<Value> {
-        let data: String = self.db.query_row(
-            "SELECT body FROM changes WHERE id=? AND workspace=?",
-            params![id, workspace(cwd)?],
-            |r| r.get(0),
-        )?;
-        Ok(serde_json::from_str(&data)?)
+        use rusqlite::OptionalExtension;
+        let data: Option<String> = self
+            .db
+            .query_row(
+                "SELECT body FROM changes WHERE id=? AND workspace=?",
+                params![id, workspace(cwd)?],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match data {
+            Some(data) => Ok(serde_json::from_str(&data)?),
+            None => {
+                // Read-only and failed runs normally have no edit journal.
+                self.session(cwd, id)?;
+                Ok(serde_json::json!({}))
+            }
+        }
     }
     pub fn session(&self, cwd: &Path, prefix: &str) -> Result<(String, Vec<Message>)> {
         ensure!(!prefix.is_empty(), "empty session id");

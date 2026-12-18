@@ -135,9 +135,7 @@ impl Screen {
         if !self.ui.mouse_off {
             execute!(io::stdout(), EnableMouseCapture)?;
         }
-        if let Some(t) = &mut self.terminal {
-            t.clear()?;
-        }
+        self.redraw()?;
         ensure!(
             result.context("Could not launch editor")?.success(),
             "Editor cancelled · original draft kept"

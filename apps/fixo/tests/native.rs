@@ -4812,6 +4812,112 @@ fn provider_ping_uses_live_authenticated_discovery_and_never_invokes_chat() -> R
 }
 
 #[test]
+fn automatic_stream_recovery_is_bounded_and_preserves_usage() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    for data in [
+        "data: [DONE]\n\n".to_owned(),
+        format!(
+            "data: {}\n\n",
+            json!({"error":{"type":"overloaded_error","message":"sensitive upstream data"}})
+        ),
+        String::new(),
+    ] {
+        let mut answer = message("recovered");
+        answer["_expect_stream"] = json!(false);
+        answer["usage"] = json!({"prompt_tokens":12,"completion_tokens":4});
+        let result = agent(
+            temp.path(),
+            vec![json!({"_expect_stream":true,"_stream":data}), answer],
+            &["hello"],
+            0,
+        )?;
+        assert_eq!(result["result"]["response"], "recovered");
+        assert_eq!(result["result"]["usage"]["requests"], 2);
+        assert_eq!(result["result"]["usage"]["retries"], 1);
+        assert_eq!(result["result"]["usage"]["output_tokens"], 4);
+        ensure!(!result.to_string().contains("sensitive upstream"));
+    }
+    let event = json!({"choices":[{"delta":{"content":"complete"},"finish_reason":"stop"}]});
+    let usage = json!({"choices":[],"usage":{"completion_tokens":7}});
+    let result = agent(
+        temp.path(),
+        vec![json!({"_stream":format!("data: {event}\n\ndata: {usage}\n\n")})],
+        &["hello"],
+        0,
+    )?;
+    assert_eq!(result["result"]["response"], "complete");
+    assert_eq!(result["result"]["usage"]["output_tokens"], 7);
+    Ok(())
+}
+
+#[test]
+fn stream_failures_never_replay_ambiguous_calls_or_disclose_details() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut replacement = message("must not run");
+    replacement["_expect_stream"] = json!(false);
+    let call = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"write","function":{"name":"write_file","arguments":"{"}}]}}]});
+    for (prefix, kind, mode, reason) in [
+        ("".to_string(), "overloaded_error", "on", "temporarily"),
+        (
+            format!("data: {call}\n\n"),
+            "overloaded_error",
+            "auto",
+            "temporarily",
+        ),
+        (
+            "".to_string(),
+            "authentication_error",
+            "auto",
+            "rejected the key",
+        ),
+        (
+            "".to_string(),
+            "tool_use_failed",
+            "auto",
+            "invalid tool call",
+        ),
+        ("".to_string(), "rate_limit_error", "auto", "HTTP 429"),
+        (
+            "".to_string(),
+            "context_length_exceeded",
+            "auto",
+            "Context full",
+        ),
+    ] {
+        let failure = json!({"error":{"type":kind,"message":"private-response-value"}});
+        let result = agent(
+            tmp.path(),
+            vec![json!({"_stream":format!("{prefix}data: {failure}\n\n")})],
+            &[
+                "--stream-mode",
+                mode,
+                "--allow-edit",
+                "note",
+                "write a note",
+            ],
+            1,
+        )?;
+        ensure!(
+            result["result"]["reason"]
+                .as_str()
+                .is_some_and(|s| s.contains(reason)),
+            "{result}"
+        );
+        ensure!(
+            !result.to_string().contains("private-response-value")
+                && !tmp.path().join("note").exists()
+        );
+    }
+    agent(
+        tmp.path(),
+        vec![replacement],
+        &["--stream-mode", "off", "hello"],
+        0,
+    )?;
+    Ok(())
+}
+
+#[test]
 fn stream_error_after_content_fails_without_changing_files_or_retrying() -> Result<()> {
     let t = tempfile::tempdir()?;
     let root = t.path();

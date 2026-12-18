@@ -101,6 +101,19 @@ enum WriteMode {
     Live,
     Preview(Option<Draft>),
 }
+/// A single in-memory redo point. The on-disk journal remains the source of truth.
+pub struct Redo {
+    root: PathBuf,
+    ledger: String,
+    edits: Vec<(PathBuf, Change, Change)>,
+}
+impl Redo {
+    pub fn targets(&self) -> impl Iterator<Item = (&Path, bool)> {
+        self.edits
+            .iter()
+            .map(|(p, restore, _)| (p.as_path(), restore.before.is_some()))
+    }
+}
 pub struct Workspace {
     mode: WriteMode,
     journal: Option<Journal>,
@@ -851,6 +864,96 @@ impl Workspace {
         }
         Ok(format!("{:x}", hasher.finalize()))
     }
+    fn capture_redo(&self, last: bool) -> Result<Redo> {
+        let latest = self.changes.values().map(|c| c.step).max();
+        let mut edits = Vec::new();
+        let mut budget = 4usize * 1024 * 1024;
+        for (path, change) in &self.changes {
+            if last && Some(change.step) != latest {
+                continue;
+            }
+            self.check(path, change)?;
+            let before = if let Some(hash) = &change.after_hash {
+                let content = self.inspect(path)?;
+                ensure!(
+                    digest(content.as_bytes()) == *hash,
+                    "file changed during undo"
+                );
+                Some(content)
+            } else {
+                None
+            };
+            let cost = serde_json::to_vec(change)?.len() + before.as_ref().map_or(0, String::len);
+            budget = budget
+                .checked_sub(cost)
+                .context("redo snapshot too large")?;
+            let restore = Change {
+                before,
+                original_mode: change.after_mode,
+                after_hash: None,
+                after_mode: None,
+                step: 0,
+                previous: Vec::new(),
+                truncated: false,
+                grouped: false,
+            };
+            edits.push((path.clone(), restore, change.clone()));
+        }
+        Ok(Redo {
+            root: self.root.clone(),
+            ledger: String::new(),
+            edits,
+        })
+    }
+    pub fn undo_reversible(&mut self, last: bool) -> Result<(Vec<PathBuf>, Option<Redo>)> {
+        // Undo remains available for legacy, oversized and interrupted journals.
+        let mut redo = self.capture_redo(last).ok();
+        let paths = if last {
+            self.undo_last()?
+        } else {
+            let paths = self.changes.keys().cloned().collect();
+            self.undo()?;
+            paths
+        };
+        if let Some(point) = &mut redo {
+            point.ledger = digest(&serde_json::to_vec(&self.changes)?);
+            for (path, restore, original) in &mut point.edits {
+                if let Some(current) = self.changes.get(path) {
+                    restore.after_hash = current.after_hash.clone();
+                    restore.after_mode = current.after_mode;
+                } else {
+                    restore.after_hash = original.before.as_deref().map(|s| digest(s.as_bytes()));
+                    restore.after_mode = original.original_mode;
+                }
+            }
+        }
+        Ok((paths, redo))
+    }
+    pub fn redo(&mut self, mut point: Redo) -> Result<()> {
+        ensure!(
+            self.root == point.root && point.ledger == digest(&serde_json::to_vec(&self.changes)?),
+            "Edit history changed since undo. Redo cancelled."
+        );
+        for (path, restore, _) in &point.edits {
+            self.ensure_editable(path)?;
+            self.check(path, restore)
+                .context("Files changed since undo. Redo cancelled.")?;
+        }
+        // Restore destinations before removing sources in a rename.
+        point
+            .edits
+            .sort_by_key(|(_, restore, _)| restore.before.is_none());
+        for (path, restore, intended) in point.edits {
+            self.intent(&path, &intended)?;
+            let mut single = Self::new(&self.root)?;
+            single.changes.insert(path.clone(), restore);
+            single.undo()?;
+            self.record(&path, intended);
+            self.reads.remove(&path);
+            self.read_ranges.remove(&path);
+        }
+        Ok(())
+    }
     pub fn undo(&mut self) -> Result<()> {
         // Another undo may have stopped midway. Validate every remaining target
         // before restoring any, and leave already-restored files untouched.
@@ -1075,6 +1178,29 @@ mod tests {
         assert!(ws.write(p, "overwrite").is_err());
         assert!(ws.read(p).is_err());
         assert_eq!(fs::read_to_string(tmp.path().join(p))?, "external");
+        Ok(())
+    }
+    #[test]
+    fn redo_after_last_edit_and_rename_checks_every_target_first() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut ws = Workspace::new(tmp.path())?;
+        let a = Path::new("first.txt");
+        let b = Path::new("second.txt");
+        fs::write(tmp.path().join(a), "original")?;
+        ws.read(a)?;
+        ws.write(a, "revised")?;
+        ws.rename(a, b)?;
+        let (_, redo) = ws.undo_reversible(true)?;
+        assert_eq!(ws.inspect(a)?, "revised");
+        ws.redo(redo.context("missing rename redo")?)?;
+        assert_eq!(ws.inspect(b)?, "revised");
+        assert!(!tmp.path().join(a).exists());
+        let (_, redo) = ws.undo_reversible(false)?;
+        assert_eq!(ws.inspect(a)?, "original");
+        fs::write(tmp.path().join(b), "independent")?;
+        assert!(ws.redo(redo.context("missing full redo")?).is_err());
+        assert_eq!(ws.inspect(a)?, "original");
+        assert_eq!(ws.inspect(b)?, "independent");
         Ok(())
     }
     #[test]

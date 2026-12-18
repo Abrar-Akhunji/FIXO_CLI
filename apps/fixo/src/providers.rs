@@ -23,6 +23,12 @@ impl OsKeys {
     pub fn contains(&self, account: &str) -> bool {
         self.0.try_lock().is_ok_and(|map| map.contains_key(account))
     }
+    pub(super) async fn unlock(&self, id: &str, cancel: &CancellationToken) -> Result<()> {
+        self.load(id, cancel, credentials::unlock_key)
+            .await?
+            .context("No saved credential. Use /connect to add a key.")?;
+        Ok(())
+    }
     async fn read(
         &self,
         id: &str,

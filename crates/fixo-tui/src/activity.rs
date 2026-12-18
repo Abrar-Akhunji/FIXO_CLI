@@ -111,6 +111,7 @@ impl DashboardSnapshot {
 pub(super) struct Activity {
     operation: bool,
     phase: String,
+    retry_at: Option<std::time::Instant>,
     run: u64,
     usage: fixo_core::Usage,
     files: usize,
@@ -140,6 +141,7 @@ impl Activity {
         ));
     }
     pub fn apply(&mut self, event: Event) {
+        self.retry_at = None;
         match event {
             Event::Started { mode } => {
                 *self = Self {
@@ -212,6 +214,8 @@ impl Activity {
                 )
             }
             Event::Retry { attempt, delay_ms } => {
+                self.retry_at =
+                    std::time::Instant::now().checked_add(Duration::from_millis(delay_ms));
                 self.phase = if delay_ms == 0 {
                     format!("Resuming answer · {attempt}")
                 } else {
@@ -255,10 +259,18 @@ impl Activity {
     }
     pub fn status_for_width(&self, elapsed: Duration, cancelled: bool, width: usize) -> String {
         if !cancelled && self.run == 0 && self.phase.is_empty() && elapsed.as_secs() >= 2 {
-            return format!(
-                "{} Preparing request · check for an OS prompt · Esc cancel",
-                spinner(elapsed)
-            );
+            return format!("{} Preparing request · Esc to cancel", spinner(elapsed));
+        }
+        if !cancelled && let Some(retry) = self.retry_at {
+            let wait = retry.saturating_duration_since(std::time::Instant::now());
+            if !wait.is_zero() {
+                return format!(
+                    "{} Retrying in {}s · Esc to cancel",
+                    spinner(elapsed),
+                    wait.as_secs() + 1
+                );
+            }
+            return format!("{} Waiting for provider · Esc to cancel", spinner(elapsed));
         }
         if self.operation && !cancelled {
             let elapsed_label = duration(elapsed.as_millis() as u64);

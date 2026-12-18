@@ -20,7 +20,13 @@ pub fn serve(responses: Vec<Value>) -> Result<(String, thread::JoinHandle<Result
         let mut queued = responses;
         while !queued.is_empty() {
             let response = &queued[0];
-            let deadline = Instant::now() + Duration::from_secs(8);
+            // Encrypted connector tests derive keys between requests on slower CI hosts.
+            let deadline = Instant::now()
+                + Duration::from_secs(if response["_slow_unlock"] == true {
+                    35
+                } else {
+                    8
+                });
             let (mut client, _) = loop {
                 match server.accept() {
                     Ok(pair) => break pair,
@@ -112,6 +118,9 @@ pub fn serve(responses: Vec<Value>) -> Result<(String, thread::JoinHandle<Result
                 0
             };
             let response = queued.remove(index);
+            if let Some(stream) = response["_expect_stream"].as_bool() {
+                ensure!(req["stream"] == stream, "wrong response delivery mode");
+            }
             if let Some(fixture) = response["_guidance"].as_object() {
                 let system = req["messages"][0]["content"]
                     .as_str()

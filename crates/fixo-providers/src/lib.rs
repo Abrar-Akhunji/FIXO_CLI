@@ -2,12 +2,14 @@
 mod images;
 mod retry;
 mod sse;
+mod stream_error;
 use anyhow::{Context, Result, bail, ensure};
 use fixo_core::{Event, Message, Publish, Reply, ToolCall, Usage};
 use futures_util::StreamExt;
 pub use images::Attachment;
 use retry::check_cooldown;
 pub use retry::{ProviderHealth, health};
+use stream_error::{Delivery, EmptyStream};
 
 /// A previous model catalog may only be used when discovery is temporarily unavailable.
 #[derive(Debug)]
@@ -96,6 +98,7 @@ pub struct Provider {
     route: String,
     usage: Arc<Mutex<Usage>>,
     resume_attempts: u8,
+    delivery: Delivery,
     fallback: Option<Fallback>,
     models_url: String,
     images: Vec<Attachment>,
@@ -147,6 +150,7 @@ impl Provider {
             route: format!("{name}/{model}"),
             usage: Default::default(),
             resume_attempts: 0,
+            delivery: Delivery::Auto,
             fallback: None,
             models_url: format!("{}/models", base.trim_end_matches('/')),
             images: vec![],
@@ -187,6 +191,24 @@ impl Provider {
         result
     }
 
+    pub fn check_ready(&self) -> Result<()> {
+        if self.fallback.is_some() {
+            return Ok(());
+        }
+        check_cooldown(&self.url)
+    }
+    pub fn with_stream_mode(mut self, mode: &str) -> Result<Self> {
+        self.delivery = match mode {
+            "auto" => Delivery::Auto,
+            "on" => Delivery::Stream,
+            "off" => Delivery::Buffered,
+            _ => bail!("Use auto, on, or off for response delivery"),
+        };
+        if let Some(other) = &mut self.fallback {
+            other.client.delivery = self.delivery;
+        }
+        Ok(self)
+    }
     pub fn with_resume(mut self, attempts: u8) -> Self {
         self.resume_attempts = attempts.min(3);
         if let Some(other) = &mut self.fallback {
@@ -211,6 +233,7 @@ impl Provider {
         );
         ensure!(client.fallback.is_none(), "only one fallback is supported");
         client.resume_attempts = self.resume_attempts;
+        client.delivery = self.delivery;
         client.images = self.images.clone();
         self.fallback = Some(Fallback {
             name: name.to_owned(),
@@ -519,6 +542,43 @@ impl Provider {
         cancel: &CancellationToken,
         emit: &Publish<'_>,
     ) -> Result<Reply> {
+        let first = self
+            .exchange_once(system, messages, tools, cancel, emit, 2)
+            .await;
+        let Err(ref error) = first else { return first };
+        let Some(empty) = error.downcast_ref::<EmptyStream>() else {
+            return first;
+        };
+        if self.delivery != Delivery::Auto || empty.usage.retries >= 2 {
+            return first;
+        }
+        let mut previous = empty.usage;
+        previous.requests = 1;
+        previous.retries += 1;
+        let mut buffered = self.clone();
+        buffered.delivery = Delivery::Buffered;
+        emit(Event::Retry {
+            attempt: previous.retries as u8,
+            delay_ms: 250,
+        });
+        tokio::select! {biased;_=cancel.cancelled()=>bail!("cancelled"),_=tokio::time::sleep(Duration::from_millis(250))=>{}}
+        // Do not switch providers if the replacement request fails.
+        let mut reply = buffered
+            .exchange_once(system, messages, tools, cancel, emit, 0)
+            .await
+            .map_err(|e| anyhow::anyhow!("Buffered recovery failed: {e}"))?;
+        reply.usage.add(previous);
+        Ok(reply)
+    }
+    async fn exchange_once(
+        &self,
+        system: &str,
+        messages: &[Message],
+        tools: &[Value],
+        cancel: &CancellationToken,
+        emit: &Publish<'_>,
+        retry_limit: u8,
+    ) -> Result<Reply> {
         let work = async {
             let started = Instant::now();
             check_cooldown(&self.url).map_err(|e| Temporary {
@@ -537,6 +597,9 @@ impl Provider {
                 if tools.is_empty() {
                     body["reasoning_effort"] = json!("low");
                 }
+            }
+            if self.delivery == Delivery::Buffered {
+                body["stream"] = json!(false);
             }
             images::attach(&mut body, &self.images, self.anthropic)?;
             let req = self.authenticate(self.client.post(&self.url).json(&body));
@@ -559,7 +622,7 @@ impl Provider {
                     Err(e) if e.is_connect() => retry::wait(retries, None),
                     _ => None,
                 };
-                if retries < 2
+                if retries < retry_limit
                     && let Some(delay) = delay
                 {
                     retries += 1;
@@ -584,7 +647,17 @@ impl Provider {
             if retry::transient(status) {
                 retry::failed(&self.url, status, retry::after(&response));
                 return Err(Temporary {
-                    reason: format!("provider returned HTTP {status}"),
+                    reason: if status == 429 {
+                        format!(
+                            "Rate limit reached (HTTP 429). {}. Wait or switch providers.",
+                            check_cooldown(&self.url)
+                                .err()
+                                .map(|e| e.to_string())
+                                .unwrap_or_default()
+                        )
+                    } else {
+                        format!("provider returned HTTP {status}")
+                    },
                     retries,
                 }
                 .into());
@@ -603,6 +676,7 @@ impl Provider {
             let mut buf = Vec::new();
             let mut total = 0;
             let mut state = StreamState::default();
+            state.usage.retries = retries.into();
             let mut decoder = sse::Decoder::default();
             while let Some(chunk) = stream.next().await {
                 let chunk = match chunk {
@@ -615,12 +689,23 @@ impl Provider {
                     {
                         break;
                     }
-                    other => other?,
+                    Err(_) if sse && state.can_restart() && decoder.at_boundary() => {
+                        return Err(state.empty_error());
+                    }
+                    Err(_) => bail!(
+                        "Connection lost during the provider response. No partial call was run."
+                    ),
+                    Ok(bytes) => bytes,
                 };
                 total += chunk.len();
                 ensure!(total <= 8 * 1024 * 1024, "response over 8 MiB");
                 if sse {
-                    decoder.push(&chunk, &mut state, self.anthropic, emit)?
+                    if let Err(e) = decoder.push(&chunk, &mut state, self.anthropic, emit) {
+                        if e.to_string().contains("HTTP 429") {
+                            retry::failed(&self.url, 429, None);
+                        }
+                        return Err(e);
+                    }
                 } else {
                     buf.extend_from_slice(&chunk)
                 }
@@ -629,6 +714,12 @@ impl Provider {
                 parse_json(&serde_json::from_slice(&buf)?, self.anthropic)?
             } else {
                 decoder.finish(&mut state, self.anthropic, emit)?;
+                if state.explicit_stop && state.parts.is_empty() && !state.text.trim().is_empty() {
+                    state.finished = true;
+                }
+                if state.can_restart() && (total == 0 || state.finished) {
+                    return Err(state.empty_error());
+                }
                 if state.limited {
                     ensure!(
                         state.parts.is_empty(),
@@ -813,7 +904,9 @@ fn output_limited(reason: Option<&str>) -> Result<bool> {
     }
 }
 fn parse_json(data: &Value, anthropic: bool) -> Result<Reply> {
-    ensure!(data["error"].is_null(), "provider error in response");
+    if !data["error"].is_null() || data["type"] == "error" {
+        return Err(stream_error::classify(data, None));
+    }
     let mut r = Reply::default();
     record_usage(&mut r.usage, data);
     if anthropic {
@@ -886,9 +979,20 @@ struct StreamState {
     text: String,
     parts: BTreeMap<u64, (String, String, String)>,
     finished: bool,
+    explicit_stop: bool,
     limited: bool,
 }
 impl StreamState {
+    fn can_restart(&self) -> bool {
+        self.text.is_empty() && self.parts.is_empty() && !self.limited && !self.explicit_stop
+    }
+    fn empty_error(&self) -> anyhow::Error {
+        EmptyStream {
+            usage: self.usage,
+            reason: "Stream ended without an answer. Try /stream off.",
+        }
+        .into()
+    }
     fn event(&mut self, payload: &str, anthropic: bool, emit: &Publish<'_>) -> Result<()> {
         let payload = payload.trim();
         ensure!(!self.finished, "data after stream completion");
@@ -910,15 +1014,21 @@ impl StreamState {
             "unexpected provider stream format"
         );
         record_usage(&mut self.usage, &v);
-        ensure!(
-            v["error"].is_null() && v["type"] != "error",
-            "provider error in stream"
-        );
+        if !v["error"].is_null() || v["type"] == "error" {
+            return Err(stream_error::classify(&v, Some(self)));
+        }
         let first = &v["choices"][0];
         let stop = first["finish_reason"]
             .as_str()
             .or_else(|| v["delta"]["stop_reason"].as_str());
         self.limited |= output_limited(stop)?;
+        if !anthropic {
+            ensure!(
+                !self.explicit_stop || first.is_null(),
+                "unexpected content after stop"
+            );
+            self.explicit_stop = self.explicit_stop || stop == Some("stop");
+        }
         if !anthropic {
             validate_tool_fields(&first["delta"])?;
             ensure!(

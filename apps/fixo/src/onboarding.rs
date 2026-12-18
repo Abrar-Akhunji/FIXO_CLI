@@ -145,7 +145,7 @@ impl Client<'_> {
             } else if self.os_keys.contains(&id) {
                 "OS key unlocked for this session · /lock to clear"
             } else {
-                "OS key not loaded"
+                "OS key not loaded · /unlock to authorize a saved key"
             }
         };
         let saved = self.store.preference("default_provider")?;

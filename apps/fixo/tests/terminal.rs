@@ -21,7 +21,10 @@ impl Drop for Process {
     }
 }
 fn receive(master: &mut File, expected: &str) -> Result<String> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    receive_with_timeout(master, expected, Duration::from_secs(5))
+}
+fn receive_with_timeout(master: &mut File, expected: &str, timeout: Duration) -> Result<String> {
+    let deadline = Instant::now() + timeout;
     let mut seen = vec![];
     // Ratatui can skip unchanged spaces with cursor movements. Decode the
     // rendered cells as well as checking the raw alternate-screen controls.
@@ -406,8 +409,10 @@ fn connector_encrypts_unlocks_and_authenticates_after_restart() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     let auth = "authorization: bearer synthetic-secret";
-    let catalog = serde_json::json!({"_models":true,"_auth":auth,"data":[{"id":"test"}]});
+    let catalog =
+        serde_json::json!({"_slow_unlock":true,"_models":true,"_auth":auth,"data":[{"id":"test"}]});
     let mut chat = message("credential-confirmed");
+    chat["_slow_unlock"] = true.into();
     chat["_auth"] = auth.into();
     let (url, server) = serve(vec![catalog.clone(), catalog.clone(), catalog, chat])?;
     let (mut m, mut child) = isolated_terminal(root, &[], None)?;
@@ -441,7 +446,7 @@ fn connector_encrypts_unlocks_and_authenticates_after_restart() -> Result<()> {
     let out = receive(&mut m, "onfirm")?;
     ensure!(!out.contains("sample phrase"));
     m.write_all(b"sample phrase for tests\r")?;
-    receive(&mut m, "Defaults saved")?;
+    receive_with_timeout(&mut m, "Defaults saved", Duration::from_secs(25))?;
     m.write_all(b"\x11")?;
     receive(&mut m, "\x1b[?1049l")?;
     ensure!(child.0.wait()?.success());
@@ -453,13 +458,13 @@ fn connector_encrypts_unlocks_and_authenticates_after_restart() -> Result<()> {
     m.write_all(b"/connect test\r")?;
     receive(&mut m, "cancel")?;
     m.write_all(b"sample phrase for tests\r")?;
-    receive(&mut m, "reachable")?;
+    receive_with_timeout(&mut m, "reachable", Duration::from_secs(25))?;
     m.write_all(b"/lock\r")?;
     receive(&mut m, "cleared")?;
     m.write_all(b"answer now\r")?;
     receive(&mut m, "cancel")?;
     m.write_all(b"sample phrase for tests\r")?;
-    receive(&mut m, "credential-confirmed")?;
+    receive_with_timeout(&mut m, "credential-confirmed", Duration::from_secs(25))?;
     m.write_all(b"\x11")?;
     receive(&mut m, "\x1b[?1049l")?;
     ensure!(child.0.wait()?.success());
@@ -563,6 +568,120 @@ fn project_question_recovers_empty_scopes_in_the_terminal() -> Result<()> {
     server
         .join()
         .map_err(|_| anyhow::anyhow!("project fixture"))??;
+    Ok(())
+}
+
+#[test]
+fn short_prompts_rate_limits_and_empty_undo_work_in_one_conversation() -> Result<()> {
+    use common::{message, serve};
+    use serde_json::json;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    std::fs::create_dir(root.join("src"))?;
+    std::fs::write(root.join("src/main.rs"), "fn main(){compare_prices()}")?;
+    std::fs::write(
+        root.join("README.md"),
+        "# Pantry\nCompare grocery prices from two CSV files and select the cheapest store for each product.",
+    )?;
+    let mut brief = message("Pantry compares prices.\nIt reads offers.\nStart in src/main.rs.");
+    brief["_tools"] = json!([]);
+    brief["_required_text"] = json!("compare_prices");
+    let (url, worker) = serve(vec![
+        brief,
+        json!({"_http":429,"_retry_after":"36","_tools":["read_file","search_code","list_dir"],"_exclude_text":"compare_prices"}),
+    ])?;
+    let (mut m, mut child) =
+        isolated_terminal(root, &["--provider", "groq", "--model", "test"], Some(&url))?;
+    receive(&mut m, "Alt+Enter")?;
+    m.write_all(b"explain me this repo in 3 line\r")?;
+    receive(&mut m, "Pantry compares")?;
+    m.write_all(b"hwts up bro\r")?;
+    receive(&mut m, "Ready to keep")?;
+    m.write_all(b"Can you identify three critical issues in this entire project and give it to me in three lines that I can easily understand as a non-tech person?\r")?;
+    receive(&mut m, "HTTP 429")?;
+    m.write_all(b"/retry\r")?;
+    receive(&mut m, "Reattach")?;
+    m.write_all(b"\r")?;
+    receive(&mut m, "Draft kept.")?;
+    m.write_all(b"\x03/undo\r")?;
+    let out = receive(&mut m, "No tracked edits")?;
+    ensure!(!out.contains("Query returned no rows"));
+    m.write_all(b"\x11")?;
+    ensure!(child.0.wait()?.success());
+    worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("rate limit fixture"))??;
+    ensure!(
+        fixo_storage::Store::open(&root.join(".state"))?
+            .list(root)?
+            .len()
+            == 2
+    );
+    Ok(())
+}
+
+#[test]
+fn accessible_stream_recovery_then_manual_buffered_mode() -> Result<()> {
+    use common::{message, serve};
+    use serde_json::json;
+    let tmp = tempfile::tempdir()?;
+    let mut answer = message("Recovered safely");
+    answer["_expect_stream"] = json!(false);
+    let mut buffered = message("Buffered answer");
+    buffered["_expect_stream"] = json!(false);
+    let (url, worker) = serve(vec![
+        json!({"_stream":"data: {\"error\":{\"type\":\"server_error\"}}\n\n"}),
+        answer,
+        buffered,
+    ])?;
+    let (mut m, mut child) = isolated_terminal(
+        tmp.path(),
+        &["--accessible", "--provider", "groq", "--model", "test"],
+        Some(&url),
+    )?;
+    receive(&mut m, "/help")?;
+    m.write_all(b"Show the result\r")?;
+    receive(&mut m, "Recovered safely")?;
+    m.write_all(b"/stream\r")?;
+    receive(&mut m, "blank cancels")?;
+    m.write_all(b"3\r")?;
+    receive(&mut m, "Streaming off")?;
+    m.write_all(b"Show another result\r")?;
+    receive(&mut m, "Buffered answer")?;
+    m.write_all(b"/exit\r")?;
+    ensure!(child.0.wait()?.success());
+    worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("stream fixture"))??;
+    Ok(())
+}
+
+#[test]
+fn accessible_retry_requires_an_explicit_confirmation() -> Result<()> {
+    use common::{message, serve};
+    let tmp = tempfile::tempdir()?;
+    let mut next = message("recovered-accessibly");
+    next["_required_text"] = "previously failed".into();
+    let (url, worker) = serve(vec![serde_json::json!({"_http":413}), next])?;
+    let (mut m, mut child) = isolated_terminal(
+        tmp.path(),
+        &["--accessible", "--provider", "groq", "--model", "test"],
+        Some(&url),
+    )?;
+    receive(&mut m, "/help")?;
+    m.write_all(b"previously failed\r")?;
+    receive(&mut m, "Use /retry")?;
+    m.write_all(b"/retry\r")?;
+    receive(&mut m, "Type send")?;
+    m.write_all(b"\r/retry\r")?;
+    receive(&mut m, "Type send")?;
+    m.write_all(b"send\r")?;
+    receive(&mut m, "recovered-accessibly")?;
+    m.write_all(b"/exit\r")?;
+    ensure!(child.0.wait()?.success());
+    worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("accessible retry fixture"))??;
     Ok(())
 }
 
@@ -828,7 +947,12 @@ fn stash_restore_and_edit_history_preserve_the_draft_without_submitting() -> Res
     let tmp = tempfile::tempdir()?;
     let (mut m, mut child) = isolated_terminal(tmp.path(), &[], None)?;
     receive(&mut m, "Alt+Enter")?;
-    m.write_all(b"waiting-draft\x18s")?;
+    m.write_all(b"waiting-draft")?;
+    receive(&mut m, "draft")?;
+    m.write_all(b"\x0c")?;
+    let redrawn = receive(&mut m, "waiting-draft")?;
+    ensure!(!redrawn.contains("\x1b[6n"));
+    m.write_all(b"\x18s")?;
     receive(&mut m, "Draft saved")?;
     m.write_all(b"\x18r")?;
     receive(&mut m, "restore to composer")?;
@@ -921,6 +1045,15 @@ fn fullscreen_edits_require_deliberate_local_approval() -> Result<()> {
             if approved { "finished" } else { "tool failed" },
         )?;
         ensure!(root.join("review.txt").exists() == approved);
+        if approved {
+            let original = std::fs::read(root.join("review.txt"))?;
+            master.write_all(b"/undo\r")?;
+            receive(&mut master, "Restored tracked edits")?;
+            ensure!(!root.join("review.txt").exists());
+            master.write_all(b"/redo\r")?;
+            receive(&mut master, "Reapplied tracked edits")?;
+            ensure!(std::fs::read(root.join("review.txt"))? == original);
+        }
         master.write_all(b"/exit\r")?;
         receive(&mut master, "\x1b[?1049l")?;
         ensure!(child.0.wait()?.success());

@@ -192,6 +192,18 @@ fn overview_question(task: &str) -> bool {
     for prefix in ["please ", "can you ", "could you ", "would you ", "please "] {
         q = q.strip_prefix(prefix).unwrap_or(q);
     }
+    for suffix in [
+        " in 3 lines",
+        " in 3 line",
+        " in three lines",
+        " in three sentences",
+        " in 3 sentences",
+    ] {
+        if let Some(short) = q.strip_suffix(suffix) {
+            q = short.trim_end();
+            break;
+        }
+    }
     let Some(subject) = [
         "explain me ",
         "explain ",
@@ -255,11 +267,17 @@ fn project_language_question(task: &str) -> bool {
 fn read_only(task: &str) -> bool {
     let lower = task.to_lowercase();
     let lower = lower.trim().trim_start_matches("please ");
-    let first = lower.split_whitespace().next().unwrap_or("");
+    let direct = ["can you ", "could you ", "would you "]
+        .into_iter()
+        .find_map(|prefix| lower.strip_prefix(prefix))
+        .unwrap_or(lower)
+        .trim_start_matches("please ");
+    let first = direct.split_whitespace().next().unwrap_or("");
     (overview_question(task)
         || matches!(
             first,
             "review"
+                | "identify"
                 | "explain"
                 | "show"
                 | "where"
@@ -672,6 +690,7 @@ pub async fn run(
             jobs: jobs.running(),
         });
     };
+    let turn_start = history.len();
     history.push(Message::User {
         text: display_text(&task),
     });
@@ -722,13 +741,45 @@ pub async fn run(
     } else {
         Default::default()
     };
+    // A short, standalone project review needs fresh evidence, not yesterday's
+    // tool output. Keep the full timeline in storage, including failed runs.
+    let short_review = can_sample && !active.launches_process() && {
+        let q = task.to_ascii_lowercase();
+        [
+            "three lines",
+            "3 lines",
+            "three short lines",
+            "3 short lines",
+        ]
+        .iter()
+        .any(|s| q.contains(s))
+            && [
+                "this project",
+                "this entire project",
+                "this repo",
+                "this codebase",
+            ]
+            .iter()
+            .any(|s| q.contains(s))
+            && ["issues", "bugs", "problems", "risks"]
+                .iter()
+                .any(|s| q.contains(s))
+            && !["previous", "earlier", "above", "last time", "as before"]
+                .iter()
+                .any(|s| q.contains(s))
+    };
     let mut turns = budget::Turns::default();
     let mut result = 'turn: loop {
         if req.cancel.is_cancelled() {
             break RunResult::new(TaskOutcome::Cancelled, "Cancelled");
         }
-        let projected = match budget::for_model(
-            &history,
+        let context = if short_review || overview.has_summary_and_source {
+            &history[turn_start..]
+        } else {
+            &history[..]
+        };
+        let mut projected = match budget::for_model(
+            context,
             req.model,
             req.context_tokens,
             provider.image_count(),
@@ -736,6 +787,9 @@ pub async fn run(
             Ok(p) => p,
             Err(e) => break stop(&e.to_string()),
         };
+        if short_review {
+            budget::shorten_outputs(&mut projected, 1200);
+        }
         stats.history_shortened |= projected.len()<history.len() || projected.iter().zip(&history).any(|(a,b)|matches!((a,b),(Message::Tool{text:x,..},Message::Tool{text:y,..}) if x.len()<y.len()));
         let can_review = req.approvals.is_some()
             && (!req.policy.isolate || req.policy.profile == fixo_core::Profile::Devbox);
@@ -762,6 +816,15 @@ pub async fn run(
         );
         system.push(' ');
         system.push_str(reply_guidance);
+        if short_review {
+            defs.retain(|t| {
+                matches!(
+                    t["function"]["name"].as_str(),
+                    Some("list_dir" | "read_file" | "search_code")
+                )
+            });
+            system.push_str(" Give up to three evidence-backed issues, one short plain-language line each with the file and impact. Inspect targeted source snippets, batch independent reads, avoid repeated searches, and stop once sufficient. If fewer issues are supported, say so. Never imply a full audit.");
+        }
         if !overview.text.is_empty() {
             if overview.has_summary_and_source && matches!(style.as_str(), None | Some("brief")) {
                 defs.clear();
@@ -773,7 +836,7 @@ pub async fn run(
             system.push_str(&overview.text);
             system.push('\n');
             if defs.is_empty() {
-                system.push_str("Reply with exactly three one-sentence bullets, under 65 words total, in plain language. No headings or extra sections. Line 1: documented purpose with README reference. Line 2: what the displayed code actually shows with its path. Line 3: one practical next step. Stop there.");
+                system.push_str("Reply with exactly three short lines, each one sentence under 14 words in plain language. No headings or extra sections. Line 1: documented purpose with README reference. Line 2: what the displayed code actually shows with its path. Line 3: one practical next step. Stop there.");
             }
         }
         if mode == AgentMode::Build && can_review {
@@ -1398,6 +1461,30 @@ mod tests {
         ] {
             assert!(!requested_plan(task), "{task}")
         }
+    }
+    #[test]
+    fn screenshot_prompts_stay_brief_and_read_only() {
+        assert!(overview_question("explain me this repo in 3 line"));
+        assert!(overview_question(
+            "Please explain the project in three lines."
+        ));
+        assert!(!overview_question(
+            "Explain this repo in 3 lines and change the README"
+        ));
+        assert_eq!(
+            route(
+                AgentMode::Build,
+                "Can you identify three critical issues in this entire project and give it to me in three lines that I can easily understand as a non-tech person?"
+            ),
+            AgentMode::Explore
+        );
+        assert_eq!(
+            route(
+                AgentMode::Build,
+                "Can you identify three issues and fix them?"
+            ),
+            AgentMode::Build
+        );
     }
     #[test]
     fn read_only_explanations_and_explicit_write_requests() {

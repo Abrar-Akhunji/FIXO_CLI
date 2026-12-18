@@ -50,7 +50,7 @@ fixo-rs setup
 
 For guided setup, run `fixo-rs` and type `/connect` or `/connect openrouter`. Choose where to keep the API key, enter it at the hidden prompt, then pick a model. If the OS credential store is unavailable, choose **Encrypt a key locally with a passphrase** or **Use a key for this session only**. Use **Test access before saving** to catch rejected credentials. Saving the provider and model as defaults is a separate choice.
 
-On macOS, Keychain may ask for access the first time you use a provider. Choose **Allow** to use the saved key for this CLI session. FIXO reuses that key in memory for follow-up requests. `/lock` clears the in-memory key without deleting the saved login. A new process or a provider switch can require approval again.
+On macOS, ordinary requests check Keychain without opening a password dialog. If macOS requires your approval, type **`/unlock`** in the terminal and authorize access in the system dialog. Review the restored draft before sending. FIXO reuses the key for this session. `/lock` clears the in-memory key. You can also choose a temporary key in `/connect`.
 
 Use `/connect status` to see the active selection without opening Keychain, `/connect test` to check access without sending a chat, and `/model save` to keep the current model. OpenRouter checks the key directly. Other providers may expose public catalogs, so a successful check alone cannot guarantee model access. For [custom endpoints and local inference](docs/migration/README.md#provider-configuration), use `/connect add`.
 
@@ -112,7 +112,9 @@ Run `fixo-rs -i "Explain the test failures"` to edit a draft before submitting i
 | Revisit a turn or branch the conversation | `/timeline` keeps project files unchanged |
 | Copy an answer or save a conversation | `/copy`, `/export notes.md` |
 | Choose answer length | `/style brief`, `/style balanced`, `/style detailed` |
-| Edit a failed prompt before resending | `/retry` in full screen, then review and press Enter |
+| Recover a failed response | `/retry` to review before sending, `/providers health` to check the wait after a rate limit |
+| Change response delivery | `/stream auto`, `/stream off` for a buffered answer, `/stream on` for streaming only |
+| Restore tracked edits | `/undo last`, `/undo`, `/redo` in the current session |
 | Understand the project | `/index`, `/find SYMBOL`, `/explain PATH` |
 | Plan before editing | `/plan TASK`, `/view-plan`, `/run-plan REVISION` |
 | Review work | `/diff`, `/review`, `/test`, `/fix-tests` |

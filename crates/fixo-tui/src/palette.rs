@@ -83,7 +83,7 @@ impl Menu {
 }
 fn description(cmd: &str) -> &'static str {
     match cmd {
-        "/unlock" => "Unlock your encrypted provider key",
+        "/unlock" => "Authorize the saved OS key or unlock an encrypted key",
         "/lock" => "Clear the session key from memory",
         "/setup" | "/connector" | "/connectors" | "/connect" | "/auth" | "/login" => {
             "Connect a provider and choose a model"
@@ -108,6 +108,7 @@ fn description(cmd: &str) -> &'static str {
         "/show-run" => "Inspect a saved run",
         "/diff" => "Review tracked changes",
         "/undo" => "Restore tracked edits",
+        "/redo" => "Reapply the last undo in this session",
         "/view" => "Open a file or paste",
         "/index" => "Build a local symbol index",
         "/map" => "Show the repository map",
@@ -146,6 +147,7 @@ fn description(cmd: &str) -> &'static str {
         "/timeline" => "Inspect a turn or branch the conversation",
         "/terminal-setup" => "Check screen, color, keyboard and clipboard",
         "/start" => "Choose a task or set up FIXO",
+        "/stream" => "Change response delivery or work around stream errors",
         "/style" => "Choose how detailed answers should be",
         "/overview" => "See project files and README locally",
         "/retry" => "Review the last failed prompt before resending",
@@ -210,6 +212,8 @@ impl Screen {
                 "/models"
                     | "/terminal-setup"
                     | "/timeline"
+                    | "/stream"
+                    | "/unlock"
                     | "/btw"
                     | "/drafts"
                     | "/editor"

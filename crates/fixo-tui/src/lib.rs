@@ -268,6 +268,7 @@ pub struct Screen {
     workspace: String,
     last_answer: String,
     plain_review: bool,
+    cooldown: Option<std::time::Instant>,
     transcript: markdown::Transcript,
     input: Editor,
     drafts: drafts::Drafts,
@@ -292,6 +293,7 @@ impl Screen {
             workspace: String::new(),
             last_answer: String::new(),
             plain_review: false,
+            cooldown: None,
             transcript: Default::default(),
             input: Editor::default(),
             drafts: Default::default(),
@@ -627,6 +629,10 @@ impl Screen {
             "Ctrl+X E or F7   Open external editor",
             "Ctrl+X Y         Copy latest answer",
             "Ctrl+X H         Conversation timeline",
+            "Ctrl+O           Open recent sessions",
+            "Ctrl+L           Redraw screen",
+            "Ctrl+X P         Retry a failed prompt",
+            "Ctrl+X Q         Quit",
             "Ctrl+X then M    Switch model",
             "Ctrl+X then L    Open sessions",
             "Ctrl+X then N    New session",
@@ -809,6 +815,22 @@ impl Screen {
         })?;
         Ok(())
     }
+    // Terminal::clear queries the cursor. Multiplexers and PTYs can ignore
+    // that query, swallowing typed keys while the terminal waits for a reply.
+    fn redraw(&mut self) -> Result<()> {
+        if self.terminal.is_some() {
+            execute!(
+                io::stdout(),
+                terminal::Clear(terminal::ClearType::All),
+                crossterm::cursor::MoveTo(0, 0)
+            )?;
+            self.terminal = Some(Terminal::new(CrosstermBackend::new(io::stdout()))?);
+        }
+        Ok(())
+    }
+    pub fn set_cooldown(&mut self, wait: Duration) {
+        self.cooldown = (!wait.is_zero()).then(|| std::time::Instant::now() + wait);
+    }
     pub fn read(
         &mut self,
         title: &Header,
@@ -849,11 +871,29 @@ impl Screen {
                     .any(|token| token.strip_prefix('@') == Some(file.as_str()))
             });
             self.ui.menu.sync(&self.input, help, &paths);
-            self.draw(title, &self.suggest(help), None)?;
-            if let Some(end) = deadline
+            let now = std::time::Instant::now();
+            let remaining = self
+                .cooldown
+                .map(|t| t.saturating_duration_since(now))
+                .unwrap_or_default();
+            let hint = if !remaining.is_zero() && !self.input.value.starts_with('/') {
+                format!(
+                    "Try again in {}s   ·   /connect switch provider   /overview local",
+                    remaining.as_secs() + 1
+                )
+            } else {
+                self.suggest(help)
+            };
+            self.draw(title, &hint, None)?;
+            let refresh =
+                (!remaining.is_zero()).then(|| now + remaining.min(Duration::from_secs(1)));
+            if let Some(end) = deadline.into_iter().chain(refresh).min()
                 && !event::poll(end.saturating_duration_since(std::time::Instant::now()))?
             {
-                return Ok(Input::Timeout);
+                if deadline == Some(end) {
+                    return Ok(Input::Timeout);
+                }
+                continue;
             }
             match event::read()? {
                 event::Event::Key(k)
@@ -871,6 +911,8 @@ impl Screen {
                                 self.pick_draft()?;
                                 continue;
                             }
+                            KeyCode::Char('q') => return Ok(Input::Closed),
+                            KeyCode::Char('p') => "/retry",
                             KeyCode::Char('e') => "/editor",
                             KeyCode::Char('y') => "/copy",
                             KeyCode::Char('h') => "/timeline",
@@ -904,6 +946,10 @@ impl Screen {
                         _ => self.drafts.boundary(),
                     }
                     match k.code {
+                        KeyCode::Char('o') if ctrl && !help.is_empty() => {
+                            return Ok(Input::Line("/sessions".into()));
+                        }
+                        KeyCode::Char('l') if ctrl => self.redraw()?,
                         KeyCode::F(7) if !help.is_empty() => {
                             return Ok(Input::Line("/editor".into()));
                         }
@@ -1054,7 +1100,20 @@ impl Screen {
                             } else {
                                 self.at = self.history.len();
                             }
-                            if !setup {
+                            if !setup
+                                && (remaining.is_zero() || s.starts_with('/'))
+                                && !matches!(
+                                    s.trim(),
+                                    "/retry"
+                                        | "/undo"
+                                        | "/redo"
+                                        | "/stream"
+                                        | "/shortcuts"
+                                        | "/sessions"
+                                        | "/commands"
+                                        | "/terminal-setup"
+                                )
+                            {
                                 self.user(&fixo_telemetry::display_text(&s));
                             }
                             return Ok(Input::Line(s));
@@ -1132,6 +1191,7 @@ impl Screen {
         events: Dashboard,
     ) -> Result<T> {
         tokio::pin!(future);
+        let mut last_spoken: Option<String> = None;
         let mut interval = tokio::time::interval(Duration::from_millis(50));
 
         let started = std::time::Instant::now();
@@ -1161,6 +1221,13 @@ impl Screen {
                     decide(choice);
                 }
             }
+            }
+            if self.plain_review && self.terminal.is_none() {
+                let snapshot=events.snapshot(started.elapsed(),cancel.is_cancelled(),80);
+                if let Some(line)=snapshot.recent.last() && !line.starts_with('…') && last_spoken.as_ref()!=Some(line){
+                    self.push(&fixo_telemetry::display_text(line));
+                    last_spoken=Some(line.clone());
+                }
             }
             if self.terminal.is_some(){
             // Drain a bounded burst per frame. A single key per frame sends

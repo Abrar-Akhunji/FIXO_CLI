@@ -1,7 +1,31 @@
 //! Local commands never send their arguments or session data to a provider.
 use super::*;
 use fixo_core::Message;
-pub const HELP: &str = "Sessions   /timeline  /export [FILE.md]  /new  /session [list|load ID|new|rename ID NAME|delete ID confirm]  /sessions  /resume [ID or label]  /continue  /rename NAME  /snapshot [NAME]  /rewind TURN  /log  /stats  /runs [LIMIT]  /jobs [ID]  /show-run [ID [output N]]  /usage  /compact  /context  /context-window\nWorkspace  /overview  /diff [ID]  /undo [ID] [last]  /view PATH|PASTE_ID  /index  /map [QUERY]  /find QUERY  /explain QUERY  /select PATH  /unselect  /memory [QUERY|history]  /remember NOTE  /forget confirm  /todo help  /skills [use ID|show ID|clear]  /mcp [list|add NAME COMMAND|remove NAME|test NAME]  /trust [yes|revoke]  /test  /review  /fix-tests  /fix-ci\nAgent      /btw QUESTION  /setup  /connect [ID|add|status|test]  /lock  /unlock  /model [list|ID|save]  /model-routing [TIER MODEL]  /providers [health|use ID MODEL]  /image PATH  /loop 30s PROMPT  /mode PLAN|BUILD|EXPLORE|SCOUT  /plan TASK  /view-plan  /run-plan REVISION\nTerminal   /history clear  /theme  /variant  /pastes  /edit ID  /telemetry [on|off|report|recent|clear confirm]  /clear  /doctor  /help  /exit\nInterface  /terminal-setup  /editor  /drafts  /copy  /start  /style [brief|balanced|detailed]  /retry  /commands  /shortcuts  /settings  /sidebar  /search  /models  /agents  /connector  /connectors\nAliases    /auth  /login  /m  /home  /title  /fork  /tasks  /dashboard  /config  /t  /keybinds  /status  /mcps  /mem  /quit";
+pub const HELP: &str = "Sessions   /timeline  /export [FILE.md]  /new  /session [list|load ID|new|rename ID NAME|delete ID confirm]  /sessions  /resume [ID or label]  /continue  /rename NAME  /snapshot [NAME]  /rewind TURN  /log  /stats  /runs [LIMIT]  /jobs [ID]  /show-run [ID [output N]]  /usage  /compact  /context  /context-window\nWorkspace  /overview  /diff [ID]  /undo [ID] [last]  /redo  /view PATH|PASTE_ID  /index  /map [QUERY]  /find QUERY  /explain QUERY  /select PATH  /unselect  /memory [QUERY|history]  /remember NOTE  /forget confirm  /todo help  /skills [use ID|show ID|clear]  /mcp [list|add NAME COMMAND|remove NAME|test NAME]  /trust [yes|revoke]  /test  /review  /fix-tests  /fix-ci\nAgent      /btw QUESTION  /setup  /connect [ID|add|status|test]  /lock  /unlock  /stream [auto|on|off]  /model [list|ID|save]  /model-routing [TIER MODEL]  /providers [health|use ID MODEL]  /image PATH  /loop 30s PROMPT  /mode PLAN|BUILD|EXPLORE|SCOUT  /plan TASK  /view-plan  /run-plan REVISION\nTerminal   /history clear  /theme  /variant  /pastes  /edit ID  /telemetry [on|off|report|recent|clear confirm]  /clear  /doctor  /help  /exit\nInterface  /terminal-setup  /editor  /drafts  /copy  /start  /style [brief|balanced|detailed]  /retry  /commands  /shortcuts  /settings  /sidebar  /search  /models  /agents  /connector  /connectors\nAliases    /auth  /login  /m  /home  /title  /fork  /tasks  /dashboard  /config  /t  /keybinds  /status  /mcps  /mem  /quit";
+
+/// Exact social phrases only. An attached file or substantive follow-up must
+/// never be mistaken for a local greeting.
+pub(super) fn greeting(input: &str) -> bool {
+    let lower = input
+        .trim()
+        .trim_end_matches(['!', '.', '?'])
+        .to_ascii_lowercase();
+    let mut words = lower.split_whitespace().collect::<Vec<_>>();
+    if words.len() > 1
+        && matches!(
+            words.last(),
+            Some(&("bro" | "there" | "friend" | "fixo" | "everyone" | "team" | "folks"))
+        )
+    {
+        words.pop();
+    }
+    matches!(
+        words.as_slice(),
+        ["hi" | "hey" | "hello" | "sup" | "hiya" | "howdy"]
+            | ["what's" | "whats" | "hwts" | "whts", "up"]
+            | ["good", "morning" | "evening" | "afternoon"]
+    )
+}
 
 pub(super) fn canonical(cmd: &str) -> &str {
     match cmd {
@@ -373,7 +397,7 @@ impl Client<'_> {
         Ok(())
     }
     pub(super) fn session_command(
-        &self,
+        &mut self,
         cmd: &str,
         arg: &str,
         resume: &mut Option<String>,
@@ -546,7 +570,11 @@ impl Client<'_> {
                 for path in ws.changes.keys() {
                     rules.check("read_file", path.to_str().context("invalid diff path")?)?;
                 }
-                ws.diff()?
+                if ws.changes.is_empty() {
+                    "No tracked changes in this run.".into()
+                } else {
+                    ws.diff()?
+                }
             }
             "/undo" => {
                 let paths = self.undo(&id, last)?;

@@ -143,6 +143,9 @@ struct Args {
     /// Limit estimated conversation tokens. Tool definitions and system text are separate.
     #[arg(long,default_value_t=64000,value_parser=clap::value_parser!(u32).range(1024..=1_000_000))]
     context_tokens: u32,
+    /// Use automatic stream recovery, streaming only, or buffered responses.
+    #[arg(long,default_value="auto",value_parser=["auto","on","off"])]
+    stream_mode: String,
     /// Resume a cut text response on the same provider. Never retries a tool call.
     #[arg(long,value_parser=clap::value_parser!(u8).range(0..=3))]
     stream_resume_attempts: Option<u8>,
@@ -352,6 +355,8 @@ struct Client<'a> {
     model_override: Option<String>,
     session_key: Option<(String, fixo_storage::credentials::Secret)>,
     os_keys: providers::OsKeys,
+    redo: Option<(String, fixo_workspace::Redo)>,
+    stream_mode: String,
     policy: Policy,
     active_skills: Vec<String>,
     selected: Vec<PathBuf>,
@@ -389,7 +394,8 @@ impl Client<'_> {
             self.session_key.as_ref(),
             cancel,
         )
-        .await
+        .await?
+        .with_stream_mode(&self.stream_mode)
     }
     async fn models(&self, cancel: &CancellationToken) -> Result<Value> {
         self.catalog(self.ready_provider("discovery", cancel).await?, cancel)
@@ -476,6 +482,9 @@ impl Client<'_> {
                 self.connection_with(name, fallback, None, true, None, cancel)
                     .await?,
             )?;
+        }
+        if io::stdin().is_terminal() {
+            provider.check_ready()?;
         }
         let provider = provider
             .with_resume(
@@ -621,19 +630,39 @@ impl Client<'_> {
         // Keep the agent state machine out of the command and interactive futures.
         Box::pin(fixo_agent::run(request, &provider, &self.store, emit)).await
     }
-    fn undo(&self, id: &str, last: bool) -> Result<Vec<std::path::PathBuf>> {
+    fn redo(&mut self, id: &str) -> Result<()> {
+        let _lock = WorkspaceLock::acquire(self.home, self.root, Access::Exclusive)?;
+        let mut ws = fixo_workspace::Workspace::new(self.root)?;
+        let (run, point) = self
+            .redo
+            .as_ref()
+            .context("Nothing to redo. Use /undo in this session first.")?;
+        ensure!(run == id, "Return to the run where you used /undo first.");
+        let rules = fixo_tools::Rules::load(self.home, self.root)?;
+        for (path, write) in point.targets() {
+            let name = path.to_str().context("Invalid edit path")?;
+            rules.check("read_file", name)?;
+            rules.check(if write { "write_file" } else { "delete_file" }, name)?;
+        }
+        ws.load_changes(self.store.changes(self.root, id)?)?;
+        ws.set_journal(self.store.edit_journal(self.root, id)?);
+        ws.redo(self.redo.take().context("Nothing to redo")?.1)?;
+        self.store
+            .save_changes(self.root, id, &serde_json::to_value(&ws.changes)?)
+    }
+    fn undo(&mut self, id: &str, last: bool) -> Result<Vec<std::path::PathBuf>> {
         let _lock = WorkspaceLock::acquire(self.home, self.root, Access::Exclusive)?;
         let mut ws = fixo_workspace::Workspace::new(self.root)?;
         ws.load_changes(self.store.changes(self.root, id)?)?;
-        ensure!(!ws.changes.is_empty(), "empty change set");
-        let paths = if last {
+        ensure!(
+            !ws.changes.is_empty(),
+            "No tracked edits to undo in this run. Use /timeline to revisit a conversation."
+        );
+        if last {
             ws.set_journal(self.store.edit_journal(self.root, id)?);
-            ws.undo_last()?
-        } else {
-            let paths = ws.changes.keys().cloned().collect();
-            ws.undo()?;
-            paths
-        };
+        }
+        let (paths, redo) = ws.undo_reversible(last)?;
+        self.redo = redo.map(|point| (id.to_owned(), point));
         self.store
             .save_changes(self.root, id, &serde_json::to_value(&ws.changes)?)?;
         Ok(paths)
@@ -765,6 +794,17 @@ impl Client<'_> {
                     .as_ref()
                     .and_then(|(_, n)| n.map(|used| (used, limit))),
             );
+            let cooldown = fixo_providers::health()
+                .into_iter()
+                .filter(|h| h.profile == provider)
+                .map(|h| h.cooldown)
+                .max()
+                .unwrap_or_default();
+            screen.set_cooldown(if self.args.fallback_provider.is_none() {
+                cooldown
+            } else {
+                std::time::Duration::ZERO
+            });
             let (input, timer) =
                 match screen.read(&title, recurring.deadline(), commands::HELP, |prefix| {
                     self.complete_paths(prefix)
@@ -780,6 +820,34 @@ impl Client<'_> {
                     }
                 };
             let input = input.trim();
+            let confirmed;
+            let input = if !timer && terminal_input && inline && input == "/retry" {
+                let Some((_, prompt)) = retry_draft.as_ref().filter(|(id, _)| id == &resume) else {
+                    screen.push("No failed prompt to restore in this conversation.");
+                    continue;
+                };
+                if self.args.fallback_provider.is_none()
+                    && fixo_providers::health()
+                        .iter()
+                        .any(|h| h.profile == provider && !h.cooldown.is_zero())
+                {
+                    screen.push("Provider still cooling down. Use /providers health for the remaining wait.");
+                    continue;
+                }
+                screen.push(&format!("Previous prompt\n{}", display_text(prompt)));
+                let approval = screen.setup_field(
+                    "Retry without previous attachments",
+                    "Type send to confirm",
+                    "This submits the prompt again. Check any earlier actions first.",
+                )?;
+                if approval.as_deref() != Some("send") {
+                    continue;
+                }
+                confirmed = prompt.clone();
+                &confirmed
+            } else {
+                input
+            };
             if input.is_empty() {
                 continue;
             }
@@ -806,6 +874,8 @@ impl Client<'_> {
                         | "/session"
                         | "/setup"
                         | "/timeline"
+                        | "/stream"
+                        | "/unlock"
                         | "/btw"
                         | "/style"
                         | "/shortcuts"
@@ -930,6 +1000,33 @@ impl Client<'_> {
                 };
                 arg = ["brief", "balanced", "detailed"][i];
             }
+            if !timer && cmd == "/stream" {
+                let choice = if arg.is_empty() && terminal_input {
+                    let rows = [
+                        "Auto · recover an empty or temporarily failed stream once",
+                        "On · stream only",
+                        "Off · wait for the complete answer",
+                    ]
+                    .map(String::from);
+                    let Some(i) = screen.choose(
+                        &format!("Response delivery · current {}", self.stream_mode),
+                        &rows,
+                    )?
+                    else {
+                        continue;
+                    };
+                    ["auto", "on", "off"][i]
+                } else {
+                    arg
+                };
+                if matches!(choice, "auto" | "on" | "off") {
+                    self.stream_mode = choice.to_owned();
+                    screen.push(&format!("Streaming {choice} for this session"));
+                } else {
+                    screen.push("Use /stream auto, /stream on or /stream off.");
+                }
+                continue;
+            }
             if !timer && cmd == "/retry" {
                 if let Some((id, text)) = &retry_draft
                     && id == &resume
@@ -946,19 +1043,16 @@ impl Client<'_> {
                 continue;
             }
             if !timer
-                && !inline
-                && resume.is_none()
+                && terminal_input
                 && self.images.is_empty()
                 && self.selected.is_empty()
-                && matches!(
-                    input
-                        .trim_end_matches(['!', '.'])
-                        .to_ascii_lowercase()
-                        .as_str(),
-                    "hi" | "hello" | "hey"
-                )
+                && commands::greeting(input)
             {
-                screen.assistant("Hi! Ask about your code or use /start to choose a task.");
+                screen.assistant(if resume.is_none() {
+                    "Hi! Ask about your code or use /start to choose a task."
+                } else {
+                    "Hey! Ready to keep working on this project."
+                });
                 continue;
             }
             if !timer
@@ -1016,6 +1110,59 @@ impl Client<'_> {
                 let status = self.connection_status(provider, model);
                 screen.push(&display_text(&status.unwrap_or_else(|e| e.to_string())));
                 continue;
+            }
+            if !timer && cmd == "/unlock" && terminal_input && !needs_provider {
+                let result = async {
+                    ensure!(arg.is_empty(), "Use /unlock without a password or key.");
+                    ensure!(
+                        self.settings.endpoint.is_none() && env::var_os("FIXO_API_KEY").is_none(),
+                        "Using an endpoint or environment override. No Keychain access needed."
+                    );
+                    let id = providers::identity(self.home, provider)?;
+                    if self.store.has_protected(&id)? {
+                        return Ok::<_, anyhow::Error>(false);
+                    }
+                    if self
+                        .session_key
+                        .as_ref()
+                        .is_some_and(|(account, _)| account == &id)
+                        || (id == provider
+                            && env::var_os(format!("{}_API_KEY", provider.to_ascii_uppercase()))
+                                .is_some())
+                    {
+                        screen.push("An active key is already available.");
+                        return Ok(true);
+                    }
+                    let token = CancellationToken::new();
+                    screen
+                        .wait(
+                            &title,
+                            self.os_keys.unlock(&id, &token),
+                            &token,
+                            fixo_tui::Dashboard::operation("Authorizing saved key"),
+                        )
+                        .await??;
+                    screen.push("Key unlocked for this session. Use /lock to clear.");
+                    Ok(true)
+                }
+                .await;
+                match result {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        if !inline
+                            && let Some((id, text)) = &retry_draft
+                            && id == &resume
+                        {
+                            screen.restore_draft(text);
+                            screen.push("Review the restored prompt and press Enter to send.");
+                        }
+                        continue;
+                    }
+                    Err(e) => {
+                        screen.push(&display_text(&e.to_string()));
+                        continue;
+                    }
+                }
             }
             let test = cmd == "/setup" && arg == "test";
             let side_question;
@@ -1430,9 +1577,28 @@ impl Client<'_> {
                         screen.edit_paste(arg.parse().context("use /edit PASTE_ID")?)?;
                         "Paste loaded in the composer".into()
                     }
+                    "/redo" => {
+                        ensure!(
+                            terminal_input && arg.is_empty(),
+                            "Use /redo in an interactive session."
+                        );
+                        self.redo(
+                            resume
+                                .as_deref()
+                                .context("Open the conversation where you used /undo.")?,
+                        )?;
+                        "Reapplied tracked edits. Use /diff to review.".into()
+                    }
                     "/sessions" | "/session" | "/resume" | "/continue" | "/runs" | "/show-run"
                     | "/jobs" | "/log" | "/usage" | "/stats" | "/snapshot" | "/rewind"
                     | "/rename" | "/diff" | "/undo" | "/context" | "/context-window" => {
+                        if cmd == "/undo"
+                            && terminal_input
+                            && matches!(arg, "" | "last")
+                            && resume.is_none()
+                        {
+                            bail!("No active run to undo. Use /sessions to choose one.");
+                        }
                         let response = self.session_command(cmd, arg, &mut resume)?;
                         if (!inline || accessible)
                             && (matches!(cmd, "/resume" | "/continue" | "/rewind")
@@ -1591,21 +1757,41 @@ impl Client<'_> {
                     screen.report(&r);
                     if !timer {
                         retry_draft = None;
-                        if !inline
+                        if terminal_input
                             && !cmd.starts_with('/')
                             && r.outcome == fixo_core::TaskOutcome::Failed
                             && r.modified.is_empty()
                         {
                             retry_draft = Some((resume.clone(), input.to_owned()));
-                            screen.push("Use /retry to edit this prompt.");
+                            let reason = r.reason.as_deref().unwrap_or_default();
+                            if reason.contains("stream") && self.stream_mode != "off" {
+                                screen.push(
+                                    "Try /stream off to receive a complete answer, then /retry.",
+                                );
+                            } else if reason.contains("HTTP 429") {
+                                screen.push(
+                                    "Use /retry after the wait or /overview for a local summary.",
+                                );
+                            } else if inline {
+                                screen.push("Use /retry to review before resending.");
+                            } else {
+                                screen.push("Use /retry to edit this prompt.");
+                            }
                         }
                     }
                 }
                 Err(e) => {
                     screen.push(&display_text(&e.to_string()));
-                    if !timer && !inline && !cmd.starts_with('/') {
+                    if !timer && terminal_input && !cmd.starts_with('/') {
                         retry_draft = Some((resume.clone(), input.to_owned()));
-                        screen.push("Use /retry to edit this prompt.");
+                        if inline {
+                            screen.push("Use /retry to review before resending.");
+                        } else if e.to_string().contains("Provider in cooldown") {
+                            screen.restore_draft(input);
+                            screen.push("Draft kept. Wait for the countdown or switch providers.");
+                        } else if !e.to_string().contains("/unlock") {
+                            screen.push("Use /retry to edit this prompt.");
+                        }
                     }
                 }
             }
@@ -1890,6 +2076,8 @@ async fn start(args: &Args, draft: &[String]) -> Result<u8> {
         model_override: None,
         session_key: None,
         os_keys: Default::default(),
+        redo: None,
+        stream_mode: args.stream_mode.clone(),
         policy,
         store,
         active_skills: args.skill.clone(),

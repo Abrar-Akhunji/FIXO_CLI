@@ -391,7 +391,10 @@ impl Ui {
             "{} lines   ·   F7 editor   Ctrl+Z undo   Ctrl+X S save   Enter send",
             editor.value.split('\n').count()
         );
-        let hint = if !editor.files.is_empty() {
+        let waiting = status.starts_with("Try again in ");
+        let hint = if waiting {
+            status
+        } else if !editor.files.is_empty() {
             &attachment_hint
         } else if editor.value.contains('\n') {
             &multiline
@@ -405,7 +408,7 @@ impl Ui {
             band(region, height, 1),
             hint,
             workspace,
-            editor.value.is_empty() && !workspace.is_empty(),
+            editor.value.is_empty() && !workspace.is_empty() && !waiting,
         );
         if self.menu.open() && panel.y > 0 {
             let count = (self.menu.items.len() as u16).min(9).min(panel.y);
