@@ -1,7 +1,7 @@
 //! Local commands never send their arguments or session data to a provider.
 use super::*;
 use fixo_core::Message;
-pub const HELP: &str = "Sessions   /new  /session [list|load ID|new|rename ID NAME|delete ID confirm]  /sessions  /resume [ID or label]  /continue  /rename NAME  /snapshot [NAME]  /rewind TURN  /log  /stats  /runs [LIMIT]  /jobs [ID]  /show-run [ID [output N]]  /usage  /compact  /context  /context-window\nWorkspace  /diff [ID]  /undo [ID]  /view PATH|PASTE_ID  /index  /map [QUERY]  /find QUERY  /explain QUERY  /select PATH  /unselect  /memory  /remember NOTE  /forget confirm  /todo help  /skills [use ID|show ID|clear]  /mcp [list|add NAME COMMAND|remove NAME|test NAME]  /trust [yes|revoke]  /test  /review  /fix-tests  /fix-ci\nAgent      /model NAME  /model-routing [TIER MODEL]  /providers [use ID MODEL]  /image PATH  /loop 30s PROMPT  /mode PLAN|BUILD|EXPLORE|SCOUT  /plan TASK  /view-plan  /run-plan REVISION\nTerminal   /history clear  /theme  /variant  /pastes  /edit ID  /telemetry [on|off|report|recent|clear confirm]  /clear  /doctor  /help  /exit";
+pub const HELP: &str = "Sessions   /new  /session [list|load ID|new|rename ID NAME|delete ID confirm]  /sessions  /resume [ID or label]  /continue  /rename NAME  /snapshot [NAME]  /rewind TURN  /log  /stats  /runs [LIMIT]  /jobs [ID]  /show-run [ID [output N]]  /usage  /compact  /context  /context-window\nWorkspace  /diff [ID]  /undo [ID]  /view PATH|PASTE_ID  /index  /map [QUERY]  /find QUERY  /explain QUERY  /select PATH  /unselect  /memory [QUERY|history]  /remember NOTE  /forget confirm  /todo help  /skills [use ID|show ID|clear]  /mcp [list|add NAME COMMAND|remove NAME|test NAME]  /trust [yes|revoke]  /test  /review  /fix-tests  /fix-ci\nAgent      /model NAME  /model-routing [TIER MODEL]  /providers [use ID MODEL]  /image PATH  /loop 30s PROMPT  /mode PLAN|BUILD|EXPLORE|SCOUT  /plan TASK  /view-plan  /run-plan REVISION\nTerminal   /history clear  /theme  /variant  /pastes  /edit ID  /telemetry [on|off|report|recent|clear confirm]  /clear  /doctor  /help  /exit";
 impl Client<'_> {
     pub(super) fn complete_paths(&self, prefix: &str) -> Vec<String> {
         let directory = prefix.rsplit_once('/').map_or(".", |(folder, _)| folder);
@@ -287,6 +287,17 @@ impl Client<'_> {
         ];
         notes.extend(review::findings(&diff));
         Ok(notes.join("\n"))
+    }
+    pub(super) fn plan_evidence(&self, revision: i64) -> Result<Vec<String>> {
+        let rules = fixo_tools::Rules::load(self.home, self.root)?;
+        let paths = self.store.plan_inputs(self.root, revision)?;
+        Ok(paths
+            .into_keys()
+            .filter(|p| {
+                fixo_workspace::allowed(p) && rules.check("read_file", &p.to_string_lossy()).is_ok()
+            })
+            .map(|p| display_text(&p.to_string_lossy()))
+            .collect())
     }
     pub(super) fn chosen(&self, arg: &str, resume: &Option<String>) -> Result<String> {
         if arg.is_empty() {
@@ -622,7 +633,11 @@ impl Client<'_> {
                 report["diagnostics_last_24h"] = json!(self.store.diagnostics()?);
                 serde_json::to_string_pretty(&report)?
             }
-            "/memory" => self.store.memory(self.root)?.join("\n"),
+            "/memory" => match arg.trim() {
+                "" => self.store.memory(self.root)?.join("\n"),
+                "history" => self.store.imported_summaries(self.root)?.join("\n"),
+                query => self.store.relevant_facts(self.root, query, 10)?.join("\n"),
+            },
             "/remember" => {
                 self.store.remember(self.root, &display_text(arg))?;
                 "Note saved locally".into()

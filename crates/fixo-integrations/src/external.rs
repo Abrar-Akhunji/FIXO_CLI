@@ -125,6 +125,7 @@ pub fn stdio_config(name: &str, config: &Value) -> Result<(String, Vec<String>)>
 #[derive(Default)]
 pub struct Extensions {
     servers: BTreeMap<String, Rpc>,
+    document: Option<Document>,
     tools: BTreeMap<String, (String, String, Value)>,
     grants: Grants,
 }
@@ -263,7 +264,7 @@ impl Extensions {
         }
     }
     pub async fn query_language(
-        &self,
+        &mut self,
         root: &Path,
         policy: Policy,
         call: &ToolCall,
@@ -274,7 +275,12 @@ impl Extensions {
             self.grants.lsp && !policy.isolate,
             "language server unavailable"
         );
-        bounded(cancel, lsp(root, policy, call, allowed)).await
+        bounded(cancel, lsp(&mut self.document, root, policy, call, allowed)).await
+    }
+    pub async fn close_language(&mut self) {
+        if let Some(doc) = self.document.take() {
+            doc.close().await;
+        }
     }
 
     pub async fn execute(
@@ -308,7 +314,66 @@ impl Extensions {
         .await
     }
 }
+// Keep only the currently queried document for the duration of a task.
+// Candidate preflight and optional read enrichment use separate processes.
+struct Document {
+    rpc: Rpc,
+    uri: reqwest::Url,
+    version: u32,
+    hash: String,
+    end: Value,
+    sync: u64,
+    root: PathBuf,
+}
+fn end_position(text: &str) -> Value {
+    let line = text.bytes().filter(|&b| b == b'\n').count();
+    let tail = text.rsplit('\n').next().unwrap_or_default();
+    json!({"line":line,"character":tail.encode_utf16().count()})
+}
+impl Document {
+    async fn sync(&mut self, text: &str) -> Result<()> {
+        let hash = fixo_workspace::digest(text.as_bytes());
+        if self.hash == hash {
+            return Ok(());
+        }
+        self.version = self
+            .version
+            .checked_add(1)
+            .context("document version exceeded")?;
+        let mut change = json!({"text":text});
+        if self.sync == 2 {
+            change["range"] = json!({"start":{"line":0,"character":0},"end":self.end});
+        }
+        self.rpc
+            .notify(
+                "textDocument/didChange",
+                json!({
+                    "textDocument":{"uri":self.uri.as_str(),"version":self.version},
+                    "contentChanges":[change]
+                }),
+            )
+            .await?;
+        self.hash = hash;
+        self.end = end_position(text);
+        Ok(())
+    }
+    async fn close(mut self) {
+        let _ = tokio::time::timeout(Duration::from_millis(300), async {
+            self.rpc
+                .notify(
+                    "textDocument/didClose",
+                    json!({"textDocument":{"uri":self.uri.as_str()}}),
+                )
+                .await?;
+            self.rpc.request("shutdown", Value::Null).await?;
+            self.rpc.notify("exit", Value::Null).await?;
+            self.rpc.wait().await
+        })
+        .await;
+    }
+}
 async fn lsp(
+    document: &mut Option<Document>,
     root: &Path,
     policy: Policy,
     call: &ToolCall,
@@ -325,7 +390,34 @@ async fn lsp(
         super::locations::valid_position(&content, line, character),
         "position outside file or invalid UTF-16 boundary"
     );
-    let (mut client, uri, _) = open_document(&ws, policy, path, &content).await?;
+    let uri = reqwest::Url::from_file_path(ws.resolve(path)?)
+        .map_err(|_| anyhow::anyhow!("invalid file URI"))?;
+    // Remove the client before awaiting I/O. A timed-out or malformed response
+    // must not be consumed as the reply to the next query.
+    let mut current = document.take();
+    if current.as_ref().is_some_and(|d| {
+        d.uri != uri
+            || d.root != ws.root()
+            || !matches!(d.sync, 1 | 2) && d.hash != fixo_workspace::digest(content.as_bytes())
+    }) && let Some(old) = current.take()
+    {
+        old.close().await;
+    }
+    let mut active = if let Some(mut active) = current {
+        active.sync(&content).await?;
+        active
+    } else {
+        let (rpc, uri, _, sync) = open_document(&ws, policy, path, &content).await?;
+        Document {
+            rpc,
+            uri,
+            version: 1,
+            hash: fixo_workspace::digest(content.as_bytes()),
+            end: end_position(&content),
+            sync,
+            root: ws.root().to_owned(),
+        }
+    };
     let mut params =
         json!({"textDocument":{"uri":uri.as_str()},"position":{"line":line,"character":character}});
     let method = match call.name.as_str() {
@@ -337,9 +429,8 @@ async fn lsp(
         "lsp_hover" => "textDocument/hover",
         _ => bail!("unsupported language query"),
     };
-    let result = client.request(method, params).await?;
-    let _ = client.request("shutdown", Value::Null).await;
-    let _ = client.notify("exit", Value::Null).await;
+    let result = active.rpc.request(method, params).await?;
+    *document = Some(active);
     super::locations::present(&ws, method, &result, allowed)
 }
 async fn open_document(
@@ -347,11 +438,13 @@ async fn open_document(
     policy: Policy,
     path: &Path,
     content: &str,
-) -> Result<(Rpc, reqwest::Url, bool)> {
+) -> Result<(Rpc, reqwest::Url, bool, u64)> {
     let root = ws.root();
     let (lang, cmd, stdio) = match path.extension().and_then(|e| e.to_str()) {
-        Some("ts" | "tsx" | "mts" | "cts") => ("typescript", "typescript-language-server", true),
-        Some("js" | "jsx" | "mjs" | "cjs") => ("javascript", "typescript-language-server", true),
+        Some("tsx") => ("typescriptreact", "typescript-language-server", true),
+        Some("ts" | "mts" | "cts") => ("typescript", "typescript-language-server", true),
+        Some("jsx") => ("javascriptreact", "typescript-language-server", true),
+        Some("js" | "mjs" | "cjs") => ("javascript", "typescript-language-server", true),
         Some("py") => ("python", "pyright-langserver", true),
         Some("go") => ("go", "gopls", false),
         Some("rs") => ("rust", "rust-analyzer", false),
@@ -368,6 +461,17 @@ async fn open_document(
     };
     let mut client = Rpc::new(policy.server(root, cmd, &argv)?, true)?;
     let init=client.request("initialize",json!({"processId":std::process::id(),"rootUri":root_uri.as_str(),"capabilities":{"textDocument":{"diagnostic":{},"publishDiagnostics":{"versionSupport":true}}},"workspaceFolders":[{"uri":root_uri.as_str(),"name":"workspace"}]})).await?;
+    ensure!(
+        init["capabilities"]
+            .get("positionEncoding")
+            .is_none_or(|p| p == "utf-16"),
+        "language server requires unsupported position encoding"
+    );
+    let sync = &init["capabilities"]["textDocumentSync"];
+    let sync = sync
+        .as_u64()
+        .or_else(|| sync["change"].as_u64())
+        .unwrap_or(0);
     client.notify("initialized", json!({})).await?;
     client.notify("textDocument/didOpen",json!({"textDocument":{"uri":uri.as_str(),"languageId":lang,"version":1,"text":content}})).await?;
 
@@ -375,6 +479,7 @@ async fn open_document(
         client,
         uri,
         init["capabilities"]["diagnosticProvider"].is_object(),
+        sync,
     ))
 }
 
@@ -434,7 +539,7 @@ pub async fn pre_save(
 ) -> Result<Diagnostics> {
     let work = async {
         let ws = Workspace::new(root)?;
-        let (mut rpc, uri, pull) = open_document(&ws, policy, path, text).await?;
+        let (mut rpc, uri, pull, _) = open_document(&ws, policy, path, text).await?;
         let data = if pull {
             let report = rpc
                 .request(
@@ -490,7 +595,7 @@ impl Extensions {
         let work = async {
             let ws = Workspace::new(root)?;
             let content = ws.inspect(path)?;
-            let (mut client, uri, _) = open_document(&ws, policy, path, &content).await?;
+            let (mut client, uri, _, _) = open_document(&ws, policy, path, &content).await?;
             for (symbol, line, character) in targets.iter().take(4) {
                 let params = json!({"textDocument":{"uri":uri.as_str()},"position":{"line":line,"character":character},"context":{"includeDeclaration":false}});
                 let result = client.request("textDocument/references", params).await?;
@@ -509,6 +614,64 @@ impl Extensions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn full_and_incremental_servers_receive_exactly_one_update_per_new_snapshot() -> Result<()>
+    {
+        for sync in [1, 2] {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            let path = root.join("file.rs");
+            let uri = reqwest::Url::from_file_path(&path)
+                .map_err(|_| anyhow::anyhow!("invalid fixture URI"))?;
+            let script = r#"set -eu
+IFS= read -r header
+size=$(printf '%s' "$header" | tr -cd '0-9')
+IFS= read -r blank
+dd bs=1 count="$size" 2>/dev/null > event.json
+"#;
+            let server =
+                Policy::default().server(root, "/bin/sh", &["-c".to_owned(), script.to_owned()])?;
+            let original = "fn x() {}\n// 😀";
+            let mut doc = Document {
+                rpc: Rpc::new(server, true)?,
+                uri,
+                version: 1,
+                hash: fixo_workspace::digest(original.as_bytes()),
+                end: end_position(original),
+                sync,
+                root: root.to_owned(),
+            };
+            doc.sync(original).await?;
+            let changed = "fn updated() {}\n";
+            doc.sync(changed).await?;
+            doc.sync(changed).await?;
+            tokio::time::timeout(Duration::from_secs(3), doc.rpc.wait()).await??;
+            let data: Value = serde_json::from_slice(&fs::read(root.join("event.json"))?)?;
+            assert_eq!(data["method"], "textDocument/didChange");
+            assert_eq!(data["params"]["textDocument"]["version"], 2);
+            assert_eq!(doc.version, 2);
+            let change = &data["params"]["contentChanges"][0];
+            assert_eq!(change["text"], changed);
+            if sync == 2 {
+                assert_eq!(
+                    change["range"],
+                    json!({"start":{"line":0,"character":0},"end":{"line":1,"character":5}})
+                );
+            } else {
+                assert!(change.get("range").is_none());
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn language_edits_use_utf16_end_positions() {
+        assert_eq!(
+            end_position("first\r\n😀字"),
+            json!({"line":1,"character":3})
+        );
+        assert_eq!(end_position("a\n"), json!({"line":1,"character":0}));
+    }
     #[test]
     fn preflight_severity_and_location_are_normalized() -> Result<()> {
         let r = normalize(

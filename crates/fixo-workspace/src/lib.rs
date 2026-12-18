@@ -498,30 +498,88 @@ impl Workspace {
         Ok(())
     }
     pub fn replace(&mut self, path: &Path, old: &str, new: &str, all: bool) -> Result<()> {
-        let s = self.current(path)?;
+        self.replace_text(path, old, new, all, !all)
+    }
+    pub fn replace_text(
+        &mut self,
+        path: &Path,
+        old: &str,
+        new: &str,
+        all: bool,
+        unique: bool,
+    ) -> Result<()> {
+        use std::borrow::Cow;
         ensure!(!old.is_empty(), "empty replacement target");
-        let occurrences = s.matches(old).count();
+        let mut source = self.current(path)?;
+        // Account for models that normalize CRLF in a file excerpt. Do not
+        // rewrite line endings in mixed files or trim meaningful whitespace.
+        let crlf = source.contains("\r\n")
+            && source
+                .match_indices('\n')
+                .all(|(i, _)| i > 0 && source.as_bytes()[i - 1] == b'\r');
+        fn endings(text: &str, crlf: bool) -> Cow<'_, str> {
+            if crlf && text.contains('\n') && !text.contains('\r') {
+                Cow::Owned(text.replace('\n', "\r\n"))
+            } else {
+                Cow::Borrowed(text)
+            }
+        }
+        let old = endings(old, crlf);
+        let new = endings(new, crlf);
+        ensure!(old != new, "replacement is identical");
+        let old = old.as_ref();
+        let new = new.as_ref();
+        let scope = self
+            .read_ranges
+            .get(path)
+            .cloned()
+            .unwrap_or(0..source.len());
+        let excerpt = source.get(scope.clone()).context("invalid read range")?;
+        let Some(first) = excerpt.find(old) else {
+            let hint = old.lines().map(str::trim).find(|s| !s.is_empty());
+            if let Some(line) = hint.and_then(|h| {
+                excerpt
+                    .lines()
+                    .position(|l| l.split_whitespace().eq(h.split_whitespace()))
+            }) {
+                let start = source[..scope.start]
+                    .bytes()
+                    .filter(|b| *b == b'\n')
+                    .count();
+                anyhow::bail!(
+                    "exact target missing. Check spacing and surrounding lines near line {}",
+                    start + line + 1
+                );
+            }
+            anyhow::bail!("exact target missing from the last read. Read the relevant lines again");
+        };
         ensure!(
-            occurrences > 0 && (all || occurrences == 1),
-            "replacement target is absent or ambiguous"
+            all || !unique || excerpt.rfind(old) == Some(first),
+            "ambiguous replacement target. Include surrounding text or select a smaller read range"
         );
-        let expanded = s.len().saturating_add(
-            new.len()
-                .saturating_sub(old.len())
-                .saturating_mul(occurrences),
-        );
+        let occurrences = if all { source.matches(old).count() } else { 1 };
         ensure!(
-            expanded <= 500_000,
+            source.len().saturating_add(
+                new.len()
+                    .saturating_sub(old.len())
+                    .saturating_mul(occurrences)
+            ) <= 500_000,
             "replacement exceeds the text file limit"
         );
-        self.write(
-            path,
-            &if all {
-                s.replace(old, new)
-            } else {
-                s.replacen(old, new, 1)
-            },
-        )
+        if all {
+            ensure!(
+                source.find(old).is_some_and(|i| i >= scope.start)
+                    && source
+                        .rfind(old)
+                        .is_some_and(|i| i + old.len() <= scope.end),
+                "replaceAll would change text outside the last read range"
+            );
+            source = source.replace(old, new);
+        } else {
+            let offset = scope.start + first;
+            source.replace_range(offset..offset + old.len(), new);
+        }
+        self.write(path, &source)
     }
     pub fn current(&self, path: &Path) -> Result<String> {
         let hash = self.reads.get(path).context("read before editing")?;
@@ -746,6 +804,58 @@ fn scan(root: &Path, dest: Option<&Path>) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_journal_or_concurrent_edit_discards_the_temporary_file() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("original.txt");
+        fs::write(&path, "user work")?;
+        let mut ws = Workspace::new(tmp.path())?;
+        let rel = Path::new("original.txt");
+        ws.read(rel)?;
+        ws.set_journal(|_| anyhow::bail!("fixture journal unavailable"));
+        assert!(ws.replace(rel, "user work", "edit", false).is_err());
+        assert_eq!(fs::read_to_string(&path)?, "user work");
+        assert!(ws.changes.is_empty());
+        let other = path.clone();
+        ws.set_journal(move |_| {
+            fs::write(&other, "external edit")?;
+            Ok(())
+        });
+        assert!(ws.replace(rel, "user work", "edit", false).is_err());
+        assert_eq!(fs::read_to_string(path)?, "external edit");
+        assert!(ws.changes.is_empty());
+        assert_eq!(fs::read_dir(tmp.path())?.count(), 1);
+        Ok(())
+    }
+    #[test]
+    fn replacements_preserve_crlf_and_undo_refuses_to_discard_unrelated_work() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let file = Path::new("notes");
+        let original = "a\r\n  with space\r\nlast\r\n";
+        fs::write(root.path().join(file), original)?;
+        let mut ws = Workspace::new(root.path())?;
+        ws.read(file)?;
+        let error = ws
+            .replace(file, "  with    space", "wrong", false)
+            .err()
+            .context("missing hint")?;
+        assert!(error.to_string().contains("line 2"));
+        assert!(ws.replace(file, "", "new", false).is_err());
+        assert!(ws.replace(file, "a", "a", false).is_err());
+        assert!(ws.changes.is_empty());
+        ws.replace(file, "a\n  with space", "first\n字", false)?;
+        assert_eq!(
+            fs::read_to_string(root.path().join(file))?,
+            "first\r\n字\r\nlast\r\n"
+        );
+        ws.write(Path::new("created"), "new")?;
+        fs::write(root.path().join("mine"), "independent")?;
+        ws.undo()?;
+        assert_eq!(fs::read_to_string(root.path().join(file))?, original);
+        assert!(!root.path().join("created").exists());
+        assert_eq!(fs::read_to_string(root.path().join("mine"))?, "independent");
+        Ok(())
+    }
     #[test]
     fn preserves_preexisting_edits_and_detects_conflicts() -> Result<()> {
         let tmp = tempfile::tempdir()?;

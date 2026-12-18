@@ -877,9 +877,9 @@
   },
   "test:src/__tests__/git-discard-scope.test.ts": {
     "owner": "parity",
-    "state": "partial",
-    "test": "apps/fixo/tests/native.rs",
-    "case": "git_operations_are_scoped_to_clean_disposable_repository"
+    "state": "replaced",
+    "test": "crates/fixo-workspace/src/lib.rs",
+    "case": "replacements_preserve_crlf_and_undo_refuses_to_discard_unrelated_work"
   },
   "test:src/__tests__/glob-files.test.ts": {
     "owner": "parity",
@@ -889,9 +889,9 @@
   },
   "test:src/__tests__/hook-system.test.ts": {
     "owner": "parity",
-    "state": "partial",
-    "test": "apps/fixo/tests/native.rs",
-    "case": "hook_argument_changes_recheck_file_grants"
+    "state": "corrected",
+    "test": "crates/fixo-integrations/src/hooks.rs",
+    "case": "hook_events_are_scoped_ordered_and_stop_on_first_denial"
   },
   "test:src/__tests__/hunk-tracker.test.ts": {
     "owner": "parity",
@@ -955,15 +955,15 @@
   },
   "test:src/__tests__/lsp-preflight.test.ts": {
     "owner": "parity",
-    "state": "partial",
-    "test": "crates/fixo-context/src/lib.rs",
-    "case": "syntax_preflight_understands_strings_and_comments"
+    "state": "replaced",
+    "test": "apps/fixo/tests/native.rs",
+    "case": "mandatory_pre_save_rejects_unavailable_servers_for_parent_and_worker"
   },
   "test:src/__tests__/lsp.test.ts": {
     "owner": "parity",
-    "state": "partial",
-    "test": "crates/fixo-integrations/src/locations.rs",
-    "case": "links_references_and_hover_expose_only_intended_fields"
+    "state": "replaced",
+    "test": "apps/fixo/tests/native.rs",
+    "case": "language_tools_use_framed_zero_based_requests"
   },
   "test:src/__tests__/markdown-stream.test.ts": {
     "owner": "parity",
@@ -1027,9 +1027,9 @@
   },
   "test:src/__tests__/plan-workflow.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "corrected",
     "test": "apps/fixo/tests/native.rs",
-    "case": "stale_plan_rejected_and_manual_todos_survive_replanning"
+    "case": "read_only_followups_share_inspection_evidence_and_leave_saved_plan_intact"
   },
   "test:src/__tests__/predictive-gate.test.ts": {
     "owner": "parity",
@@ -1041,7 +1041,7 @@
     "owner": "parity",
     "state": "partial",
     "test": "crates/fixo-storage/src/memory.rs",
-    "case": "import_both_backends_without_changing_sources"
+    "case": "markdown_facts_are_imported_once_ranked_locally_and_never_renamed"
   },
   "test:src/__tests__/project-rules.test.ts": {
     "owner": "parity",
@@ -1081,9 +1081,9 @@
   },
   "test:src/__tests__/replacer.test.ts": {
     "owner": "parity",
-    "state": "partial",
-    "test": "crates/fixo-tools/src/lib.rs",
-    "case": "edits_with_legacy_arguments_and_grants"
+    "state": "replaced",
+    "test": "crates/fixo-workspace/src/lib.rs",
+    "case": "replacements_preserve_crlf_and_undo_refuses_to_discard_unrelated_work"
   },
   "test:src/__tests__/repo-map-caps.test.ts": {
     "owner": "parity",
@@ -1207,9 +1207,9 @@
   },
   "test:src/__tests__/surgical-replace.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "replaced",
     "test": "crates/fixo-tools/src/lib.rs",
-    "case": "range_reads_limit_edits_to_the_returned_snapshot"
+    "case": "exact_replacement_handles_overlapping_matches_and_stays_in_the_excerpt"
   },
   "test:src/__tests__/task-router.test.ts": {
     "owner": "parity",

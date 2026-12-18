@@ -9,7 +9,7 @@ use tokio::{
 };
 const LIMIT: usize = 4 * 1024 * 1024;
 pub(super) struct Rpc {
-    _server: Server,
+    server: Server,
     writer: ChildStdin,
     reader: BufReader<ChildStdout>,
     lsp: bool,
@@ -19,7 +19,7 @@ impl Rpc {
     pub fn new(mut server: Server, lsp: bool) -> Result<Self> {
         let (writer, reader) = server.take_io()?;
         Ok(Self {
-            _server: server,
+            server,
             writer,
             reader: BufReader::new(reader),
             lsp,
@@ -40,6 +40,9 @@ impl Rpc {
         }
         self.writer.flush().await?;
         Ok(())
+    }
+    pub async fn wait(&mut self) -> Result<()> {
+        self.server.wait().await
     }
     pub async fn notify(&mut self, method: &str, params: Value) -> Result<()> {
         self.send(json!({"jsonrpc":"2.0","method":method,"params":params}))

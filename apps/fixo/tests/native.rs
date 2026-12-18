@@ -1036,6 +1036,7 @@ read_msg
 respond '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}'
 read_msg
 read_msg
+for id in 2 3 4; do
 read_msg
 case "$value" in *'"line":0,"character":3'*) ;; *) exit 1;; esac
 case "$value" in
@@ -1051,10 +1052,15 @@ case "$method" in
  definition) result="{\"uri\":\"$base/definition.rs\",\"range\":$span}" ;;
  references) result="[{\"uri\":\"$base/references.rs\",\"range\":$span},{\"uri\":\"$base/denied.rs\",\"range\":$span},{\"uri\":\"$base/.env\",\"range\":$span},{\"uri\":\"file:///outside.rs\",\"range\":$span}]" ;;
 esac
-respond "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":$result}"
+respond "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+done
 read_msg
-respond '{"jsonrpc":"2.0","id":3,"result":null}'
+case "$value" in *'textDocument/didClose'*) ;; *) exit 1;; esac
 read_msg
+case "$value" in *shutdown*) ;; *) exit 1;; esac
+respond '{"jsonrpc":"2.0","id":5,"result":null}'
+read_msg
+case "$value" in *exit*) echo closed >> .state/closed ;; *) exit 1;; esac
 "#;
     fs::write(&bin, script)?;
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?;
@@ -1086,6 +1092,7 @@ read_msg
     server.join().map_err(|_| anyhow::anyhow!("server"))??;
     let id = out["result"]["session_id"].as_str().context("missing id")?;
     let log = inline(root, &format!("/log {id}\n/exit\n"))?;
+    assert_eq!(fs::read_to_string(root.join(".state/closed"))?, "closed\n");
     for item in ["definition.rs", "references.rs", "hover docs"] {
         assert!(log.contains(item), "{log}");
     }
@@ -4184,5 +4191,102 @@ fn large_tool_results_keep_a_local_redacted_copy_and_both_ends_on_the_wire() -> 
     let retained = run(cli(root).args(["/show-run", id, "output", "1"]), 0)?;
     let body = retained["data"].as_str().context("output")?;
     assert!(body.contains("center-output") && !body.contains("hidden-credential"));
+    Ok(())
+}
+
+#[test]
+fn workspace_recall_is_relevant_opt_in_redacted_and_disabled_in_scout() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    run(
+        cli(root).arg("/remember Use SQLite for saved notes TOKEN=hidden-fixture"),
+        0,
+    )?;
+    run(cli(root).arg("/remember Styles use CSS"), 0)?;
+    let ranked = run(cli(root).arg("/memory sqlite"), 0)?;
+    let facts = ranked["data"].as_str().context("facts")?;
+    assert!(
+        facts.contains("saved notes")
+            && !facts.contains("CSS")
+            && !facts.contains("hidden-fixture")
+    );
+    for (flags, enabled) in [
+        (vec!["sqlite"], false),
+        (vec!["--recall", "sqlite"], true),
+        (vec!["--mode", "scout", "--recall", "sqlite"], false),
+    ] {
+        let mut done = message("done");
+        done["_guidance"] = if enabled {
+            json!({"include":["saved notes"],"exclude":["Styles use CSS","hidden-fixture"]})
+        } else {
+            json!({"exclude":["saved notes","Styles use CSS","hidden-fixture"]})
+        };
+        agent(root, vec![done], &flags, 0)?;
+    }
+    run(cli(root).arg("/forget confirm"), 0)?;
+    let mut done = message("done");
+    done["_exclude_text"] = json!("saved notes");
+    agent(root, vec![done], &["--recall", "sqlite"], 0)?;
+    Ok(())
+}
+
+#[test]
+fn read_only_followups_share_inspection_evidence_and_leave_saved_plan_intact() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::write(root.join("src.ts"), "export const valid = false;")?;
+    let task = "Create a detailed implementation plan for src.ts";
+    let plan = "## Phase 1\n- [ ] Fix src.ts:1 and run checks";
+    agent(root, vec![message(plan)], &[task], 1)?;
+    assert!(run(cli(root).arg("/view-plan"), 1)?.get("data").is_none());
+    let first = agent(
+        root,
+        vec![reply("read_file", json!({"path":"src.ts"})), message(plan)],
+        &[task],
+        0,
+    )?;
+    let saved = run(cli(root).arg("/view-plan"), 0)?;
+    assert_eq!(saved["data"]["inspected"], json!(["src.ts"]));
+    let mut previous = first;
+    for question in [
+        "Give me the list of mistakes found in the audit",
+        "Did you read every file?",
+    ] {
+        let mut answer = message("Only src.ts was inspected");
+        answer["_required_text"] = json!("src.ts:1");
+        answer["_tools"] = json!([
+            "read_file",
+            "list_dir",
+            "glob_files",
+            "search_code",
+            "extract_imports",
+            "extract_symbols",
+            "todo_read",
+            "ask_user_question"
+        ]);
+        let id = previous["result"]["session_id"]
+            .as_str()
+            .context("session")?;
+        previous = agent(
+            root,
+            vec![answer],
+            &[
+                "--resume",
+                id,
+                "--allow-edit",
+                "src.ts",
+                "--allow-command",
+                "echo hi",
+                question,
+            ],
+            0,
+        )?;
+        assert_eq!(previous["result"]["outcome"], "answered");
+        assert_eq!(run(cli(root).arg("/view-plan"), 0)?["data"], saved["data"]);
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("src.ts"))?,
+        "export const valid = false;"
+    );
     Ok(())
 }

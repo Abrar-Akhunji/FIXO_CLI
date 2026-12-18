@@ -63,7 +63,7 @@ static TOOLS: &[Entry] = &[
     ),
     entry!(
         "str_replace",
-        "Default for any in-place edit. Replace a unique exact substring in a previously read file. Use replaceAll for every match.",
+        "Default for any in-place edit. Replace a unique exact substring in the last read range. Use replaceAll only if every match is visible.",
         true,
         "path",
         "oldString",
@@ -363,13 +363,13 @@ impl Tools {
             "str_replace" => {
                 let old = arg("oldString");
                 let new = arg("newString");
-                if a["expectUnique"] == false && a["replaceAll"] != true {
-                    let s = self.ws.current(path)?;
-                    ensure!(!old.is_empty() && s.contains(old), "target missing");
-                    self.ws.write(path, &s.replacen(old, new, 1))?;
-                } else {
-                    self.ws.replace(path, old, new, a["replaceAll"] == true)?;
-                }
+                self.ws.replace_text(
+                    path,
+                    old,
+                    new,
+                    a["replaceAll"] == true,
+                    a["expectUnique"] != false,
+                )?;
             }
             "insert_after" => {
                 let anchor = arg("anchor");
@@ -388,9 +388,18 @@ impl Tools {
                     "range outside file"
                 );
                 let mut changed = lines[..start - 1].concat();
-                changed.push_str(arg("content"));
-                if end < lines.len() && !changed.ends_with('\n') {
-                    changed.push('\n')
+                let crlf = lines[start - 1].ends_with("\r\n")
+                    || start > 1
+                        && !lines[start - 1].ends_with('\n')
+                        && lines[start - 2].ends_with("\r\n");
+                let content = arg("content");
+                if crlf && !content.contains('\r') {
+                    changed.push_str(&content.replace('\n', "\r\n"));
+                } else {
+                    changed.push_str(content);
+                }
+                if end < lines.len() && !changed.ends_with('\n') && !content.is_empty() {
+                    changed.push_str(if crlf { "\r\n" } else { "\n" });
                 }
                 changed.push_str(&lines[end..].concat());
                 self.ws.write(path, &changed)?;
@@ -552,6 +561,38 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn exact_replacement_handles_overlapping_matches_and_stays_in_the_excerpt() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let file = temp.path().join("a");
+        let original = "xx\nxx\nxxx\n";
+        fs::write(&file, original)?;
+        let mut tools = Tools::new(temp.path(), AgentMode::Build, vec!["a".into()])?;
+        let replace = |options: Value| call("str_replace", options);
+        let read = |line| {
+            call(
+                "read_file",
+                json!({"path":"a","startLine":line,"endLine":line}),
+            )
+        };
+        let edit = json!({"path":"a","oldString":"xx","newString":"updated"});
+        tools.execute(&read(3))?;
+        assert!(tools.execute(&replace(edit.clone())).is_err());
+        tools.execute(&read(2))?;
+        let mut all = edit.clone();
+        all["replaceAll"] = json!(true);
+        assert!(tools.execute(&replace(all)).is_err());
+        tools.execute(&replace(edit.clone()))?;
+        assert_eq!(fs::read_to_string(&file)?, "xx\nupdated\nxxx\n");
+        tools.execute(&read(3))?;
+        let mut first = edit;
+        first["expectUnique"] = json!(false);
+        tools.execute(&replace(first))?;
+        assert_eq!(fs::read_to_string(&file)?, "xx\nupdated\nupdatedx\n");
+        tools.ws.undo()?;
+        assert_eq!(fs::read_to_string(&file)?, original);
+        Ok(())
+    }
+    #[test]
     fn edits_with_legacy_arguments_and_grants() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut t = Tools::new(dir.path(), AgentMode::Build, vec!["a".into(), "b".into()])?;
@@ -624,6 +665,25 @@ mod tests {
         assert_eq!(fs::read_to_string(&p)?, "one!\nedited\nthree\n");
         t.ws.undo()?;
         assert_eq!(fs::read_to_string(p)?, "one\ntwo\nthree\n");
+        Ok(())
+    }
+    #[test]
+    fn replace_range_preserves_windows_boundaries_and_removes_empty_replacements() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let file = root.path().join("source");
+        fs::write(&file, "first\r\nsecond\r\nthird\r\n")?;
+        let mut tools = Tools::new(root.path(), AgentMode::Build, vec!["source".into()])?;
+        tools.execute(&call("read_file", json!({"path":"source"})))?;
+        for (from, to, text, expected) in [
+            ("2", "2", "new\nlines", "first\r\nnew\r\nlines\r\nthird\r\n"),
+            ("1", "2", "", "lines\r\nthird\r\n"),
+        ] {
+            tools.execute(&call(
+                "replace_range",
+                json!({"path":"source","startLine":from,"endLine":to,"content":text}),
+            ))?;
+            assert_eq!(fs::read_to_string(&file)?, expected);
+        }
         Ok(())
     }
     #[test]

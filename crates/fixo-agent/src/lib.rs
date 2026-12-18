@@ -196,7 +196,12 @@ fn read_only(task: &str) -> bool {
             | "find"
             | "list"
             | "read"
-    ) || lower.starts_with("do a security audit"))
+    ) || lower.starts_with("do a security audit")
+        || lower.starts_with("did you ")
+        || lower.starts_with("give me the list of ")
+        || lower.starts_with("give me the truth ")
+        || lower.starts_with("can you explain ")
+        || lower.starts_with("can you look at "))
         && !asks_for_changes(lower)
 }
 fn valid_plan(text: &str) -> bool {
@@ -686,6 +691,7 @@ pub async fn run(
             history.last().context("missing reply")?,
         );
         if reply.calls.is_empty() {
+            extensions.close_language().await;
             if !jobs.finish().await {
                 break stop("a background job did not finish successfully");
             }
@@ -1061,6 +1067,7 @@ pub async fn run(
         }
         turns.finish(results, changed);
     };
+    extensions.close_language().await;
     let _ = jobs.finish().await;
     // An interrupted group must not leave orphan tool calls on resume.
     if let Some(index) = history

@@ -32,6 +32,7 @@ pub(super) fn collect_data(home: &Path) -> Result<Archive> {
         }
         for (key, folder, name) in [
             ("facts", "memory", "memory.db"),
+            ("markdown", "memory", "memory.md"),
             ("file", "memory", "memory.file.json"),
             ("todos", "todo", "todo_list.json"),
         ] {
@@ -46,7 +47,18 @@ pub(super) fn collect_data(home: &Path) -> Result<Archive> {
                     && path.metadata()?.len() <= 128 * 1024 * 1024,
                 "invalid legacy data file"
             );
-            let value = if key == "facts" {
+            let value = if key == "markdown" {
+                let original = fs::read_to_string(&path)?;
+                let facts = original
+                    .lines()
+                    .map(str::trim)
+                    .filter_map(|line| line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")))
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty() && *line != "FixO Project Memory")
+                    .map(|content| json!({"content":content}))
+                    .collect::<Vec<_>>();
+                json!({"original":original,"facts":facts,"sessions":[]})
+            } else if key == "facts" {
                 let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
                 conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN")?;
                 let read = |query: &str, label: &str| -> Result<Vec<Value>> {
@@ -78,7 +90,7 @@ impl Store {
     pub fn memory(&self, cwd: &Path) -> Result<Vec<String>> {
         let id = legacy_id(cwd)?;
         let mut facts = std::collections::BTreeSet::new();
-        let mut stmt=self.db.prepare("SELECT body FROM legacy_data WHERE workspace=? AND kind IN ('facts','file') AND workspace NOT IN (SELECT workspace FROM forgotten)")?;
+        let mut stmt=self.db.prepare("SELECT body FROM legacy_data WHERE workspace=? AND kind IN ('facts','file','markdown') AND workspace NOT IN (SELECT workspace FROM forgotten)")?;
         for row in stmt.query_map([&id], |r| r.get::<_, String>(0))? {
             let raw: Value = serde_json::from_str(&row?)?;
             for fact in raw["facts"].as_array().context("bad facts")? {
@@ -94,6 +106,84 @@ impl Store {
             facts.insert(row?);
         }
         Ok(facts.into_iter().collect())
+    }
+    /// Rank workspace facts using the v1 log(1 + N/df) weights and cosine
+    /// similarity. Use deterministic ordering for ties, with no network calls.
+    pub fn relevant_facts(&self, cwd: &Path, query: &str, limit: usize) -> Result<Vec<String>> {
+        fn counts(text: &str) -> BTreeMap<String, usize> {
+            let mut counts = BTreeMap::new();
+            for word in text
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+            {
+                *counts.entry(word.to_lowercase()).or_default() += 1;
+            }
+            counts
+        }
+        let terms = counts(query);
+        if terms.is_empty() || limit == 0 {
+            return Ok(vec![]);
+        }
+        let facts = self.memory(cwd)?;
+        ensure!(
+            facts.len() <= 10_000 && facts.iter().map(String::len).sum::<usize>() <= 8_000_000,
+            "too many workspace notes for local ranking"
+        );
+        let mut df = BTreeMap::<String, usize>::new();
+        for fact in &facts {
+            for word in counts(fact).into_keys() {
+                *df.entry(word).or_default() += 1;
+            }
+        }
+        let weight = |word: &str, frequency: usize| {
+            let n = df.get(word).copied().unwrap_or(1);
+            frequency as f64 * (facts.len() as f64 / n as f64).ln_1p()
+        };
+        let query = terms
+            .into_iter()
+            .map(|(word, n)| {
+                let value = weight(&word, n);
+                (word, value)
+            })
+            .collect::<BTreeMap<_, _>>();
+        let length = query.values().map(|v| v * v).sum::<f64>().sqrt();
+        let mut ranked = Vec::new();
+        for fact in &facts {
+            let (mut dot, mut square) = (0.0, 0.0);
+            for (word, n) in counts(fact) {
+                let w = weight(&word, n);
+                square += w * w;
+                if let Some(q) = query.get(&word) {
+                    dot += w * q;
+                }
+            }
+            if dot > 0.0 {
+                ranked.push((dot / (length * square.sqrt()), fact));
+            }
+        }
+        ranked.sort_by(|(a, _), (b, _)| b.total_cmp(a));
+        Ok(ranked
+            .into_iter()
+            .take(limit)
+            .map(|(_, fact)| fact.clone())
+            .collect())
+    }
+    pub fn imported_summaries(&self, cwd: &Path) -> Result<Vec<String>> {
+        let mut stmt=self.db.prepare("SELECT body FROM legacy_data WHERE workspace=? AND kind IN ('facts','file') AND workspace NOT IN (SELECT workspace FROM forgotten) ORDER BY kind")?;
+        let mut items = Vec::new();
+        for row in stmt.query_map([legacy_id(cwd)?], |r| r.get::<_, String>(0))? {
+            let data: Value = serde_json::from_str(&row?)?;
+            for session in data["sessions"]
+                .as_array()
+                .context("invalid session memory")?
+            {
+                if let Some(text) = session["summary"].as_str() {
+                    items.push((session["id"].as_u64().unwrap_or_default(), text.to_owned()));
+                }
+            }
+        }
+        items.sort_by_key(|(id, _)| std::cmp::Reverse(*id));
+        Ok(items.into_iter().map(|(_, text)| text).collect())
     }
     pub fn remember(&self, cwd: &Path, note: &str) -> Result<()> {
         ensure!(
@@ -312,6 +402,39 @@ mod tests {
         assert_eq!(after["items"][0]["status"], "pending");
         assert_eq!(after["items"][1]["status"], "in_progress");
         assert_eq!(after["items"][2]["status"], "pending");
+        Ok(())
+    }
+    #[test]
+    fn markdown_facts_are_imported_once_ranked_locally_and_never_renamed() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path();
+        let root = home.join("project");
+        fs::create_dir(&root)?;
+        let folder = home
+            .join("workspaces")
+            .join(legacy_id(&root)?)
+            .join("memory");
+        fs::create_dir_all(&folder)?;
+        let source = "# Notes\n- FixO Project Memory\n* Use SQLite for persistent storage\n- Styles use CSS\nnot a note\n";
+        fs::write(folder.join("memory.md"), source)?;
+        fs::write(folder.join("memory.file.json"),json!({"facts":[{"content":"Styles use CSS"}],"sessions":[{"id":1,"summary":"first"},{"id":2,"summary":"second"}]}).to_string())?;
+        let mut db = Store::open(home)?;
+        db.import(home)?;
+        db.import(home)?;
+        db.remember(&root, "Node uses SQLite database storage")?;
+        assert_eq!(db.memory(&root)?.len(), 3);
+        assert_eq!(
+            db.relevant_facts(&root, "node SQLITE database", 1)?,
+            ["Node uses SQLite database storage"]
+        );
+        assert_eq!(db.relevant_facts(&root, "sqlite", 10)?.len(), 2);
+        assert!(db.relevant_facts(&root, "unrelated", 10)?.is_empty());
+        assert!(db.relevant_facts(home, "sqlite", 5)?.is_empty());
+        assert_eq!(db.imported_summaries(&root)?, ["second", "first"]);
+        db.forget(&root)?;
+        assert!(db.imported_summaries(&root)?.is_empty());
+        assert!(db.relevant_facts(&root, "sqlite", 5)?.is_empty());
+        assert_eq!(fs::read_to_string(folder.join("memory.md"))?, source);
         Ok(())
     }
     #[test]
