@@ -1,37 +1,87 @@
 use fixo_core::{Event, duration};
 use fixo_telemetry::display_text;
 use std::time::Duration;
-/// Keep rendering nonblocking. If the bounded UI queue drops a fragment,
-/// suppress text until the consumer has received a new stream boundary.
-/// Otherwise a credential prefix could disappear before line redaction.
-pub fn activity_channel() -> (
-    impl Fn(Event) + Send + Sync,
-    tokio::sync::mpsc::Receiver<Event>,
-) {
-    let (tx, rx) = tokio::sync::mpsc::channel(64);
-    let missing = std::sync::Mutex::new(false);
-    let send = move |event: Event| {
-        let mut missing = missing.lock().unwrap_or_else(|e| e.into_inner());
-        let fragment = matches!(event, Event::Text { .. });
-        if fragment && *missing {
-            return;
+/// Reduce events in order before publishing a view. A slow subscriber may skip
+/// intermediate frames, never a text fragment needed for redaction. No callback
+/// or screen rendering runs under the watch lock.
+pub fn activity_channel() -> (impl Fn(Event) + Send + Sync, Dashboard) {
+    let (tx, rx) = tokio::sync::watch::channel(Activity::default());
+    let emit = move |event: Event| tx.send_modify(|a| a.apply(event));
+    (emit, Dashboard { rx })
+}
+#[derive(Clone)]
+pub struct Dashboard {
+    rx: tokio::sync::watch::Receiver<Activity>,
+}
+#[derive(Debug, Clone)]
+pub struct DashboardSnapshot {
+    pub run: u64,
+    pub status: String,
+    pub preview: String,
+    pub usage: fixo_core::Usage,
+    pub files: usize,
+    pub jobs: usize,
+}
+impl Dashboard {
+    pub fn snapshot(&self, elapsed: Duration, cancelled: bool, width: usize) -> DashboardSnapshot {
+        let a = self.rx.borrow();
+        DashboardSnapshot {
+            run: a.run,
+            status: a.status_for_width(elapsed, cancelled, width),
+            preview: a.preview.clone(),
+            usage: a.usage,
+            files: a.files,
+            jobs: a.jobs,
         }
-        let reset = matches!(event, Event::ToolStarted { .. });
-        if tx.try_send(event).is_ok() {
-            if reset {
-                *missing = false;
+    }
+    pub async fn changed(&mut self) -> bool {
+        self.rx.changed().await.is_ok()
+    }
+}
+impl DashboardSnapshot {
+    pub fn details(&self, width: usize, height: usize) -> String {
+        let u = self.usage;
+        let count = |n: u64, reports: u64| {
+            if reports == 0 {
+                "—".to_string()
+            } else if reports < u.requests {
+                format!("{n}+")
+            } else {
+                n.to_string()
             }
-        } else if fragment || reset {
-            *missing = true;
+        };
+        let tokens = format!(
+            "{} in · {} out",
+            count(u.input_tokens, u.input_reports),
+            count(u.output_tokens, u.output_reports)
+        );
+        let actions = format!(
+            "{} requests · {} files · {} jobs",
+            u.requests, self.files, self.jobs
+        );
+        let mut rows = Vec::new();
+        if width >= actions.len() + tokens.len() + 6 {
+            rows.push(format!(" {actions}  ·  {tokens}"));
+        } else {
+            rows.push(format!(" {actions}"));
+            rows.push(format!(" {tokens}"));
         }
-    };
-    (send, rx)
+        if height > rows.len() {
+            rows.push(" PgUp / PgDn  scroll   ·   Esc  cancel".to_owned())
+        }
+        rows.truncate(height);
+        rows.join("\n")
+    }
 }
 
 /// Buffer partial lines until redaction sees the entire credential.
 #[derive(Default)]
 pub(super) struct Activity {
     phase: String,
+    run: u64,
+    usage: fixo_core::Usage,
+    files: usize,
+    jobs: usize,
     active: Option<String>,
     mode: Option<fixo_core::AgentMode>,
     raw: String,
@@ -46,10 +96,16 @@ impl Activity {
         match event {
             Event::Started { mode } => {
                 *self = Self {
+                    run: self.run.saturating_add(1),
                     phase: "Thinking".into(),
                     mode: Some(mode),
                     ..Self::default()
                 };
+            }
+            Event::Progress { usage, files, jobs } => {
+                self.usage = usage;
+                self.files = files;
+                self.jobs = jobs;
             }
             Event::ToolStarted { id, name } => {
                 self.active = Some(id);
@@ -176,9 +232,9 @@ mod tests {
     }
     #[test]
     fn queue_overflow_never_exposes_a_credential_suffix() {
-        let (send, mut rx) = activity_channel();
-        let mut activity = Activity::default();
-        for _ in 0..64 {
+        let (send, rx) = activity_channel();
+        let view = || rx.snapshot(Duration::ZERO, false, 80);
+        for _ in 0..256 {
             send(Event::Text {
                 delta: "ok\n".into(),
             });
@@ -186,13 +242,18 @@ mod tests {
         send(Event::Text {
             delta: "Bearer ".into(),
         });
-        while let Ok(event) = rx.try_recv() {
-            activity.apply(event);
-        }
+        assert!(!view().preview.contains("Bearer"));
         send(Event::Text {
             delta: "must-stay-hidden\n".into(),
         });
-        assert!(rx.try_recv().is_err());
+        assert!(!view().preview.contains("must-stay-hidden"));
+        send(Event::Text {
+            delta: "x".repeat(65_000),
+        });
+        send(Event::Text {
+            delta: "sensitive-overflow-tail\n".into(),
+        });
+        assert!(!view().preview.contains("sensitive-overflow-tail"));
         send(Event::ToolStarted {
             id: "1".into(),
             name: "read_file".into(),
@@ -200,12 +261,48 @@ mod tests {
         send(Event::Text {
             delta: "next response\n".into(),
         });
-        while let Ok(event) = rx.try_recv() {
-            activity.apply(event);
-        }
-        assert_eq!(activity.preview, "next response\n");
+        assert_eq!(view().preview, "next response\n");
     }
-
+    #[tokio::test]
+    async fn independent_dashboard_subscribers_see_consistent_snapshots_and_fresh_runs() {
+        let (emit, mut first) = activity_channel();
+        let mut second = first.clone();
+        let start = || {
+            emit(Event::Started {
+                mode: fixo_core::AgentMode::Build,
+            })
+        };
+        start();
+        assert!(first.changed().await && second.changed().await);
+        let before = first.snapshot(Duration::ZERO, false, 80);
+        emit(Event::Progress {
+            usage: fixo_core::Usage {
+                requests: 3,
+                input_tokens: 120,
+                input_reports: 2,
+                ..Default::default()
+            },
+            files: 2,
+            jobs: 1,
+        });
+        assert!(second.changed().await);
+        let mut frame = second.snapshot(Duration::ZERO, false, 80);
+        assert_eq!(frame.usage.requests, 3);
+        assert!(frame.details(100, 3).contains("120+ in · — out"));
+        assert!(frame.details(44, 2).contains("2 files · 1 jobs"));
+        assert_eq!(before.usage.requests, 0);
+        frame.preview.push_str("outside");
+        assert!(first.snapshot(Duration::ZERO, false, 80).preview.is_empty());
+        drop(second);
+        start();
+        let next = first.snapshot(Duration::ZERO, false, 80);
+        assert!(next.run > before.run);
+        assert_eq!(next.usage.requests, 0);
+        assert_eq!(next.jobs, 0);
+        drop(emit);
+        assert!(first.changed().await);
+        assert!(!first.changed().await);
+    }
     #[test]
     fn stale_completions_cannot_replace_the_active_tool_and_new_runs_reset_counts() {
         let mut activity = Activity::default();

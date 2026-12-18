@@ -39,7 +39,7 @@ fn parse_mode(input: &str) -> std::result::Result<AgentMode, String> {
     name = "fixo-rs",
     version,
     about = "FIXO native preview",
-    after_help = "Local commands: setup --provider ID --model MODEL, provider login ID, doctor, verify --check <command>, migrate [--dry-run|--status|--rollback], sessions, providers, undo <id>, worktree list|create|merge|remove|delete-branch. Use --model and FIXO_API_KEY for agent tasks."
+    after_help = "Local commands: setup --provider ID --model MODEL, provider login ID, provider ping, doctor, verify --check <command>, migrate [--dry-run|--status|--rollback], sessions, providers, undo <id>, worktree list|create|merge|remove|delete-branch. Use --model and FIXO_API_KEY for agent tasks."
 )]
 struct Args {
     /// Starting task mode. SCOUT exposes only explicitly approved web tools.
@@ -231,7 +231,8 @@ impl Args {
 }
 fn print_event(event: Event) {
     let value = match event {
-        Event::Text { .. } => return, // raw deltas can split secrets across events
+        // Progress is a UI snapshot. Keep the event protocol stable and never send raw fragments.
+        Event::Text { .. } | Event::Progress { .. } => return,
         Event::Checking { command } => Event::Checking {
             command: display_text(&command),
         },
@@ -704,7 +705,7 @@ impl Client<'_> {
             }
             if cmd == "/model" && arg == "list" {
                 let token = CancellationToken::new();
-                let (_tx, rx) = tokio::sync::mpsc::channel(1);
+                let (_tx, rx) = fixo_tui::activity_channel();
                 let result = screen.wait(&title, self.models(&token), &token, rx).await?;
                 let text = match result {
                     Ok(v) if !inline => {
@@ -1095,7 +1096,12 @@ async fn start(args: &Args) -> Result<u8> {
     let emit = |e: Event| {
         if args.jsonl {
             print_event(e)
-        } else if args.verbose && !matches!(e, Event::Text { .. } | Event::Finished { .. }) {
+        } else if args.verbose
+            && !matches!(
+                e,
+                Event::Text { .. } | Event::Progress { .. } | Event::Finished { .. }
+            )
+        {
             eprintln!(
                 "{}",
                 display_text(&serde_json::to_string(&e).unwrap_or_default())
@@ -1206,6 +1212,13 @@ async fn start(args: &Args) -> Result<u8> {
             matches!(cmd, "/plan" | "/run-plan") || matches!(local, "/view-plan" | "/fix-tests"),
             "Unknown or interactive-only slash command. Use /help or --task for a literal prompt."
         );
+    }
+    if local == "provider ping" {
+        c.provider("discovery")?.ping(&token).await?;
+        return Ok(args.info(json!({"reachable":true})));
+    }
+    if local.starts_with("provider ping ") {
+        bail!("use provider ping --provider ID")
     }
     if local == "models" {
         return Ok(args.info(c.models(&token).await?));

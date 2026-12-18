@@ -3709,7 +3709,12 @@ fn provider_honors_retry_after_and_will_not_retry_long_waits() -> Result<()> {
 async fn cancelling_during_provider_backoff_does_not_send_a_second_request() -> Result<()> {
     use tokio_util::sync::CancellationToken;
     let (url, server) = serve(vec![json!({"_http":503,"_retry_after":"25"})])?;
-    let provider = fixo_providers::Provider::new("openai", Some(&url), "test", String::new())?;
+    let backup = std::net::TcpListener::bind("127.0.0.1:0")?;
+    backup.set_nonblocking(true)?;
+    let endpoint = format!("http://{}/v1", backup.local_addr()?);
+    let fallback = fixo_providers::Provider::new("openai", Some(&endpoint), "test", String::new())?;
+    let provider = fixo_providers::Provider::new("openai", Some(&url), "test", String::new())?
+        .with_fallback("backup", fallback)?;
     let cancel = CancellationToken::new();
     let emit = |event| {
         if let fixo_core::Event::Retry { attempt, delay_ms } = event {
@@ -3734,6 +3739,12 @@ async fn cancelling_during_provider_backoff_does_not_send_a_second_request() -> 
         "expected cancellation"
     );
     assert!(provider.usage_by_route().is_empty());
+    assert!(provider.fallback_used().is_none());
+    assert!(
+        backup
+            .accept()
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::WouldBlock)
+    );
     Ok(())
 }
 
@@ -4555,5 +4566,159 @@ fn process_locks_are_shared_for_questions_and_released_on_provider_failure() -> 
     let failed = agent(root, vec![json!({"_http":401})], &["add a file"], 1)?;
     ensure!(failed.to_string().contains("401"), "{failed}");
     let _next = WorkspaceLock::acquire(&home, root, Access::Exclusive)?;
+    Ok(())
+}
+
+#[test]
+fn provider_ping_uses_live_authenticated_discovery_and_never_invokes_chat() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    for (profile, auth) in [
+        ("openai", "authorization: bearer fixture-key"),
+        ("anthropic", "x-api-key: fixture-key"),
+    ] {
+        let (url,server)=serve([200,401,503].into_iter().map(|status|json!({"_models":true,"_auth":auth,"_provider":profile,"_http":status,"detail":"do-not-print"})).collect())?;
+        for status in [200, 401, 503] {
+            let result = run(
+                cli(tmp.path())
+                    .env("FIXO_API_URL", &url)
+                    .env("FIXO_API_KEY", "fixture-key")
+                    .args(["provider", "ping", "--provider", profile]),
+                i32::from(status != 200),
+            )?;
+            if status == 200 {
+                assert_eq!(result["data"]["reachable"], true)
+            } else {
+                assert!(result.to_string().contains(&format!("HTTP {status}")))
+            }
+            assert!(!result.to_string().contains("do-not-print"));
+        }
+        server.join().map_err(|_| anyhow::anyhow!("fixture"))??;
+    }
+    Ok(())
+}
+
+#[test]
+fn stream_error_after_content_fails_without_changing_files_or_retrying() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let partial = json!({"choices":[{"delta":{"content":"started"}}]});
+    let error = json!({"error":{"message":"provider-private-error"}});
+    let failure = agent(
+        root,
+        vec![json!({"_stream":format!("data: {partial}\n\ndata: {error}\n\n")})],
+        &[
+            "--stream-resume-attempts",
+            "3",
+            "--allow-edit",
+            "example",
+            "write a note",
+        ],
+        1,
+    )?;
+    assert_eq!(failure["result"]["reason"], "provider error in stream");
+    assert!(!failure.to_string().contains("provider-private-error"));
+    assert!(!root.join("example").exists());
+    Ok(())
+}
+
+#[test]
+fn unsuccessful_workers_preserve_prior_work_and_cannot_hide_behind_a_successful_reply() -> Result<()>
+{
+    for rollback in [false, true] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        fs::write(root.join("existing.txt"), "uncommitted user text")?;
+        let mut args = vec![
+            "--workers",
+            "1",
+            "--allow-edit",
+            "first",
+            "--allow-edit",
+            "second",
+            "--check",
+            pass(),
+        ];
+        if rollback {
+            args.push("--rollback-on-failure")
+        }
+        args.push("create the files");
+        let result = agent(
+            root,
+            vec![
+                reply("write_file", json!({"path":"first","content":"one"})),
+                numbered(2, "spawn_subagent", json!({"task":"write second"})),
+                reply("write_file", json!({"path":"second","content":"two"})),
+                json!({"_http":401}),
+                message("all done"),
+            ],
+            &args,
+            1,
+        )?;
+        assert_eq!(result["result"]["reason"], "tool failed");
+        assert_eq!(
+            fs::read_to_string(root.join("existing.txt"))?,
+            "uncommitted user text"
+        );
+        assert!(!root.join("second").exists());
+        assert_eq!(root.join("first").exists(), !rollback);
+        if !rollback {
+            assert_eq!(fs::read_to_string(root.join("first"))?, "one");
+            let id = result["result"]["session_id"]
+                .as_str()
+                .context("no session")?;
+            run(cli(root).args(["undo", id]), 0)?;
+            assert!(!root.join("first").exists());
+        }
+    }
+    Ok(())
+}
+#[test]
+fn unknown_worker_types_are_rejected_before_any_child_request() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut finish = message("worker rejected");
+    finish["_required_text"] = json!("invalid argument type");
+    let result = agent(
+        tmp.path(),
+        vec![
+            reply(
+                "spawn_subagent",
+                json!({"task":"try an edit","type":"explroe"}),
+            ),
+            finish,
+        ],
+        &["--workers", "1", "--allow-edit", "note", "create note"],
+        1,
+    )?;
+    assert_eq!(result["result"]["reason"], "tool failed");
+    assert!(!tmp.path().join("note").exists());
+    Ok(())
+}
+
+#[test]
+fn streamed_single_agent_edits_are_verified_and_accounted_for_once() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let first = json!({"choices":[{"delta":{"content":"writing","tool_calls":[{"id":"write1","index":0,"type":"function","function":{"name":"write_file","arguments":"{\"path\":\"note\","}}]}}]});
+    let second = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"content\":\"loop successful\"}"}}]},"finish_reason":"tool_calls"}]});
+    let finish = json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]});
+    let usage = json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":3}});
+    let data = agent(
+        root,
+        vec![
+            json!({"_stream":format!("data: {first}\n\ndata: {second}\n\ndata: {usage}\n\ndata: [DONE]\n\n")}),
+            json!({"_stream":format!("data: {finish}\n\ndata: {usage}\n\ndata: [DONE]\n\n")}),
+        ],
+        &["--check", pass(), "--allow-edit", "note", "create note"],
+        0,
+    )?;
+    let result = &data["result"];
+    assert_eq!(result["response"], "done");
+    assert_eq!(result["run"]["model"], "test");
+    assert_eq!(result["usage"]["requests"], 2);
+    assert_eq!(result["usage"]["input_tokens"], 24);
+    assert_eq!(result["usage"]["output_tokens"], 6);
+    assert_eq!(result["checks"][0]["exit_code"], 0);
+    assert_eq!(result["modified"], json!(["note"]));
+    assert_eq!(fs::read_to_string(root.join("note"))?, "loop successful");
     Ok(())
 }

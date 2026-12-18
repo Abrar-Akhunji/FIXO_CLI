@@ -1,6 +1,6 @@
 //! Terminal ownership lives here. The agent sends events and never writes stdout.
 mod activity;
-pub use activity::activity_channel;
+pub use activity::{Dashboard, DashboardSnapshot, activity_channel};
 mod completion;
 mod dialog;
 mod markdown;
@@ -15,7 +15,6 @@ use crossterm::{
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use fixo_core::Event;
 use ratatui::{
     Terminal,
     backend::CrosstermBackend,
@@ -295,7 +294,12 @@ impl Screen {
                 .drain(..self.log.ceil_char_boundary(self.log.len() - 120_000));
         }
     }
-    fn draw(&mut self, title: &str, status: &str, preview: &str) -> Result<()> {
+    fn draw(
+        &mut self,
+        title: &str,
+        status: &str,
+        progress: Option<&DashboardSnapshot>,
+    ) -> Result<()> {
         let Some(t) = self.terminal.as_mut() else {
             return Ok(());
         };
@@ -312,7 +316,9 @@ impl Screen {
             );
             let width = usize::from(body.width.saturating_sub(1).max(1));
             let rows = self.transcript.lines(&self.log, width);
-            let live = markdown::layout(preview, width);
+            let live = progress
+                .map(|p| markdown::layout(&p.preview, width))
+                .unwrap_or_default();
             let total = rows.len() + live.len();
             let range = self.scroll.viewport(body, total);
             let start = range.start;
@@ -340,11 +346,10 @@ impl Screen {
             }
             f.render_widget(Paragraph::new(format!(" {status}")).style(accent), footer);
             f.render_widget(
-                Paragraph::new(composer_view(
-                    &self.input,
-                    prompt.width.into(),
-                    prompt.height.into(),
-                )),
+                Paragraph::new(match progress {
+                    Some(snapshot) => snapshot.details(prompt.width.into(), prompt.height.into()),
+                    None => composer_view(&self.input, prompt.width.into(), prompt.height.into()),
+                }),
                 prompt,
             );
             contrast(f, self.inverted);
@@ -376,7 +381,7 @@ impl Screen {
             return Ok(Input::Line(line));
         }
         loop {
-            self.draw(title, &self.suggest(help), "")?;
+            self.draw(title, &self.suggest(help), None)?;
             if let Some(end) = deadline
                 && !event::poll(end.saturating_duration_since(std::time::Instant::now()))?
             {
@@ -450,18 +455,18 @@ impl Screen {
         title: &str,
         future: impl std::future::Future<Output = T>,
         cancel: &CancellationToken,
-        mut events: tokio::sync::mpsc::Receiver<Event>,
+        events: Dashboard,
     ) -> Result<T> {
         tokio::pin!(future);
         let mut interval = tokio::time::interval(Duration::from_millis(50));
-        let mut activity = activity::Activity::default();
+
         let started = std::time::Instant::now();
         loop {
             tokio::select! {
             result=&mut future=>return Ok(result),
             _=tokio::signal::ctrl_c(),if self.terminal.is_none()&&!cancel.is_cancelled()=>cancel.cancel(),
             _=interval.tick()=>{
-            while let Ok(e)=events.try_recv(){activity.apply(e);}
+
             if let Some(prompt)=self.prompts.as_mut().and_then(|rx|rx.try_recv().ok()){
             match prompt {
                 fixo_core::LocalPrompt::Edit(edit)=>{
@@ -490,7 +495,7 @@ impl Screen {
                 }
             }
             let width=self.terminal.as_ref().and_then(|t|t.size().ok()).map_or(80,|s|s.width as usize);
-            self.draw(title,&activity.status_for_width(started.elapsed(),cancel.is_cancelled(),width),&activity.preview)?;
+            let frame=events.snapshot(started.elapsed(),cancel.is_cancelled(),width);self.draw(title,&frame.status,Some(&frame))?;
             }
             }
             }

@@ -33,11 +33,17 @@ impl Worker {
         call: &ToolCall,
         allowance: usize,
     ) -> Result<Self> {
+        ensure!(
+            !req.cancel.is_cancelled(),
+            "cancelled before worker startup"
+        );
         let a = &call.args;
         let mode = match a["type"].as_str() {
             Some("Plan") => AgentMode::Plan,
             Some("Explore") => AgentMode::Explore,
-            _ => AgentMode::Build,
+            None if a["type"].is_null() => AgentMode::Build,
+            Some("general-purpose" | "statusline-setup") => AgentMode::Build,
+            _ => anyhow::bail!("unknown worker type"),
         };
         let background = a["runInBackground"] == true;
         let mut task = a["task"]
@@ -137,12 +143,14 @@ impl Worker {
         let mut seen = HashSet::new();
         let mut turns = budget::Turns::default();
         loop {
+            ensure!(!cancel.is_cancelled(), "cancelled worker");
             let projected =
                 budget::for_request(&messages, &self.model, self.context_tokens, 0, 256_000)?;
             let reply = self
                 .provider
                 .chat(&self.system, &projected, &defs, cancel, &|_| {})
                 .await?;
+            ensure!(!cancel.is_cancelled(), "cancelled worker");
             if reply.calls.is_empty() {
                 let mut text = display_text(&reply.text);
                 text.truncate(text.floor_char_boundary(16_000));

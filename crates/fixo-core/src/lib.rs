@@ -327,14 +327,39 @@ pub enum Message {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
-    Started { mode: AgentMode },
-    Fallback { provider: String, model: String },
-    Retry { attempt: u8, delay_ms: u64 },
-    Text { delta: String },
-    ToolStarted { id: String, name: String },
-    ToolFinished { id: String, ok: bool },
-    Checking { command: String },
-    Finished { result: Box<RunResult> },
+    Started {
+        mode: AgentMode,
+    },
+    Progress {
+        usage: Usage,
+        files: usize,
+        jobs: usize,
+    },
+    Fallback {
+        provider: String,
+        model: String,
+    },
+    Retry {
+        attempt: u8,
+        delay_ms: u64,
+    },
+    Text {
+        delta: String,
+    },
+    ToolStarted {
+        id: String,
+        name: String,
+    },
+    ToolFinished {
+        id: String,
+        ok: bool,
+    },
+    Checking {
+        command: String,
+    },
+    Finished {
+        result: Box<RunResult>,
+    },
 }
 pub type Publish<'a> = dyn Fn(Event) + Send + Sync + 'a;
 

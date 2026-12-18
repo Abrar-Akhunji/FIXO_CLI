@@ -187,6 +187,10 @@ fn read_only(task: &str) -> bool {
         first,
         "review"
             | "explain"
+            | "show"
+            | "where"
+            | "when"
+            | "which"
             | "what"
             | "why"
             | "how"
@@ -201,6 +205,9 @@ fn read_only(task: &str) -> bool {
         || lower.starts_with("give me the list of ")
         || lower.starts_with("give me the truth ")
         || lower.starts_with("can you explain ")
+        || lower.starts_with("can you show ")
+        || lower.starts_with("could you explain ")
+        || lower.starts_with("could you show ")
         || lower.starts_with("can you look at "))
         && !asks_for_changes(lower)
 }
@@ -575,6 +582,17 @@ pub async fn run(
         store.start_plan(req.root, *revision)?;
     }
     emit(Event::Started { mode });
+    let progress = |tools: &Tools, jobs: &jobs::Jobs| {
+        let mut usage = fixo_core::Usage::default();
+        for value in provider.usage_by_route().into_values() {
+            usage.add(value)
+        }
+        emit(Event::Progress {
+            usage,
+            files: tools.ws.changes.len(),
+            jobs: jobs.running(),
+        });
+    };
     history.push(Message::User {
         text: display_text(&task),
     });
@@ -682,6 +700,7 @@ pub async fn run(
             }
             Err(e) => break stop(&display_text(&e.to_string())),
         };
+        progress(&tools, &jobs);
         // Keep only size estimates for the latest parent request. Do not
         // retain system instructions, private context or server schemas.
         stats.system_estimate = system.len().div_ceil(3);
@@ -700,7 +719,11 @@ pub async fn run(
         );
         if reply.calls.is_empty() {
             extensions.close_language().await;
-            if !jobs.finish().await {
+            let jobs_ok = jobs.finish().await;
+            if req.cancel.is_cancelled() {
+                break RunResult::new(TaskOutcome::Cancelled, "Cancelled");
+            }
+            if !jobs_ok {
                 break stop("a background job did not finish successfully");
             }
             if !failed_tools.is_empty() {
@@ -1036,6 +1059,7 @@ pub async fn run(
                 id: call.id.clone(),
                 ok: output.is_ok(),
             });
+            progress(&tools, &jobs);
             let read_ok = output.is_ok() && call.name == "read_file";
             let mut content = output.unwrap_or_else(|e| format!("Error: {e}"));
             let digest = fixo_workspace::digest(content.as_bytes());
@@ -1077,6 +1101,11 @@ pub async fn run(
     };
     extensions.close_language().await;
     let _ = jobs.finish().await;
+    if req.cancel.is_cancelled() && result.outcome != TaskOutcome::Cancelled {
+        result.outcome = TaskOutcome::Cancelled;
+        result.reason = Some("Cancelled".into());
+        result.response.clear();
+    }
     // An interrupted group must not leave orphan tool calls on resume.
     if let Some(index) = history
         .iter()
@@ -1237,6 +1266,41 @@ mod tests {
         ] {
             assert!(!asks_for_changes(question), "{question}");
         }
+    }
+    #[test]
+    fn routing_respects_word_boundaries_and_never_upgrades_read_only_modes() {
+        use AgentMode::{Build, Explore, Plan, Scout};
+        for input in [
+            "explain index.ts",
+            "show me why this fails",
+            "Where is main.rs?",
+            "Which file contains the list?",
+            "can you show playlist.rs?",
+            "explain v2.0 and example.com",
+        ] {
+            assert_eq!(route(Build, input), Explore, "{input}");
+        }
+        for input in [
+            "refactor the validation list component",
+            "playlist manager implementation",
+            "list files then edit main.rs",
+            "show me the failing test and fix it",
+        ] {
+            assert_eq!(route(Build, input), Build);
+            assert_eq!(route(Explore, input), Explore);
+            assert_eq!(route(Scout, input), Scout);
+            assert_eq!(route(Plan, input), Plan);
+        }
+        assert_eq!(
+            route(
+                Build,
+                "/plan fix bugs in index.ts and check example.com or v2.0"
+            ),
+            Plan
+        );
+        assert_eq!(route(Explore, "/run-plan 7"), Explore);
+        assert_eq!(route(Scout, "/run-plan 7"), Scout);
+        assert_eq!(route(Plan, "/run-plan 7"), Build);
     }
     #[test]
     fn distinction_between_question_and_plan() {

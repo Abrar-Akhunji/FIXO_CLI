@@ -721,9 +721,9 @@
   },
   "test:src/__tests__/agent-client.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "replaced",
     "test": "apps/fixo/tests/native.rs",
-    "case": "verification_controls_and_undo"
+    "case": "stream_error_after_content_fails_without_changing_files_or_retrying"
   },
   "test:src/__tests__/agent-pool-failure.test.ts": {
     "owner": "parity",
@@ -829,9 +829,9 @@
   },
   "test:src/__tests__/dashboard.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "replaced",
     "test": "crates/fixo-tui/src/activity.rs",
-    "case": "animation_tracks_state_and_stops_on_cancel"
+    "case": "independent_dashboard_subscribers_see_consistent_snapshots_and_fresh_runs"
   },
   "test:src/__tests__/direct-mode-bootstrap.test.ts": {
     "owner": "parity",
@@ -853,9 +853,9 @@
   },
   "test:src/__tests__/execution-safety.test.ts": {
     "owner": "parity",
-    "state": "partial",
-    "test": "apps/fixo/tests/native.rs",
-    "case": "deny_wins_with_yes_and_worker_grants"
+    "state": "corrected",
+    "test": "crates/fixo-agent/src/jobs.rs",
+    "case": "cancellation_wins_over_a_ready_worker_and_never_unlocks_a_dependent"
   },
   "test:src/__tests__/file-writing-rules.test.ts": {
     "owner": "parity",
@@ -1165,15 +1165,15 @@
   },
   "test:src/__tests__/single-agent.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "corrected",
     "test": "apps/fixo/tests/native.rs",
-    "case": "verification_controls_and_undo"
+    "case": "streamed_single_agent_edits_are_verified_and_accounted_for_once"
   },
   "test:src/__tests__/sprint2-stability.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "replaced",
     "test": "crates/fixo-agent/src/lib.rs",
-    "case": "plan_intent_is_separate_from_review_and_execution"
+    "case": "routing_respects_word_boundaries_and_never_upgrades_read_only_modes"
   },
   "test:src/__tests__/sprint3-ux.test.ts": {
     "owner": "parity",

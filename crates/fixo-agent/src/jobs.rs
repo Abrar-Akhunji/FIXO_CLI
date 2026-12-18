@@ -25,7 +25,34 @@ impl Job {
             && let Ok(result) = tokio::time::timeout(limit, worker).await
         {
             self.worker = None;
-            self.result = Some(result?);
+            self.result = Some(match result {
+                Ok(mut check) => {
+                    check.cancelled |= self.cancel.is_cancelled();
+                    check
+                }
+                Err(err) => CheckResult {
+                    command: "background job".into(),
+                    exit_code: None,
+                    timed_out: false,
+                    cancelled: err.is_cancelled() || self.cancel.is_cancelled(),
+                    duration_ms: self.started.elapsed().unwrap_or_default().as_millis() as u64,
+                    error: Some("background worker stopped without a result".into()),
+                    output: String::new(),
+                },
+            });
+        }
+        Ok(())
+    }
+    async fn stop(&mut self, discard: bool, deadline: tokio::time::Instant) -> Result<()> {
+        self.cancel.cancel();
+        self.update(deadline.saturating_duration_since(tokio::time::Instant::now()))
+            .await?;
+        if let Some(worker) = self.worker.as_mut() {
+            worker.abort();
+            self.update(Duration::from_secs(1)).await?;
+        }
+        if discard && let Some(result) = self.result.as_mut() {
+            result.cancelled = true;
         }
         Ok(())
     }
@@ -229,6 +256,7 @@ impl Jobs {
         args: &Value,
         cancel: &CancellationToken,
     ) -> Result<String> {
+        ensure!(!cancel.is_cancelled(), "cancelled");
         let Some(ids) = args.get("dependsOn") else {
             return Ok(String::new());
         };
@@ -249,6 +277,10 @@ impl Jobs {
             _=cancel.cancelled()=>anyhow::bail!("cancelled"),
             status=job.update(deadline.saturating_duration_since(tokio::time::Instant::now()))=>status?
             }
+            ensure!(
+                !cancel.is_cancelled() && !job.cancel.is_cancelled(),
+                "cancelled prerequisite"
+            );
             let result = job.result.as_ref().context("prerequisite still running")?;
             ensure!(result.passed(), "prerequisite failed");
             let data = display_text(&result.output);
@@ -260,17 +292,18 @@ impl Jobs {
         Ok(text)
     }
     pub fn delegate(&mut self, req: &Request<'_>, child: worker::Worker) -> Result<String> {
-        ensure!(self.jobs.len() < 16, "background job limit reached");
         ensure!(
-            self.jobs
-                .values()
-                .filter(|j| j.worker.as_ref().is_some_and(|w| !w.is_finished()))
-                .count()
-                < 3,
-            "wait for a background slot"
+            !req.cancel.is_cancelled(),
+            "cancelled before worker startup"
         );
+        ensure!(self.jobs.len() < 16, "background job limit reached");
+        ensure!(self.running() < 3, "wait for a background slot");
         let id = new_id();
         let (mut tools, scratch) = child.prepare(req)?;
+        ensure!(
+            !req.cancel.is_cancelled(),
+            "cancelled before worker startup"
+        );
         let writable = scratch.is_some();
         let (send, receive) = tokio::sync::oneshot::channel();
         if writable {
@@ -310,6 +343,16 @@ impl Jobs {
         );
         Ok(json!({"jobId":id,"status":"running"}).to_string())
     }
+    pub fn running(&self) -> usize {
+        self.jobs
+            .values()
+            .filter(|j| {
+                j.worker
+                    .as_ref()
+                    .is_some_and(|handle| !handle.is_finished())
+            })
+            .count()
+    }
     pub fn pending_edits(&self) -> bool {
         !self.proposals.is_empty()
     }
@@ -319,7 +362,15 @@ impl Jobs {
         parent: &mut Tools,
         call: &ToolCall,
     ) -> Result<String> {
+        ensure!(
+            !req.cancel.is_cancelled(),
+            "cancelled before worker collection"
+        );
         let response = self.execute(req, call).await?;
+        ensure!(
+            !req.cancel.is_cancelled(),
+            "cancelled during worker collection"
+        );
         let rows: Vec<Value> = serde_json::from_str(&response)?;
         let ready = rows
             .iter()
@@ -436,8 +487,10 @@ impl Jobs {
             for id in ids {
                 let id = id.as_str().context("invalid id")?;
                 let job = self.jobs.get_mut(id).context("unknown job")?;
-                job.update(deadline.saturating_duration_since(tokio::time::Instant::now()))
-                    .await?;
+                tokio::select! {biased;
+                  _=req.cancel.cancelled()=>anyhow::bail!("cancelled during job wait"),
+                  status=job.update(deadline.saturating_duration_since(tokio::time::Instant::now()))=>status?,
+                }
                 rows.push(bounded(job.report(id, args), 62_000 / ids.len()));
             }
             return Ok(serde_json::to_string(&rows)?);
@@ -445,13 +498,12 @@ impl Jobs {
         let id = arg("jobId");
         let job = self.jobs.get_mut(id).context("unknown job")?;
         if name == "kill_command" {
-            if self.proposals.remove(id).is_some()
-                && let Some(result) = &mut job.result
-            {
-                result.cancelled = true;
-            }
-            job.cancel.cancel();
-            job.update(Duration::from_secs(2)).await?;
+            let discard = self.proposals.remove(id).is_some();
+            job.stop(
+                discard,
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await?;
         } else {
             job.update(Duration::ZERO).await?;
         }
@@ -459,10 +511,19 @@ impl Jobs {
     }
     pub async fn finish(&mut self) -> bool {
         let mut passed = true;
+        let grace = tokio::time::Instant::now() + Duration::from_millis(10);
+        for job in self.jobs.values_mut() {
+            let _ = job
+                .update(grace.saturating_duration_since(tokio::time::Instant::now()))
+                .await;
+            if job.result.is_none() {
+                job.cancel.cancel()
+            }
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         for (id, job) in &mut self.jobs {
-            if job.update(Duration::from_millis(10)).await.is_err() || job.result.is_none() {
-                job.cancel.cancel();
-                let _ = job.update(Duration::from_secs(2)).await;
+            if job.result.is_none() {
+                let _ = job.stop(false, deadline).await;
             }
             if let Some(mut proposal) = self.proposals.remove(id)
                 && let Some(result) = job.result.as_mut()
@@ -689,6 +750,61 @@ mod tests {
         let row = jobs.jobs["a"].report("a", &json!({"sinceBytes":4}));
         assert!(!row.to_string().contains("jklmnop"));
         assert_eq!(jobs.snapshots(false).len(), 2);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn cancellation_wins_over_a_ready_worker_and_never_unlocks_a_dependent() -> Result<()> {
+        let token = CancellationToken::new();
+        let mut jobs = Jobs::default();
+        let handle = tokio::spawn(async {
+            CheckResult {
+                command: "fixture".into(),
+                cancelled: false,
+                timed_out: false,
+                error: None,
+                exit_code: Some(0),
+                duration_ms: 1,
+                output: "unpublished".into(),
+            }
+        });
+        while !handle.is_finished() {
+            tokio::task::yield_now().await
+        }
+        let mut job = Job {
+            started: std::time::SystemTime::now(),
+            cancel: token.child_token(),
+            output: Output::default(),
+            worker: Some(handle),
+            result: None,
+        };
+        job.stop(true, tokio::time::Instant::now() + Duration::from_secs(1))
+            .await?;
+        assert_eq!(job.state(), "cancelled");
+        jobs.jobs.insert("previous".into(), job);
+        assert!(
+            jobs.prerequisites(&json!({"dependsOn":["previous"]}), &token)
+                .await
+                .is_err()
+        );
+        token.cancel();
+        for args in [json!({}), json!({"dependsOn":[]})] {
+            assert!(jobs.prerequisites(&args, &token).await.is_err());
+        }
+        assert!(!jobs.finish().await);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn a_stalled_task_is_aborted_and_joined_instead_of_reporting_success() -> Result<()> {
+        let mut job = Job {
+            started: std::time::SystemTime::now(),
+            cancel: CancellationToken::new(),
+            output: Output::default(),
+            worker: Some(tokio::spawn(std::future::pending())),
+            result: None,
+        };
+        job.stop(true, tokio::time::Instant::now()).await?;
+        assert_eq!(job.state(), "cancelled");
+        assert!(job.worker.is_none());
         Ok(())
     }
     #[tokio::test]
