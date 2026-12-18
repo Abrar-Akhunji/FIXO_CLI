@@ -4815,3 +4815,252 @@ fn migration_reports_legacy_plugins_only_on_request_without_importing_or_running
     assert!(!root.join("ran").exists());
     Ok(())
 }
+
+#[test]
+fn dependency_graph_applies_prerequisites_before_read_only_review_and_keeps_failed_work_visible()
+-> Result<()> {
+    for approved in [true, false] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let graph = reply(
+            "spawn_subagent",
+            json!({"task":"build then review","subtasks":[
+            {"id":"review","title":"inspect","persona":"reviewer","dependencies":["work"],"files":["note"]},
+            {"id":"work","title":"create","description":"write note","persona":"code","files":["note"]}
+            ]}),
+        );
+        let mut review = reply("read_file", json!({"path":"note"}));
+        review["_required_text"] = json!("implementation ready");
+        let mut decision = message(if approved {
+            "APPROVED\ninspected note"
+        } else {
+            "REJECTED\nmissing coverage"
+        });
+        decision["_required_text"] = json!("actual content");
+        let mut finish = message("finished");
+        finish["_required_text"] = json!(if approved {
+            "APPROVED"
+        } else {
+            "review not approved"
+        });
+        let result = agent(
+            root,
+            vec![
+                graph,
+                reply(
+                    "write_file",
+                    json!({"path":"note","content":"actual content"}),
+                ),
+                message("implementation ready"),
+                review,
+                decision,
+                finish,
+            ],
+            &[
+                "--workers",
+                "2",
+                "--allow-edit",
+                "note",
+                "--check",
+                pass(),
+                "create and review note",
+            ],
+            i32::from(!approved),
+        )?;
+        assert_eq!(fs::read_to_string(root.join("note"))?, "actual content");
+        assert_eq!(result["result"]["usage"]["requests"], 6);
+        assert_eq!(result["result"]["modified"], json!(["note"]));
+        if approved {
+            assert_eq!(result["result"]["checks"][0]["exit_code"], 0)
+        } else {
+            assert_eq!(result["result"]["reason"], "tool failed")
+        }
+        let id = result["result"]["session_id"].as_str().context("run id")?;
+        run(cli(root).args(["undo", id]), 0)?;
+        assert!(!root.join("note").exists());
+    }
+    Ok(())
+}
+#[test]
+fn worker_graph_rejects_cycles_and_enforces_subsets_of_parent_grants() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let node = json!({"id":"first","title":"write note","persona":"code","files":["note"]});
+    let next =
+        json!({"id":"second","title":"dependent","persona":"explore","dependencies":["first"]});
+    for cycle in [false, true] {
+        let mut first = node.clone();
+        if cycle {
+            first["dependencies"] = json!(["second"])
+        }
+        let mut requests = vec![reply(
+            "spawn_subagent",
+            json!({"task":"build files","subtasks":[first,next]}),
+        )];
+        if !cycle {
+            requests.push(reply(
+                "write_file",
+                json!({"path":"other","content":"not in scope"}),
+            ))
+        }
+        let mut end = message("ended");
+        end["_required_text"] = json!(if cycle {
+            "cyclic subtask dependencies"
+        } else {
+            "subtask failure"
+        });
+        requests.push(end);
+        let result = agent(
+            root,
+            requests,
+            &[
+                "--workers",
+                "2",
+                "--allow-edit",
+                "note",
+                "--allow-edit",
+                "other",
+                "create files",
+            ],
+            1,
+        )?;
+        assert_eq!(result["result"]["reason"], "tool failed");
+        assert!(!root.join("note").exists() && !root.join("other").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn parallel_graph_retains_successful_peers_but_dependency_failure_blocks_completion() -> Result<()>
+{
+    for fail in [false, true] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let graph = reply(
+            "spawn_subagent",
+            json!({"task":"two changes","subtasks":[
+            {"id":"a","title":"first","persona":"code","files":["one"]},
+            {"id":"b","title":"second","persona":"code","files":["two"]},
+            {"id":"c","title":"summarize","persona":"explore","dependencies":["a","b"]}
+            ]}),
+        );
+        let child = |name: &str, mut response: Value| {
+            response["_child_title"] = json!(name);
+            response
+        };
+        let mut requests = vec![
+            graph,
+            child(
+                "first",
+                reply("write_file", json!({"path":"one","content":"one"})),
+            ),
+            child("first", message("first result")),
+            child(
+                "second",
+                reply("write_file", json!({"path":"two","content":"two"})),
+            ),
+        ];
+        if fail {
+            requests.push(child("second", json!({"_http":401})))
+        } else {
+            requests.push(child("second", message("second result")));
+            let mut summary = message("both complete");
+            summary["_required_text"] = json!("second result");
+            requests.push(child("summarize", summary));
+        }
+        let mut end = message("finished");
+        end["_required_text"] = json!(if fail {
+            "subtask failure"
+        } else {
+            "both complete"
+        });
+        requests.push(end);
+        let result = agent(
+            root,
+            requests,
+            &[
+                "--workers",
+                "3",
+                "--allow-edit",
+                "one",
+                "--allow-edit",
+                "two",
+                "--check",
+                pass(),
+                "create files in parallel",
+            ],
+            i32::from(fail),
+        )?;
+        assert_eq!(fs::read_to_string(root.join("one"))?, "one");
+        assert_eq!(root.join("two").exists(), !fail);
+        if fail {
+            assert_eq!(result["result"]["reason"], "tool failed")
+        }
+        let id = result["result"]["session_id"].as_str().context("id")?;
+        run(cli(root).args(["undo", id]), 0)?;
+        assert!(!root.join("one").exists() && !root.join("two").exists());
+    }
+    Ok(())
+}
+#[test]
+fn reviewer_repairs_require_explicit_budget_a_fresh_inspection_and_host_checks() -> Result<()> {
+    for approve in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::write(root.join("note"), "initial")?;
+        let graph = reply(
+            "spawn_subagent",
+            json!({"task":"fix note","subtasks":[{"id":"review","title":"inspect note","files":["note"],"persona":"reviewer"}]}),
+        );
+        let read = reply("read_file", json!({"path":"note"}));
+        let mut decision = message(if approve {
+            "APPROVED\nmatches requirements"
+        } else {
+            "REJECTED\nstill wrong"
+        });
+        decision["_required_text"] = json!("repaired text");
+        let mut finish = message("finished");
+        finish["_required_text"] = json!(if approve {
+            "APPROVED"
+        } else {
+            "review not approved"
+        });
+        let result = agent(
+            root,
+            vec![
+                graph,
+                read.clone(),
+                message("REJECTED\nwrong text"),
+                read.clone(),
+                numbered(
+                    2,
+                    "str_replace",
+                    json!({"path":"note","oldString":"initial","newString":"repaired text"}),
+                ),
+                message("fixed"),
+                read,
+                decision,
+                finish,
+            ],
+            &[
+                "--allow-edit",
+                "note",
+                "--repair-attempts",
+                "1",
+                "--workers",
+                "3",
+                "--check",
+                pass(),
+                "fix note",
+            ],
+            i32::from(!approve),
+        )?;
+        assert_eq!(fs::read_to_string(root.join("note"))?, "repaired text");
+        if approve {
+            assert_eq!(result["result"]["checks"][0]["exit_code"], 0)
+        } else {
+            assert_eq!(result["result"]["reason"], "tool failed")
+        }
+    }
+    Ok(())
+}

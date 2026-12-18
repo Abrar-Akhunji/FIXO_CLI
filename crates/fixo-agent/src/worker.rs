@@ -7,9 +7,9 @@ use serde_json::{Value, json};
 pub fn definition() -> Value {
     actions::definition(
         "spawn_subagent",
-        "Delegate one focused task. Explore and Plan workers are read-only. Background BUILD workers edit a private snapshot of visible files. Use get_command_output to join and apply explicitly granted changes before finishing. Conflicts fail without overwriting the conflicting file. dependsOn requires successful earlier job IDs before startup.",
+        "Delegate one focused task. Explore and Plan workers are read-only. Background BUILD workers edit a private snapshot of visible files. Use get_command_output to join and apply explicitly granted changes before finishing. Conflicts fail without overwriting the conflicting file. dependsOn requires successful earlier job IDs before startup. Alternatively pass only task and subtasks to run a foreground graph. Assign code tasks exact approved files. Reviewers must inspect files and explicitly approve.",
         json!({
-        "task":{"type":"string"},"type":{"type":"string","enum":["general-purpose","statusline-setup","Explore","Plan"]},
+        "subtasks":super::pool::schema(),"task":{"type":"string"},"type":{"type":"string","enum":["general-purpose","statusline-setup","Explore","Plan"]},
         "dependsOn":{"type":"array","items":{"type":"string"}},"contextFiles":{"type":"array","items":{"type":"string"}},"runInBackground":{"type":"boolean"}
         }),
         &["task"],
@@ -24,6 +24,7 @@ pub(super) struct Worker {
     system: String,
     task: String,
     pub allowance: usize,
+    edits: Vec<PathBuf>,
     policy: Policy,
 }
 impl Worker {
@@ -33,6 +34,19 @@ impl Worker {
         call: &ToolCall,
         allowance: usize,
     ) -> Result<Self> {
+        Self::scoped(req, provider, call, allowance, req.edits)
+    }
+    pub fn scoped(
+        req: &Request<'_>,
+        provider: &Provider,
+        call: &ToolCall,
+        allowance: usize,
+        edits: &[PathBuf],
+    ) -> Result<Self> {
+        ensure!(
+            edits.iter().all(|p| req.edits.contains(p)),
+            "worker file outside parent grants"
+        );
         ensure!(
             !req.cancel.is_cancelled(),
             "cancelled before worker startup"
@@ -71,11 +85,7 @@ impl Worker {
         let mut system = instructions(
             mode,
             mode == AgentMode::Plan,
-            if mode == AgentMode::Build {
-                req.edits
-            } else {
-                &[]
-            },
+            if mode == AgentMode::Build { edits } else { &[] },
         );
         system.push_str("\nYou are a worker. Return a concise summary of evidence and unresolved problems to the parent. Never claim final verification.");
         Ok(Self {
@@ -88,6 +98,7 @@ impl Worker {
             system,
             task: display_text(&task),
             allowance,
+            edits: edits.to_vec(),
         })
     }
     pub fn include_results(&mut self, results: &str) -> Result<()> {
@@ -112,7 +123,7 @@ impl Worker {
     }
 
     pub fn prepare(&self, req: &Request<'_>) -> Result<(Tools, Option<tempfile::TempDir>)> {
-        let writable = self.mode == AgentMode::Build && !req.edits.is_empty();
+        let writable = self.mode == AgentMode::Build && !self.edits.is_empty();
         let scratch = if writable {
             let dir = tempfile::Builder::new().prefix("fixo-worker-").tempdir()?;
             fixo_workspace::snapshot(req.root, dir.path())?;
@@ -124,7 +135,7 @@ impl Worker {
         let mut tools = Tools::new(
             root,
             self.mode,
-            if writable { req.edits.to_vec() } else { vec![] },
+            if writable { self.edits.clone() } else { vec![] },
         )?;
         tools.rules = req.rules.clone();
         tools.limits = req.read_limits;

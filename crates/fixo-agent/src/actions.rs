@@ -71,6 +71,11 @@ pub(crate) fn validate(defs: &[Value], call: &ToolCall) -> Result<()> {
             Some("string") => v.is_string(),
             Some("integer") => v.is_u64(),
             Some("boolean") => v.is_boolean(),
+            Some("array") if call.name == "spawn_subagent" && k == "subtasks" => {
+                v.as_array().is_some_and(|items| {
+                    !items.is_empty() && items.len() <= 3 && items.iter().all(Value::is_object)
+                })
+            }
             Some("array") => v
                 .as_array()
                 .is_some_and(|arr| arr.iter().all(Value::is_string)),

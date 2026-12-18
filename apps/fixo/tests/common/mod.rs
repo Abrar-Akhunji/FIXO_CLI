@@ -84,7 +84,23 @@ pub fn serve(responses: Vec<Value>) -> Result<(String, thread::JoinHandle<Result
             };
             // A delegated task and the parent may call the same local server
             // concurrently. Match the next response for that conversation.
-            let index = if queued.iter().any(|v| v["_background"].is_boolean()) {
+            let index = if queued.iter().any(|v| v["_child_title"].is_string())
+                && req["messages"][0]["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("You are a worker."))
+            {
+                let task = req["messages"][1]["content"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("missing worker prompt"))?;
+                queued
+                    .iter()
+                    .position(|v| {
+                        v["_child_title"]
+                            .as_str()
+                            .is_some_and(|title| task.contains(&format!("Your subtask: {title}\n")))
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("wrong child request"))?
+            } else if queued.iter().any(|v| v["_background"].is_boolean()) {
                 let child = req["messages"][0]["content"]
                     .as_str()
                     .is_some_and(|s| s.contains("You are a worker."));

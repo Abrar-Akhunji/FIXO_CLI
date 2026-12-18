@@ -3,6 +3,7 @@ mod actions;
 pub mod budget;
 mod git;
 mod jobs;
+mod pool;
 mod worker;
 use anyhow::{Context, Result, ensure};
 use fixo_core::{AgentMode, Event, Message, Publish, RunResult, TaskOutcome};
@@ -554,6 +555,7 @@ pub async fn run(
         },
     )?;
     let mut attempts = vec![];
+    let mut reviewer_repairs = 0usize;
     let provider = &provider.for_run();
     let active = match mode {
         AgentMode::Build => req.grants.clone(),
@@ -655,6 +657,11 @@ pub async fn run(
         );
         if mode == AgentMode::Build && can_review {
             system.push_str(" For other ordinary project files, you can submit an edit for interactive review. Never retry a declined edit.");
+        }
+        if mode == AgentMode::Build
+            && let Some(guidance) = pool::guidance(&task, req.edits, workers)
+        {
+            system.push_str(&guidance)
         }
         system.push_str(&jobs.awareness().await?);
         if previous_rollback {
@@ -770,7 +777,7 @@ pub async fn run(
             )
             .await;
             if r.verification == fixo_core::VerificationStatus::Failed
-                && attempts.len() < req.repairs.min(3) as usize
+                && attempts.len() + reviewer_repairs < req.repairs.min(3) as usize
                 && !req.cancel.is_cancelled()
                 && calls < req.budget.hard_limit as usize
                 && tools.ws.fingerprint().is_ok()
@@ -897,9 +904,22 @@ pub async fn run(
                     }
                     "create_branch" | "commit_changes" | "push_branch" | "create_pull_request" => {
                         ensure!(!jobs.pending_edits(),"collect all editing workers before Git operations");
+                        ensure!(failed_tools.is_empty(),"resolve failed tools before Git operations");
                         let result = git.execute(&req, repository.as_mut().context("Git unavailable")?, &tools.ws, &call, emit).await?;
                         state_changed = true;
                         Ok(result)
+                    }
+                    "spawn_subagent" if call.args.get("subtasks").is_some()=>{
+                      ensure!(single&&jobs.running()==0&&!jobs.pending_edits(),"collect prior jobs and submit a worker graph separately");
+                      let plan=pool::Plan::parse(&call,&tools.ws,req.edits,workers)?;
+                      let repair=attempts.len()+reviewer_repairs<req.repairs.min(3) as usize&&plan.repairable(&req,workers);
+                      let size=if repair{3}else{plan.size()};
+                      let grant=(ceiling.saturating_sub(calls+reserved)/size).min(8);
+                      ensure!(grant>0,"worker tool budget exhausted");
+                      workers-=size as u8;
+                      calls+=size*grant;
+                      reviewer_repairs+=usize::from(repair);
+                      plan.execute(&req,provider,&mut tools,grant,repair).await
                     }
                     "spawn_subagent" => {
                         let grant = ceiling.saturating_sub(calls + reserved).min(8);

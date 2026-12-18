@@ -727,9 +727,9 @@
   },
   "test:src/__tests__/agent-pool-failure.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "replaced",
     "test": "apps/fixo/tests/native.rs",
-    "case": "late_worker_diagnostic_rejects_the_entire_batch"
+    "case": "parallel_graph_retains_successful_peers_but_dependency_failure_blocks_completion"
   },
   "test:src/__tests__/api-url-regression.test.ts": {
     "owner": "parity",
@@ -991,9 +991,9 @@
   },
   "test:src/__tests__/orchestration-integration.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "replaced",
     "test": "apps/fixo/tests/native.rs",
-    "case": "completed_background_output_is_durable_and_dependencies_are_scoped"
+    "case": "reviewer_repairs_require_explicit_budget_a_fresh_inspection_and_host_checks"
   },
   "test:src/__tests__/os-sandbox.test.ts": {
     "owner": "parity",
@@ -1213,9 +1213,9 @@
   },
   "test:src/__tests__/task-router.test.ts": {
     "owner": "parity",
-    "state": "partial",
-    "test": "apps/fixo/tests/native.rs",
-    "case": "process_locks_are_shared_for_questions_and_released_on_provider_failure"
+    "state": "replaced",
+    "test": "crates/fixo-agent/src/pool.rs",
+    "case": "disjoint_writes_share_a_wave_and_unknown_or_overlapping_files_serialize"
   },
   "test:src/__tests__/telemetry.test.ts": {
     "owner": "parity",
