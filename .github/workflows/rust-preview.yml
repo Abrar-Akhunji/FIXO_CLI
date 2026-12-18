@@ -23,6 +23,13 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo check --locked --workspace --all-targets
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Ensure bubblewrap is present on Linux
+        if: runner.os == 'Linux'
+        run: |
+          if [ ! -x /usr/bin/bwrap ]; then
+            sudo apt-get update
+            sudo apt-get install -y bubblewrap
+          fi
       - run: cargo test --locked --workspace
       - run: cargo run --locked -p xtask -- parity
       - run: cargo build --release --locked -p fixo
@@ -31,6 +38,7 @@ jobs:
         run: |
           binary=target/release/fixo-rs
           if [[ "$RUNNER_OS" = "Windows" ]]; then binary="$binary.exe"; fi
+          "$binary" doctor sandbox --json
           cargo run --locked -p xtask -- startup "$binary"
       - name: Package and verify unsigned host preview
         run: cargo run --locked --offline -p xtask -- package-preview

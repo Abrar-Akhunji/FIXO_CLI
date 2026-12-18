@@ -5064,3 +5064,83 @@ fn reviewer_repairs_require_explicit_budget_a_fresh_inspection_and_host_checks()
     }
     Ok(())
 }
+
+#[test]
+fn explicit_interactive_model_replaces_routing_tier_on_the_wire_without_changing_defaults()
+-> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    run(cli(root).arg("/model-routing fast original"), 0)?;
+    let (url, server) = serve(vec![message("confirmed selection")])?;
+    let mut cmd = cli(root);
+    cmd.env("FIXO_API_URL", url).args(["--tier", "fast"]);
+    let text = conversation(cmd, "/model\n/model test\nwhat is selected?\n/exit\n")?;
+    ensure!(
+        text.contains("original") && text.contains("confirmed selection"),
+        "{text}"
+    );
+    server.join().map_err(|_| anyhow::anyhow!("fixture"))??;
+    let mut fresh = cli(root);
+    fresh.args(["--tier", "fast"]);
+    let next = conversation(fresh, "/model\n/exit\n")?;
+    ensure!(next.contains("original"), "{next}");
+    Ok(())
+}
+
+#[test]
+fn explicit_sandbox_probe_measures_all_profiles_without_touching_the_checkout() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    fs::write(root.join("source.txt"), "real user data")?;
+    let supported = fixo_sandbox::backend().is_some();
+    let result = run(cli(root).args(["doctor", "sandbox"]), i32::from(!supported))?;
+    let data = &result["data"];
+    assert_eq!(data["ok"], supported);
+    if supported {
+        assert_eq!(data["network_tested"], false);
+        let rows = data["profiles"].as_array().context("profiles")?;
+        assert_eq!(rows.len(), 3);
+        for row in rows {
+            assert_eq!(row["read"], true);
+            assert_eq!(row["write"], row["profile"] == "devbox");
+            assert_eq!(
+                row["published"],
+                !cfg!(windows) && row["profile"] == "devbox"
+            );
+            assert_eq!(
+                row["network_requested"],
+                !cfg!(windows) && row["profile"] != "strict"
+            );
+        }
+    } else {
+        assert!(data["reason"].is_string())
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("source.txt"))?,
+        "real user data"
+    );
+    assert_eq!(fs::read_dir(root)?.count(), 1);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_devbox_cannot_change_sibling_files() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path().join("project");
+    fs::create_dir(&root)?;
+    let other = t.path().join("outside");
+    fs::write(&other, "prior")?;
+    run(
+        cli(&root).args([
+            "verify",
+            "--sandbox-profile",
+            "devbox",
+            "--check",
+            "printf changed > ../outside",
+        ]),
+        1,
+    )?;
+    assert_eq!(fs::read_to_string(other)?, "prior");
+    Ok(())
+}

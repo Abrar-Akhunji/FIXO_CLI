@@ -2,6 +2,7 @@
 mod commands;
 mod loops;
 mod mcp;
+mod probe;
 mod providers;
 mod review;
 mod usage;
@@ -39,7 +40,7 @@ fn parse_mode(input: &str) -> std::result::Result<AgentMode, String> {
     name = "fixo-rs",
     version,
     about = "FIXO native preview",
-    after_help = "Local commands: setup --provider ID --model MODEL, provider login ID, provider status ID, provider ping, doctor, verify --check <command>, migrate [--dry-run|--status|--rollback], sessions, providers, undo <id>, worktree list|create|merge|remove|delete-branch. Use --model and FIXO_API_KEY for agent tasks."
+    after_help = "Local commands: setup --provider ID --model MODEL, provider login ID, provider status ID, provider ping, doctor [sandbox], verify --check <command>, migrate [--dry-run|--status|--rollback], sessions, providers, undo <id>, worktree list|create|merge|remove|delete-branch. Use --model and FIXO_API_KEY for agent tasks."
 )]
 struct Args {
     /// Starting task mode. SCOUT exposes only explicitly approved web tools.
@@ -290,6 +291,7 @@ struct Client<'a> {
     args: &'a Args,
     store: Store,
     settings: Settings,
+    model_override: Option<String>,
     policy: Policy,
     active_skills: Vec<String>,
     selected: Vec<PathBuf>,
@@ -588,7 +590,7 @@ impl Client<'_> {
         });
         if self.settings.provider.is_none() && self.settings.endpoint.is_none() {
             screen.push("Choose a provider and model with /providers use ID MODEL. Use setup to save defaults.");
-        } else if self.settings.model.is_none() {
+        } else if self.selected_model(&self.routes()?).is_none() {
             screen.push("Choose a model with /model ID or /providers use ID MODEL. Use setup to save defaults.");
         }
         let mut resume = self.args.resume.clone();
@@ -604,9 +606,11 @@ impl Client<'_> {
         let mut mode = self.args.mode;
         let mut index = fixo_tools::index::Index::default();
         let mut recurring = loops::Loops::default();
+        let mut history_cache = None;
         loop {
-            let title = format!(
-                "{mode:?}   {}   {}",
+            let routes = self.routes()?;
+            let model = self.selected_model(&routes).unwrap_or("no model");
+            let provider =
                 self.settings
                     .provider
                     .as_deref()
@@ -614,8 +618,40 @@ impl Client<'_> {
                         "openai"
                     } else {
                         "no provider"
-                    }),
-                self.settings.model.as_deref().unwrap_or("no model")
+                    });
+            let limit = self.args.context_tokens as usize;
+            let key = (resume.clone(), model.to_owned(), self.images.len());
+            if !inline && history_cache.as_ref().is_none_or(|(old, _)| old != &key) {
+                let estimate = if let Some(id) = &resume {
+                    self.store.session(self.root, id).ok().map(|(_, history)| {
+                        let projected = fixo_agent::budget::for_model(
+                            &history,
+                            model,
+                            limit,
+                            self.images.len(),
+                        );
+                        fixo_context::tokens::estimate(
+                            model,
+                            projected.as_deref().unwrap_or(&history),
+                            self.images.len(),
+                        )
+                    })
+                } else {
+                    Some(fixo_context::tokens::estimate(
+                        model,
+                        &[],
+                        self.images.len(),
+                    ))
+                };
+                history_cache = Some((key, estimate));
+            }
+            let title = fixo_tui::Header::new(
+                mode,
+                provider,
+                model,
+                history_cache
+                    .as_ref()
+                    .and_then(|(_, n)| n.map(|used| (used, limit))),
             );
             let (input, timer) =
                 match screen.read(&title, recurring.deadline(), commands::HELP, |prefix| {
@@ -716,7 +752,7 @@ impl Client<'_> {
                             "Select model"
                         };
                         if let Some(i) = screen.choose(title, &models)? {
-                            self.settings.model = Some(models[i].clone());
+                            self.model_override = Some(models[i].clone());
                             format!("Model   {}", models[i])
                         } else {
                             "Model unchanged".into()
@@ -858,6 +894,7 @@ impl Client<'_> {
                     }
                     "/providers" => {
                         let message = self.switch_provider(arg)?;
+                        self.model_override = None;
                         resume = None;
                         recurring = loops::Loops::default();
                         screen.clear();
@@ -865,9 +902,17 @@ impl Client<'_> {
                     }
                     "/model" => {
                         if !arg.is_empty() {
-                            self.settings.model = Some(arg.to_owned())
+                            ensure!(
+                                arg != "auto"
+                                    && arg.len() <= 512
+                                    && !arg.chars().any(char::is_control),
+                                "select an explicit model ID"
+                            );
+                            self.model_override = Some(arg.to_owned())
                         }
-                        self.settings.model.clone().unwrap_or_default()
+                        self.selected_model(&self.routes()?)
+                            .unwrap_or("no model")
+                            .to_owned()
                     }
                     "/mode" => {
                         let next = parse_mode(arg).map_err(anyhow::Error::msg)?;
@@ -966,6 +1011,12 @@ async fn start(args: &Args) -> Result<u8> {
     } else {
         ""
     };
+    if local == "doctor sandbox" {
+        let result = probe::sandbox().await?;
+        let success = result["ok"] == true;
+        args.info(result);
+        return Ok(u8::from(!success));
+    }
     if args.diagnose || local == "doctor" {
         return Ok(args.info(doctor()));
     }
@@ -1180,6 +1231,7 @@ async fn start(args: &Args) -> Result<u8> {
         root: &root,
         home: &home,
         settings,
+        model_override: None,
         policy,
         store,
         active_skills: args.skill.clone(),

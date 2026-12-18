@@ -32,10 +32,9 @@ fn utilization(used: usize, limit: usize) -> String {
 
 impl Client<'_> {
     pub(super) fn selected_model<'a>(&'a self, routes: &'a Value) -> Option<&'a str> {
-        self.args
-            .model
-            .as_ref()
-            .and(self.settings.model.as_deref())
+        self.model_override
+            .as_deref()
+            .or_else(|| self.args.model.as_ref().and(self.settings.model.as_deref()))
             .or_else(|| {
                 self.args
                     .tier

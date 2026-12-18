@@ -141,7 +141,7 @@ pub fn setup(home: &Path, args: &Args) -> Result<Value> {
                 screen
                     .push("Enter the model ID. Use provider login to save an API key separately.");
                 let fixo_tui::Input::Line(line) =
-                    screen.read(&format!("Provider   {id}"), None, "", |_| vec![])?
+                    screen.read(&fixo_tui::Header::setup(&id), None, "", |_| vec![])?
                 else {
                     bail!("setup cancelled")
                 };

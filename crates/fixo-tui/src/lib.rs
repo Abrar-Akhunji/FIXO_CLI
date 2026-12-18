@@ -3,6 +3,8 @@ mod activity;
 pub use activity::{Dashboard, DashboardSnapshot, activity_channel};
 mod completion;
 mod dialog;
+mod header;
+pub use header::Header;
 mod markdown;
 mod scroll;
 mod secret;
@@ -296,7 +298,7 @@ impl Screen {
     }
     fn draw(
         &mut self,
-        title: &str,
+        title: &Header,
         status: &str,
         progress: Option<&DashboardSnapshot>,
     ) -> Result<()> {
@@ -310,10 +312,7 @@ impl Screen {
             } else {
                 Style::default().fg(Color::Cyan)
             };
-            f.render_widget(
-                Paragraph::new(format!(" FIXO   {title}")).style(accent),
-                head,
-            );
+            f.render_widget(Paragraph::new(title.line(head.width.into())), head);
             let width = usize::from(body.width.saturating_sub(1).max(1));
             let rows = self.transcript.lines(&self.log, width);
             let live = progress
@@ -358,7 +357,7 @@ impl Screen {
     }
     pub fn read(
         &mut self,
-        title: &str,
+        title: &Header,
         deadline: Option<std::time::Instant>,
         help: &str,
         paths: impl Fn(&str) -> Vec<String>,
@@ -452,7 +451,7 @@ impl Screen {
     }
     pub async fn wait<T>(
         &mut self,
-        title: &str,
+        title: &Header,
         future: impl std::future::Future<Output = T>,
         cancel: &CancellationToken,
         events: Dashboard,

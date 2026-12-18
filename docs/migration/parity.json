@@ -999,7 +999,7 @@
     "owner": "parity",
     "state": "partial",
     "test": "apps/fixo/tests/native.rs",
-    "case": "mac_sandbox_profiles_enforce_workspace_writes"
+    "case": "explicit_sandbox_probe_measures_all_profiles_without_touching_the_checkout"
   },
   "test:src/__tests__/parser-wasm-present.test.ts": {
     "owner": "parity",
@@ -1125,7 +1125,7 @@
     "owner": "parity",
     "state": "partial",
     "test": "apps/fixo/tests/native.rs",
-    "case": "mac_sandbox_profiles_enforce_workspace_writes"
+    "case": "explicit_sandbox_probe_measures_all_profiles_without_touching_the_checkout"
   },
   "test:src/__tests__/self-protection.test.ts": {
     "owner": "parity",
@@ -1261,9 +1261,9 @@
   },
   "test:src/__tests__/ui-primitives.test.ts": {
     "owner": "parity",
-    "state": "partial",
-    "test": "crates/fixo-tui/src/lib.rs",
-    "case": "wraps_wide_input"
+    "state": "replaced",
+    "test": "crates/fixo-tui/src/header.rs",
+    "case": "narrow_headers_fit_unicode_labels_and_clamp_history_without_hiding_mode"
   },
   "test:src/__tests__/usage-context.test.ts": {
     "owner": "parity",
