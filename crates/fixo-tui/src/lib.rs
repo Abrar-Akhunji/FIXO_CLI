@@ -29,7 +29,7 @@ use ratatui::{
     widgets::Paragraph,
 };
 use std::{
-    io::{self, Stdout, Write},
+    io::{self, IsTerminal, Stdout, Write},
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
@@ -269,6 +269,8 @@ pub struct Screen {
     inverted: bool,
     pastes: Vec<String>,
     lines: Option<std::sync::mpsc::Receiver<io::Result<String>>>,
+    request: Option<std::sync::mpsc::Sender<()>>,
+    reading: bool,
     scroll: scroll::Scroll,
     history: Vec<String>,
     draft: Option<Editor>,
@@ -288,6 +290,8 @@ impl Screen {
             inverted: false,
             pastes: vec![],
             lines: None,
+            request: None,
+            reading: false,
             scroll: Default::default(),
             history: vec![],
             draft: None,
@@ -295,8 +299,13 @@ impl Screen {
         };
         if inline {
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            // Read one ordinary line per request. Never compete with a hidden prompt.
+            let (request, requests) = std::sync::mpsc::channel();
+            s.request = Some(request);
             std::thread::spawn(move || {
-                for line in io::stdin().lines() {
+                let mut input = io::stdin().lines();
+                while requests.recv().is_ok() {
+                    let Some(line) = input.next() else { break };
                     if tx.send(line).is_err() {
                         break;
                     }
@@ -653,7 +662,12 @@ impl Screen {
                 let area = home::center(area, 108);
                 let [head, body, footer, prompt] = screen_areas(area);
                 f.render_widget(Paragraph::new(title.line(head.width.into())), head);
-                let dock = home::band(area, area.height.saturating_sub(7), 7);
+                let dock_height = if progress.is_none() && area.height < 13 {
+                    area.height.saturating_sub(5).clamp(1, 5)
+                } else {
+                    7
+                };
+                let dock = home::band(area, area.height.saturating_sub(dock_height), dock_height);
                 let body = if progress.is_none() {
                     home::band(area, head.height, dock.y.saturating_sub(head.bottom()))
                 } else {
@@ -753,6 +767,12 @@ impl Screen {
     ) -> Result<Input> {
         self.turn_files.clear();
         if let Some(lines) = &self.lines {
+            if !self.reading {
+                if self.request.as_ref().is_none_or(|tx| tx.send(()).is_err()) {
+                    return Ok(Input::Closed);
+                }
+                self.reading = true;
+            }
             print!("› ");
             io::stdout().flush()?;
             let line = if let Some(end) = deadline {
@@ -767,6 +787,7 @@ impl Screen {
                     Err(_) => return Ok(Input::Closed),
                 }
             };
+            self.reading = false;
             return Ok(Input::Line(line));
         }
         loop {
@@ -907,6 +928,32 @@ impl Screen {
                         KeyCode::Enter => {
                             let submitted = std::mem::take(&mut self.input);
                             let s = submitted.value;
+                            let mut words = s.split_whitespace();
+                            let setup = matches!(
+                                words.next(),
+                                Some(
+                                    "/connector"
+                                        | "/connect"
+                                        | "/connectors"
+                                        | "/setup"
+                                        | "/auth"
+                                        | "/login"
+                                        | "/lock"
+                                        | "/unlock"
+                                )
+                            );
+                            if setup
+                                && (words.next().is_some_and(|s| {
+                                    s.len() > 48
+                                        || s.starts_with("sk-")
+                                        || !s.bytes().all(|c| {
+                                            c.is_ascii_alphanumeric() || b"_-".contains(&c)
+                                        })
+                                }) || words.next().is_some())
+                            {
+                                self.push("Use /connect with a provider ID only. Enter keys at the hidden prompt.");
+                                continue;
+                            }
                             if !submitted.pasted && s.trim() == "/commands" && !help.is_empty() {
                                 if let Some(command) = self.palette(help)? {
                                     return Ok(command);
@@ -915,12 +962,14 @@ impl Screen {
                             }
                             self.turn_files = submitted.files;
                             self.draft = None;
-                            if !submitted.pasted {
+                            if !submitted.pasted && !setup {
                                 self.remember(&s);
                             } else {
                                 self.at = self.history.len();
                             }
-                            self.user(&fixo_telemetry::display_text(&s));
+                            if !setup {
+                                self.user(&fixo_telemetry::display_text(&s));
+                            }
                             return Ok(Input::Line(s));
                         }
                         KeyCode::Esc => {

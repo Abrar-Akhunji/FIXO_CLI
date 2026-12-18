@@ -349,6 +349,7 @@ struct Client<'a> {
     store: Store,
     settings: Settings,
     model_override: Option<String>,
+    session_key: Option<(String, fixo_storage::credentials::Secret)>,
     policy: Policy,
     active_skills: Vec<String>,
     selected: Vec<PathBuf>,
@@ -637,6 +638,7 @@ impl Client<'_> {
                     env::var("FIXO_UI").as_deref(),
                     Ok("inline" | "readline" | "accessible")
                 ));
+        let terminal_input = io::stdin().is_terminal() && io::stdout().is_terminal();
         let mut screen = fixo_tui::Screen::open(inline)?;
         if !inline {
             let saved = self.store.preference("terminal-appearance")?;
@@ -666,7 +668,9 @@ impl Client<'_> {
         if inline {
             screen.push("FIXO Rust preview · /help for commands · edits require --allow-edit");
             if self.settings.provider.is_none() && self.settings.endpoint.is_none() {
-                screen.push("Choose a provider and model with /providers use ID MODEL. Use setup to save defaults.");
+                screen.push(
+                    "Use /connect to choose a provider and model or /providers use ID MODEL.",
+                );
             } else if self.selected_model(&self.routes()?).is_none() {
                 screen.push("Choose a model with /model ID or /providers use ID MODEL. Use setup to save defaults.");
             }
@@ -687,7 +691,11 @@ impl Client<'_> {
         let mut history_cache = None;
         loop {
             let routes = self.routes()?;
-            let model = self.selected_model(&routes).unwrap_or("no model");
+            let model_label = self
+                .selected_model(&routes)
+                .unwrap_or("no model")
+                .to_owned();
+            let model = model_label.as_str();
             let provider =
                 self.settings
                     .provider
@@ -798,36 +806,146 @@ impl Client<'_> {
             }
             let needs_provider =
                 self.settings.provider.is_none() && self.settings.endpoint.is_none();
-            let draft =
-                needs_provider && !cmd.starts_with('/') && self.check_provider_switch().is_ok();
-            if !inline
-                && !timer
-                && (cmd == "/setup"
-                    || draft
-                    || (needs_provider && cmd == "/model" && matches!(arg, "" | "list")))
+            if !timer && cmd == "/lock" {
+                screen.push(if self.session_key.take().is_some() {
+                    "Session key cleared. OS and environment keys are unchanged."
+                } else {
+                    "No session key in memory."
+                });
+                continue;
+            }
+            if !timer && cmd == "/setup" && arg == "status" {
+                let status = self.connection_status(provider, model);
+                screen.push(&display_text(&status.unwrap_or_else(|e| e.to_string())));
+                continue;
+            }
+            let test = cmd == "/setup" && arg == "test";
+            let interactive_use = !cmd.starts_with('/')
+                || matches!(cmd, "/plan" | "/run-plan" | "/fix-tests" | "/fix-ci")
+                || (cmd == "/model" && matches!(arg, "" | "list"))
+                || test;
+            if !timer
+                && (cmd == "/unlock"
+                    || (interactive_use
+                        && terminal_input
+                        && !needs_provider
+                        && self.session_key.is_none()
+                        && self.settings.endpoint.is_none()
+                        && env::var_os("FIXO_API_KEY").is_none()))
             {
-                let result = self.onboarding(&mut screen).await.and_then(|choice| {
-                    let Some(choice) = choice else {
-                        return Ok("Setup cancelled".to_owned());
-                    };
-                    let mut message =
-                        self.switch_provider(&format!("use {} {}", choice.provider, choice.model))?;
-                    self.model_override = None;
-                    resume = None;
-                    recurring = loops::Loops::default();
-                    screen.clear();
-                    if choice.save {
-                        match self
-                            .store
-                            .set_preference("default_provider", &choice.selection)
-                        {
-                            Ok(()) => message.push_str("\nDefaults saved"),
-                            Err(e) => message
-                                .push_str(&format!("\nSession only. Could not save defaults. {e}")),
+                let unlock = (|| -> Result<_> {
+                    ensure!(terminal_input, "Unlock requires a terminal.");
+                    ensure!(!needs_provider, "Choose a provider with /connect first.");
+                    let id = providers::identity(self.home, provider)?;
+                    if cmd != "/unlock"
+                        && (!self.store.has_protected(&id)?
+                            || (provider == id
+                                && env::var_os(format!(
+                                    "{}_API_KEY",
+                                    provider.to_ascii_uppercase()
+                                ))
+                                .is_some()))
+                    {
+                        return Ok(None);
+                    }
+                    self.check_provider_switch()?;
+                    let key = self.read_unlock(&mut screen, provider, &id)?;
+                    Ok(Some((id, key)))
+                })();
+                match unlock {
+                    Ok(Some(key)) => {
+                        self.session_key = Some(key);
+                        if cmd == "/unlock" {
+                            screen.push("Key unlocked for this session. Use /lock to clear.");
+                            continue;
                         }
                     }
-                    Ok(message)
-                });
+                    Ok(None) => {}
+                    Err(e) => {
+                        screen.push(&display_text(&e.to_string()));
+                        if !cmd.starts_with('/') {
+                            screen.restore_draft(input);
+                        }
+                        continue;
+                    }
+                }
+            }
+            if !timer && test {
+                let token = CancellationToken::new();
+                let rx = fixo_tui::Dashboard::operation("Checking access");
+                let check =
+                    async { onboarding::check_access(self.provider("discovery")?, &token).await };
+                let result = screen.wait(&title, check, &token, rx).await?;
+                match result {
+                    Ok(text) => screen.push(text),
+                    Err(e) => screen.push(&display_text(&format!(
+                        "{e}\nUse /connect to review credentials."
+                    ))),
+                }
+                continue;
+            }
+            if !timer && cmd == "/model" && arg == "save" {
+                let result = (|| -> Result<_> {
+                    self.check_provider_switch()?;
+                    let chosen = self
+                        .selected_model(&routes)
+                        .context("Choose a model with /models first.")?;
+                    self.store.set_preference(
+                        "default_provider",
+                        &providers::selection(self.home, provider, chosen)?,
+                    )?;
+                    self.saved_notice(provider, chosen)
+                })();
+                screen.push(&display_text(
+                    &result.map(String::from).unwrap_or_else(|e| e.to_string()),
+                ));
+                continue;
+            }
+            let draft =
+                needs_provider && !cmd.starts_with('/') && self.check_provider_switch().is_ok();
+            if terminal_input
+                && !timer
+                && (cmd == "/setup"
+                    || (!inline
+                        && (draft
+                            || (needs_provider && cmd == "/model" && matches!(arg, "" | "list")))))
+            {
+                let result = self
+                    .onboarding(&mut screen, if cmd == "/setup" { arg } else { "" })
+                    .await
+                    .and_then(|choice| {
+                        let Some(choice) = choice else {
+                            return Ok("Setup cancelled".to_owned());
+                        };
+                        let mut message = self.switch_provider(&format!(
+                            "use {} {}",
+                            choice.provider, choice.model
+                        ))?;
+                        self.session_key = choice.key;
+                        message.push('\n');
+                        message.push_str(&choice.notice);
+                        self.model_override = None;
+                        resume = None;
+                        recurring = loops::Loops::default();
+                        screen.clear();
+                        if choice.save {
+                            match self
+                                .store
+                                .set_preference("default_provider", &choice.selection)
+                            {
+                                Ok(()) => {
+                                    message.push('\n');
+                                    message.push_str(
+                                        self.saved_notice(&choice.provider, &choice.model)?,
+                                    );
+                                }
+                                Err(e) => message.push_str(&format!(
+                                    "\nSession only. Could not save defaults. {e}"
+                                )),
+                            }
+                        }
+                        Ok(message)
+                    });
                 screen.push(&display_text(&result.unwrap_or_else(|e| e.to_string())));
                 if draft {
                     screen.restore_draft(input);
@@ -923,15 +1041,15 @@ impl Client<'_> {
                 }
                 continue;
             }
-            if cmd == "/model" && (arg == "list" || (!inline && arg.is_empty())) {
+            if cmd == "/model" && (arg == "list" || (terminal_input && arg.is_empty())) {
                 let token = CancellationToken::new();
-                let (_tx, rx) = fixo_tui::activity_channel();
+                let rx = fixo_tui::Dashboard::operation("Fetching models");
                 let result = screen.wait(&title, self.models(&token), &token, rx).await?;
                 let text = match result {
-                    Ok(v) if !inline => {
+                    Ok(v) if terminal_input => {
                         match onboarding::pick_model(&mut screen, &v, Some(model)) {
                             Ok(Some(chosen)) => {
-                                let message = format!("Model   {chosen}");
+                                let message = format!("Model   {chosen}   ·   /model save to keep");
                                 self.model_override = Some(chosen);
                                 message
                             }
@@ -1310,7 +1428,7 @@ async fn start(args: &Args, draft: &[String]) -> Result<u8> {
         && args
             .words
             .get(1)
-            .is_some_and(|s| matches!(s.as_str(), "login" | "logout" | "status"))
+            .is_some_and(|s| matches!(s.as_str(), "login" | "logout" | "status" | "forget-local"))
     {
         return Ok(args.info(providers::credential(&home, args)?));
     }
@@ -1485,6 +1603,7 @@ async fn start(args: &Args, draft: &[String]) -> Result<u8> {
         home: &home,
         settings,
         model_override: None,
+        session_key: None,
         policy,
         store,
         active_skills: args.skill.clone(),

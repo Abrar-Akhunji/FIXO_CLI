@@ -117,7 +117,9 @@ pub(super) fn selection(home: &Path, name: &str, model: &str) -> Result<Value> {
         !model.trim().is_empty()
             && model != "auto"
             && model.len() <= 512
-            && !model.chars().any(char::is_control),
+            && !model.chars().any(|c| c.is_control() || c.is_whitespace())
+            && display_text(model) == model
+            && !model.starts_with("sk-"),
         "select an explicit model ID"
     );
     let id = identity(home, name)?;
@@ -202,6 +204,22 @@ pub fn credential(home: &Path, args: &Args) -> Result<Value> {
     } else {
         identity(home, name)?
     };
+    let encrypted = Store::open_read_only(home)?
+        .map(|s| s.has_protected(&id))
+        .transpose()?
+        .unwrap_or(false);
+    if action == "forget-local" && rest == ["confirm"] {
+        Store::open(home)?.remove_protected(&id)?;
+        return Ok(json!({"provider":name,"removed":"encrypted","os_store":"unchanged"}));
+    }
+    if encrypted {
+        if action == "status" && rest.is_empty() {
+            return Ok(json!({"provider":name,"stored":true,"storage":"encrypted","locked":true}));
+        }
+        bail!(
+            "Encrypted key present. Use /unlock or provider forget-local {name} confirm to remove only the encrypted key."
+        )
+    }
     match action.as_str() {
         "status" if rest.is_empty() => {
             let stored = credentials::with_key(&id, |_| Ok(()))?.is_some();
@@ -257,6 +275,7 @@ impl Client<'_> {
             .context("use /providers use ID MODEL")?;
         self.check_provider_switch()?;
         selection(self.home, name, model)?;
+        self.session_key = None;
         self.settings.legacy_custom_proxy = false;
         self.settings.provider = Some(name.into());
         self.settings.model = Some(model.into());
@@ -273,6 +292,21 @@ impl Client<'_> {
         endpoint: Option<&str>,
         fallback: bool,
     ) -> Result<Provider> {
+        self.connection_with(name, model, endpoint, fallback, self.session_key.as_ref())
+    }
+    pub(super) fn connection_with(
+        &self,
+        name: &str,
+        model: &str,
+        endpoint: Option<&str>,
+        fallback: bool,
+        active: Option<&(String, credentials::Secret)>,
+    ) -> Result<Provider> {
+        let session = |id: &str| {
+            active
+                .filter(|(account, _)| !fallback && endpoint.is_none() && account == id)
+                .map(|(_, key)| key.clone())
+        };
         let env_key = env::var(if fallback {
             "FIXO_FALLBACK_API_KEY"
         } else {
@@ -300,7 +334,10 @@ impl Client<'_> {
             );
             validate(name, &profile)?;
             let id = account(name, &profile);
-            let key = match env_key {
+            let key = match env_key.or_else(|| session(&id)) {
+                None if self.store.has_protected(&id)? => {
+                    bail!("Encrypted key locked. Use /unlock in fixo-rs -i.")
+                }
                 Some(k) => k,
                 None if self.store.preference(&id)? == true => {
                     credentials::with_key(&id, |key| Ok(credentials::Secret::new(key.to_owned())))?
@@ -322,9 +359,15 @@ impl Client<'_> {
             key
         } else if endpoint.is_some() {
             credentials::Secret::default()
+        } else if let Some(key) = session(name) {
+            key
         } else if let Ok(key) = env::var(format!("{}_API_KEY", name.to_ascii_uppercase())) {
             credentials::Secret::new(key)
         } else {
+            ensure!(
+                !self.store.has_protected(name)?,
+                "Encrypted key locked. Use /unlock in fixo-rs -i."
+            );
             credentials::with_key(name, |key| Ok(credentials::Secret::new(key.to_owned())))?
                 .unwrap_or_default()
         };

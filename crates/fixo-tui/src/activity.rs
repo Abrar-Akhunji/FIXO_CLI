@@ -15,6 +15,7 @@ pub struct Dashboard {
 }
 #[derive(Debug, Clone)]
 pub struct DashboardSnapshot {
+    operation: bool,
     pub run: u64,
     pub status: String,
     pub preview: String,
@@ -24,10 +25,20 @@ pub struct DashboardSnapshot {
     pub jobs: usize,
 }
 impl Dashboard {
+    /// A cancellable network operation without chat metrics or tool counts.
+    pub fn operation(label: &str) -> Self {
+        let (_, rx) = tokio::sync::watch::channel(Activity {
+            phase: label.into(),
+            operation: true,
+            ..Default::default()
+        });
+        Self { rx }
+    }
     pub fn snapshot(&self, elapsed: Duration, cancelled: bool, width: usize) -> DashboardSnapshot {
         let a = self.rx.borrow();
         DashboardSnapshot {
             run: a.run,
+            operation: a.operation,
             status: a.status_for_width(elapsed, cancelled, width),
             preview: a.preview.clone(),
             recent: a.recent.iter().map(|(_, label)| label.clone()).collect(),
@@ -40,8 +51,27 @@ impl Dashboard {
         self.rx.changed().await.is_ok()
     }
 }
+#[test]
+fn connector_activity_tracks_network_work_without_hiding_agent_metrics() {
+    let state = Dashboard::operation("Checking access");
+    let frame = state.snapshot(Duration::ZERO, false, 80);
+    assert!(frame.status.contains("Checking access") && !frame.status.contains("tools"));
+    assert!(frame.details(80, 3).is_empty());
+    assert!(
+        state
+            .snapshot(Duration::ZERO, true, 40)
+            .status
+            .contains("Cancelling")
+    );
+}
+fn spinner(elapsed: Duration) -> &'static str {
+    ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][(elapsed.as_millis() / 100 % 10) as usize]
+}
 impl DashboardSnapshot {
     pub fn details(&self, width: usize, height: usize) -> String {
+        if self.operation {
+            return String::new();
+        }
         let u = self.usage;
         let count = |n: u64, reports: u64| {
             if reports == 0 {
@@ -79,6 +109,7 @@ impl DashboardSnapshot {
 /// Buffer partial lines until redaction sees the entire credential.
 #[derive(Default)]
 pub(super) struct Activity {
+    operation: bool,
     phase: String,
     run: u64,
     usage: fixo_core::Usage,
@@ -198,6 +229,18 @@ impl Activity {
         }
     }
     pub fn status_for_width(&self, elapsed: Duration, cancelled: bool, width: usize) -> String {
+        if self.operation && !cancelled {
+            let elapsed_label = duration(elapsed.as_millis() as u64);
+            let frame = spinner(elapsed);
+            return if width >= 50 {
+                format!(
+                    "{frame} {}   {elapsed_label}   ·   Esc to cancel",
+                    self.phase
+                )
+            } else {
+                format!("{frame} {}   {elapsed_label}", self.phase)
+            };
+        }
         let status = self.status(elapsed, cancelled);
         if cancelled {
             return status;
@@ -228,8 +271,7 @@ impl Activity {
         } else {
             &self.phase
         };
-        let frame = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
-            [(elapsed.as_millis() / 100 % 10) as usize];
+        let frame = spinner(elapsed);
         format!(
             "{frame} {phase}  {}  ·  {} tools  {} errors  {} checks  ·  Esc to cancel",
             duration(elapsed.as_millis() as u64),

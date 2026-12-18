@@ -49,28 +49,103 @@ fn dialog_area(area: ratatui::layout::Rect, rows: usize) -> ratatui::layout::Rec
 }
 
 impl Screen {
+    fn line_answer(&mut self) -> Result<Option<String>> {
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            return Ok(None);
+        }
+        match self.read(&Header::setup(""), None, "", |_| vec![])? {
+            Input::Line(s) if !s.trim().is_empty() => Ok(Some(s.trim().to_owned())),
+            _ => Ok(None),
+        }
+    }
+    fn line_choice(&mut self, title: &str, rows: &[String]) -> Result<Option<usize>> {
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            return Ok(None);
+        }
+        let mut picker = Picker::default();
+        loop {
+            println!("{}", fixo_telemetry::display_text(title));
+            let found = picker.matching(rows);
+            for (i, index) in found.iter().enumerate().skip(picker.at).take(10) {
+                println!("{}. {}", i + 1, fixo_telemetry::display_text(&rows[*index]));
+            }
+            println!(
+                "{} results. Enter a number or filter. + next, - back, * clear, blank cancels.",
+                found.len()
+            );
+            let Some(answer) = self.line_answer()? else {
+                return Ok(None);
+            };
+            match answer.as_str() {
+                "+" => {
+                    if picker.at + 10 < found.len() {
+                        picker.at += 10
+                    }
+                }
+                "-" => picker.at = picker.at.saturating_sub(10),
+                "*" => picker = Picker::default(),
+                s => {
+                    if let Ok(n) = s.parse::<usize>() {
+                        if let Some(i) = n.checked_sub(1).and_then(|n| found.get(n)) {
+                            return Ok(Some(*i));
+                        }
+                        println!("Choice out of range.")
+                    } else {
+                        picker.query = s.to_owned();
+                        picker.at = 0;
+                    }
+                }
+            }
+        }
+    }
     /// A local field that never enters chat, prompt history or paste attachments.
     pub fn model_id(&mut self, provider: &str) -> Result<Option<String>> {
+        self.setup_field(
+            &format!(" Setup   3/4   ·   {provider}"),
+            " Model ID ",
+            "Enter a model ID only. Keep API keys out of this field.",
+        )
+    }
+    pub fn setup_field(&mut self, title: &str, label: &str, help: &str) -> Result<Option<String>> {
         let Some(t) = self.terminal.as_mut() else {
-            return Ok(None);
+            println!("{title} · {label}\n{help} Blank cancels.");
+            let answer = self.line_answer()?;
+            anyhow::ensure!(
+                answer
+                    .as_ref()
+                    .is_none_or(|s| s.len() <= 512 && !s.chars().any(char::is_control)),
+                "Enter one line of up to 512 bytes"
+            );
+            return Ok(answer);
         };
         let mut input = Editor::default();
         loop {
             t.draw(|f| {
-                let [top,field,hint] = Layout::vertical([
-                    Constraint::Length(2), Constraint::Min(1), Constraint::Length(2)
-                ]).areas(dialog_area(f.area(),2));
+                let [top, field, hint] = Layout::vertical([
+                    Constraint::Length(2),
+                    Constraint::Min(1),
+                    Constraint::Length(2),
+                ])
+                .areas(dialog_area(f.area(), 2));
                 f.render_widget(
-                    Paragraph::new(format!(" Setup   3/4   ·   {provider}"))
-                        .style(Style::default().fg(Color::LightCyan)),top
+                    Paragraph::new(title).style(Style::default().fg(Color::LightCyan)),
+                    top,
                 );
-                let block=Block::bordered().border_type(ratatui::widgets::BorderType::Rounded)
-                    .border_style(Style::default().fg(Color::Cyan)).title(" Model ID ");
-                let area=block.inner(field);
-                f.render_widget(block,field);
-                f.render_widget(Paragraph::new(composer_view(&input, area.width.into(),area.height.into())),area);
-                f.render_widget(Paragraph::new(" Enter continue   Esc cancel\n Enter a model ID only. Keep API keys out of this field."),hint);
-                super::finish(f,self.inverted,self.ui.mono);
+                let block = Block::bordered()
+                    .border_type(ratatui::widgets::BorderType::Rounded)
+                    .border_style(Style::default().fg(Color::Cyan))
+                    .title(label);
+                let area = block.inner(field);
+                f.render_widget(block, field);
+                f.render_widget(
+                    Paragraph::new(composer_view(&input, area.width.into(), area.height.into())),
+                    area,
+                );
+                f.render_widget(
+                    Paragraph::new(format!(" Enter continue   Esc cancel\n {help}")),
+                    hint,
+                );
+                super::finish(f, self.inverted, self.ui.mono);
             })?;
             match event::read()? {
                 event::Event::Key(k) if k.kind != KeyEventKind::Release => match k.code {
@@ -107,7 +182,7 @@ impl Screen {
     }
     pub fn choose(&mut self, title: &str, rows: &[String]) -> Result<Option<usize>> {
         let Some(t) = self.terminal.as_mut() else {
-            return Ok(None);
+            return self.line_choice(title, rows);
         };
         let mut picker = Picker::default();
         loop {

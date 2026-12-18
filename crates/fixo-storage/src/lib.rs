@@ -4,6 +4,7 @@ pub mod lock;
 mod memory;
 mod metrics;
 mod outputs;
+mod protected;
 use anyhow::{Context, Result, ensure};
 use fixo_core::{Message, Reply, RunResult};
 use rusqlite::{Connection, params};

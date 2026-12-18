@@ -123,7 +123,7 @@ impl Provider {
         let local = validate_endpoint(base)?;
         ensure!(
             !key.trim().is_empty() || local,
-            "set FIXO_API_KEY for the selected provider"
+            "No API key. Use /connect to enter one or set FIXO_API_KEY."
         );
         ensure!(
             !model.trim().is_empty()
@@ -267,13 +267,28 @@ impl Provider {
         }
         format!("models-{:x}", digest.finalize())
     }
+    pub fn uses_key_probe(&self) -> bool {
+        self.name == "openrouter" && self.models_url == "https://openrouter.ai/api/v1/models"
+    }
     /// Probe authentication without running a chat, consulting the cache or reading a response body.
     pub async fn ping(&self, cancel: &CancellationToken) -> Result<()> {
+        // OpenRouter's catalog is public. Keep all custom endpoints on their original origin.
+        let url = if self.uses_key_probe() {
+            "https://openrouter.ai/api/v1/key"
+        } else {
+            &self.models_url
+        };
         let work = self
-            .authenticate(self.client.get(&self.models_url))
+            .authenticate(self.client.get(url))
             .timeout(Duration::from_secs(4))
             .send();
         let response = tokio::select! {biased;_=cancel.cancelled()=>bail!("cancelled"),resp=work=>resp.map_err(|_|anyhow::anyhow!("provider ping failed"))?};
+        match response.status().as_u16() {
+            401 => bail!("Key rejected (HTTP 401). Check the provider and key."),
+            403 => bail!("Access denied (HTTP 403). Check account permissions."),
+            429 => bail!("Rate limited (HTTP 429). Wait before trying again."),
+            _ => {}
+        }
         ensure!(
             response.status().is_success(),
             "provider ping returned HTTP {}",

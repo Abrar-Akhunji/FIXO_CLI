@@ -374,10 +374,148 @@ fn accessible_mode_uses_plain_lines_on_a_terminal() -> Result<()> {
     let (mut master, mut child) = isolated_terminal(tmp.path(), &["--accessible"], None)?;
     let start = receive(&mut master, "/help")?;
     ensure!(!start.contains('\x1b'));
+    master.write_all(b"/connect openrouter\r")?;
+    let choices = receive(&mut master, "blank cancels")?;
+    ensure!(choices.contains("3. Use a key") && !choices.contains('\x1b'));
+    master.write_all(b"3\r")?;
+    receive(&mut master, "Input hidden")?;
+    master.write_all(b"test-secret-only\r")?;
+    let model = receive(&mut master, "manually")?;
+    ensure!(!model.contains("test-secret-only") && !model.contains('\x1b'));
+    master.write_all(b"1\rtest-model\r1\r")?;
+    receive(&mut master, "expires")?;
+    master.write_all(b"/connect status\r")?;
+    receive(&mut master, "Key in memory")?;
     master.write_all(b"/index\r/exit\r")?;
     let report = receive(&mut master, "reparsed")?;
     ensure!(!report.contains('\x1b'));
     ensure!(child.0.wait()?.success());
+    Ok(())
+}
+
+#[test]
+fn connector_encrypts_unlocks_and_authenticates_after_restart() -> Result<()> {
+    use common::{message, serve};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let auth = "authorization: bearer synthetic-secret";
+    let catalog = serde_json::json!({"_models":true,"_auth":auth,"data":[{"id":"test"}]});
+    let mut chat = message("credential-confirmed");
+    chat["_auth"] = auth.into();
+    let (url, server) = serve(vec![catalog.clone(), catalog.clone(), catalog, chat])?;
+    let (mut m, mut child) = isolated_terminal(root, &[], None)?;
+    receive(&mut m, "Alt+Enter")?;
+    m.write_all(b"/connector add\r")?;
+    receive(&mut m, "Provider ID")?;
+    m.write_all(b"local-test\r")?;
+    receive(&mut m, "Base URL")?;
+    m.write_all(format!("{url}\r").as_bytes())?;
+    receive(&mut m, "protocol")?;
+    m.write_all(b"\r")?;
+    receive(&mut m, "Register")?;
+    m.write_all(b"\r")?;
+    receive(&mut m, "Access")?;
+    m.write_all(b"encrypt\r")?;
+    receive(&mut m, "hidden")?;
+    m.write_all(b"\x1b[200~synthetic-secret\x1b[201~\r")?;
+    let output = receive(&mut m, "manually")?;
+    ensure!(!output.contains("synthetic-secret"));
+    m.write_all(b"\x1b[B\r")?;
+    receive(&mut m, "live catalog")?;
+    m.write_all(b"\r")?;
+    receive(&mut m, "defaults")?;
+    m.write_all(b"test\r")?;
+    receive(&mut m, "reachable")?;
+    m.write_all(b"\r")?;
+    receive(&mut m, "defaults")?;
+    m.write_all(b"\x1b[B\r")?;
+    receive(&mut m, "Create passphrase")?;
+    m.write_all(b"sample phrase for tests\r")?;
+    let out = receive(&mut m, "onfirm")?;
+    ensure!(!out.contains("sample phrase"));
+    m.write_all(b"sample phrase for tests\r")?;
+    receive(&mut m, "Defaults saved")?;
+    m.write_all(b"\x11")?;
+    receive(&mut m, "\x1b[?1049l")?;
+    ensure!(child.0.wait()?.success());
+
+    let (mut m, mut child) = isolated_terminal(root, &[], None)?;
+    receive(&mut m, "Alt+Enter")?;
+    m.write_all(b"/connect status\r")?;
+    receive(&mut m, "locked")?;
+    m.write_all(b"/connect test\r")?;
+    receive(&mut m, "cancel")?;
+    m.write_all(b"sample phrase for tests\r")?;
+    receive(&mut m, "reachable")?;
+    m.write_all(b"/lock\r")?;
+    receive(&mut m, "cleared")?;
+    m.write_all(b"answer now\r")?;
+    receive(&mut m, "cancel")?;
+    m.write_all(b"sample phrase for tests\r")?;
+    receive(&mut m, "credential-confirmed")?;
+    m.write_all(b"\x11")?;
+    receive(&mut m, "\x1b[?1049l")?;
+    ensure!(child.0.wait()?.success());
+    server
+        .join()
+        .map_err(|_| anyhow::anyhow!("local server failed"))??;
+    let home = root.join(".state");
+    let data = std::fs::read(home.join("v2/state.db"))?;
+    for pattern in ["synthetic-secret", "sample phrase for tests"] {
+        ensure!(!data.windows(pattern.len()).any(|s| s == pattern.as_bytes()));
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_fixo-rs"))
+        .current_dir(root)
+        .env("FIXO_HOME", &home)
+        .args([
+            "provider",
+            "forget-local",
+            "local-test",
+            "confirm",
+            "--json",
+        ])
+        .output()?;
+    ensure!(out.status.success());
+    ensure!(fixo_storage::Store::open(&home)?.preference("default_provider")?["model"] == "test");
+    Ok(())
+}
+
+#[test]
+fn connector_cancel_does_not_persist_and_temporary_key_expires() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut m, mut child) = isolated_terminal(tmp.path(), &[], None)?;
+    receive(&mut m, "Alt+Enter")?;
+    for cancel in [true, false] {
+        m.write_all(b"/connect openrouter\r")?;
+        receive(&mut m, "Access")?;
+        m.write_all(if cancel { b"encrypt\r" } else { b"session\r" })?;
+        receive(&mut m, "hidden")?;
+        m.write_all(b"temporary-secret\r\r")?;
+        let out = receive(&mut m, "Keep API keys")?;
+        ensure!(!out.contains("temporary-secret"));
+        m.write_all(b"~recursive/flint-latest:free\r")?;
+        receive(&mut m, "defaults")?;
+        if cancel {
+            m.write_all(b"\x1b")?;
+            receive(&mut m, "Setup cancelled")?;
+            ensure!(
+                fixo_storage::Store::open(&tmp.path().join(".state"))?
+                    .preference("default_provider")?
+                    .is_null()
+            );
+        } else {
+            m.write_all(b"\r")?;
+            receive(&mut m, "expires")?;
+            m.write_all(b"/model save\r")?;
+            receive(&mut m, "Defaults saved")?;
+        }
+    }
+    m.write_all(b"\x11")?;
+    receive(&mut m, "\x1b[?1049l")?;
+    ensure!(child.0.wait()?.success());
+    let db = fixo_storage::Store::open(&tmp.path().join(".state"))?;
+    ensure!(!db.has_protected("openrouter")?);
+    ensure!(db.preference("default_provider")?["model"] == "~recursive/flint-latest:free");
     Ok(())
 }
 

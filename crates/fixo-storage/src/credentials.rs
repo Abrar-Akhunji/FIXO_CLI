@@ -76,7 +76,9 @@ fn with_entry<T>(vault: &Entry, consume: impl FnOnce(&str) -> Result<T>) -> Resu
             consume(&key).map(Some)
         }
         Err(keyring::Error::NoEntry) => Ok(None),
-        Err(_) => bail!("OS credential store unavailable, use FIXO_API_KEY"),
+        Err(_) => bail!(
+            "Cannot read the OS credential store. Open /connect to enter a session key or use encrypted storage."
+        ),
     }
 }
 pub fn with_key<T>(provider: &str, consume: impl FnOnce(&str) -> Result<T>) -> Result<Option<T>> {
@@ -172,7 +174,7 @@ pub fn import(home: &Path, provider: &str) -> Result<()> {
     let secret = legacy_key(home, provider, None)?;
     save_entry(&entry(provider)?, &secret)
 }
-fn validate_secret(secret: &str) -> Result<()> {
+pub fn validate_secret(secret: &str) -> Result<()> {
     ensure!(
         !secret.is_empty()
             && secret.len() <= 8192
@@ -193,7 +195,9 @@ fn save_entry(vault: &Entry, secret: &str) -> Result<()> {
             return Ok(());
         }
         Err(keyring::Error::NoEntry) => {}
-        Err(_) => bail!("OS credential store unavailable, use FIXO_API_KEY"),
+        Err(_) => bail!(
+            "Cannot access the OS credential store. Unlock it or choose another storage option in /connect."
+        ),
     }
     vault
         .set_password(secret)
@@ -201,6 +205,9 @@ fn save_entry(vault: &Entry, secret: &str) -> Result<()> {
     let readback = Zeroizing::new(vault.get_password().context("credential readback failed")?);
     ensure!(readback.as_str() == secret, "credential readback failed");
     Ok(())
+}
+pub fn save(provider: &str, secret: &str) -> Result<()> {
+    save_entry(&entry(provider)?, secret)
 }
 pub fn login(provider: &str, read: impl FnOnce(&mut String) -> Result<()>) -> Result<()> {
     let mut secret = Zeroizing::new(String::new());
@@ -216,6 +223,23 @@ pub fn logout(provider: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn inaccessible_vault_never_reports_a_successful_write() -> Result<()> {
+        let vault = Entry::new_with_credential(Box::<keyring::mock::MockCredential>::default());
+        let mock = vault
+            .get_credential()
+            .downcast_ref::<keyring::mock::MockCredential>()
+            .ok_or_else(|| anyhow::anyhow!("missing mock"))?;
+        mock.set_error(keyring::Error::NoStorageAccess(Box::new(
+            std::io::Error::other("locked"),
+        )));
+        let error = save_entry(&vault, "synthetic-test")
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("expected unavailable vault"))?;
+        assert!(error.to_string().contains("OS credential store"));
+        assert!(matches!(vault.get_password(), Err(keyring::Error::NoEntry)));
+        Ok(())
+    }
     #[test]
     fn credentials_are_verified_and_cannot_be_overwritten() -> Result<()> {
         let vault = Entry::new_with_credential(Box::<keyring::mock::MockCredential>::default());

@@ -48,7 +48,9 @@ fixo-rs providers
 fixo-rs setup
 ```
 
-Select a provider and a model available to your account. For example, if you selected OpenAI, run `fixo-rs provider login openai` to enter the key at a hidden prompt. Use `fixo-rs provider ping` to check discovery and `fixo-rs models` to list models. [Custom endpoints and local inference](docs/migration/README.md#provider-configuration) are supported.
+For guided setup, run `fixo-rs` and type `/connect` or `/connect openrouter`. Choose where to keep the API key, enter it at the hidden prompt, then pick a model. If the OS credential store is unavailable, choose **Encrypt a key locally with a passphrase** or **Use a key for this session only**. Use **Test access before saving** to catch rejected credentials. Saving the provider and model as defaults is a separate choice.
+
+Use `/connect status` to see the active selection, `/connect test` to check access without sending a chat, and `/model save` to keep the current model. OpenRouter checks the key directly. Other providers may expose public catalogs, so a successful check alone cannot guarantee model access. For [custom endpoints and local inference](docs/migration/README.md#provider-configuration), use `/connect add`.
 
 Model requests can include source files and tool output. Start in a disposable project without secrets. Use a separate `FIXO_HOME` to try a fresh profile. Existing v1 users should [preview the import](docs/migration/README.md#migration-and-rollback) with `fixo-rs migrate --dry-run` before starting a session.
 
@@ -92,7 +94,7 @@ Press **F6** or enter `/setup` to choose a provider, configure access and select
 
 Type `/` to see commands in place. Use ↑ and ↓ to move through matches, then Tab to insert. Type `@` and select a file with Tab to include its contents in your next message. FIXO checks file permissions before reading it. Remove the reference to detach the file.
 
-Use `/settings` for high contrast, reduced motion, monochrome output or terminal mouse selection. Run `fixo-rs --accessible` for plain, scrolling line mode.
+Use `/settings` for high contrast, reduced motion, monochrome output or terminal mouse selection. Run `fixo-rs --accessible` for plain, scrolling lines with numbered provider and model choices and hidden key entry.
 
 Use Shift+Tab to cycle Build, Plan and Explore. During an edit request, use `[` and `]` to jump between changes. Esc denies the edit. The [terminal guide](docs/migration/README.md#open-the-interactive-terminal) covers credential storage and keyboard controls.
 

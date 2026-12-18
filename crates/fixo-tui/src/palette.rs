@@ -83,7 +83,11 @@ impl Menu {
 }
 fn description(cmd: &str) -> &'static str {
     match cmd {
-        "/setup" | "/connect" | "/auth" | "/login" => "Connect a provider and choose a model",
+        "/unlock" => "Unlock your encrypted provider key",
+        "/lock" => "Clear the session key from memory",
+        "/setup" | "/connector" | "/connectors" | "/connect" | "/auth" | "/login" => {
+            "Connect a provider and choose a model"
+        }
         "/models" | "/m" | "/model" => "Switch model",
         "/mode" | "/agents" => "Switch agent mode",
         "/providers" => "List providers or check health",
