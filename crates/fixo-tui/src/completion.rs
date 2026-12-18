@@ -81,6 +81,7 @@ impl Screen {
     pub fn set_history(&mut self, mut previous: Vec<String>) {
         previous.retain(|s| history_safe(s));
         previous.drain(..previous.len().saturating_sub(500));
+        self.draft = None;
         self.history = previous;
         self.at = self.history.len();
     }
@@ -96,12 +97,37 @@ impl Screen {
         }
         self.at = self.history.len();
     }
+    fn select_history(&mut self, index: usize) {
+        if index == self.history.len() {
+            if let Some(draft) = self.draft.take() {
+                self.input = draft;
+            }
+        } else if let Some(value) = self.history.get(index) {
+            if self.draft.is_none() {
+                self.draft = Some(std::mem::take(&mut self.input));
+            }
+            self.input.set(value.clone());
+        } else {
+            return;
+        }
+        self.at = index;
+    }
+    pub(super) fn navigate_history(&mut self, up: bool) {
+        let next = if up {
+            self.at.saturating_sub(1)
+        } else {
+            (self.at + 1).min(self.history.len())
+        };
+        if next != self.at {
+            self.select_history(next);
+        }
+    }
     pub(super) fn recall(&mut self) -> Result<()> {
         let rows = self.history.iter().rev().cloned().collect::<Vec<_>>();
         if !rows.is_empty()
             && let Some(i) = self.choose("Prompt history", &rows)?
         {
-            self.input.set(rows[i].clone());
+            self.select_history(rows.len() - 1 - i);
         }
         Ok(())
     }

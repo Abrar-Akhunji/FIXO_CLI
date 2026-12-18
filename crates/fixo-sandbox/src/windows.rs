@@ -93,7 +93,7 @@ impl Container {
         };
         let access = if write { "M" } else { "RX" };
         let command = system()?.join("icacls.exe");
-        let status = std::process::Command::new(command)
+        let status = std::process::Command::new(&command)
             .arg(folder)
             .arg("/grant")
             .arg(format!("*{sid}:(OI)(CI){access}"))
@@ -105,6 +105,21 @@ impl Container {
             status.success(),
             "could not grant AppContainer access to the temporary snapshot"
         );
+        if write {
+            // AppContainer processes run at low integrity. Only lower the label
+            // on the disposable devbox copy, never on the source workspace.
+            let status = std::process::Command::new(command)
+                .arg(folder)
+                .args(["/setintegritylevel", "(OI)(CI)L", "/T", "/Q"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()?;
+            ensure!(
+                status.success(),
+                "could not label the disposable devbox snapshot"
+            );
+        }
         Ok(())
     }
 }
@@ -201,23 +216,32 @@ fn spawn(
     let cwd = wide(root)?;
     let mut env = Vec::new();
     for k in [
+        "APPDATA",
         "CI",
         "COMSPEC",
         "HOME",
         "LANG",
         "LC_ALL",
+        "LOCALAPPDATA",
         "PATH",
         "PATHEXT",
+        "ProgramData",
+        "SystemDrive",
         "SystemRoot",
         "TEMP",
         "TMP",
         "USERPROFILE",
+        "windir",
     ] {
         let val = match k {
             "CI" => Some(OsString::from("1")),
             "COMSPEC" => Some(shell.as_os_str().to_owned()),
-            "TEMP" | "TMP" if container.is_some() => Some(root.as_os_str().to_owned()),
-            "HOME" | "USERPROFILE" if container.is_some() => None,
+            // Give CreateProcessW a complete profile environment for its
+            // AppContainer redirection without pointing at personal files.
+            "APPDATA" | "LOCALAPPDATA" | "TEMP" | "TMP" | "USERPROFILE" if container.is_some() => {
+                Some(root.as_os_str().to_owned())
+            }
+            "HOME" if container.is_some() => None,
             _ => std::env::var_os(k),
         };
         if let Some(value) = val {

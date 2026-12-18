@@ -563,21 +563,22 @@ fn child_cannot_recurse_or_escalate_read_only() -> Result<()> {
     }
     Ok(())
 }
-fn check_repaired_note() -> &'static str {
-    // findstr /x expects CRLF and rejects a matching LF-only line. Compare
-    // the full file text with only line endings removed on Windows.
+fn check_repaired_note(root: &Path) -> Result<&'static str> {
+    // Compare the exact bytes without findstr's CRLF assumptions or a
+    // PowerShell startup between requests to the bounded provider fixture.
     if cfg!(windows) {
-        r#"powershell.exe -NoProfile -NonInteractive -Command "if ((Get-Content -Raw -LiteralPath note).TrimEnd([char]13,[char]10) -ceq 'good') { exit 0 } else { exit 1 }""#
+        fs::write(root.join("expected-note"), "good\n")?;
+        Ok("fc.exe /B note expected-note")
     } else {
-        "grep -qx good note"
+        Ok("grep -qx good note")
     }
 }
 #[test]
 fn bounded_repair_rechecks_and_preserves_first_failure() -> Result<()> {
-    let check = check_repaired_note();
     for fixed in [true, false] {
         let t = tempfile::tempdir()?;
         let root = t.path();
+        let check = check_repaired_note(root)?;
         let responses = vec![
             reply("write_file", json!({"path":"note","content":"bad\n"})),
             message("first"),
@@ -1908,6 +1909,61 @@ fn sandbox_profiles_cannot_be_downgraded_with_a_guard_flag() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn text_continuations_publish_each_suffix_once_and_reject_stalled_replies() -> Result<()> {
+    use fixo_core::{Event, Message};
+    use tokio_util::sync::CancellationToken;
+    let chunk = |text: &str| {
+        let delta = json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}});
+        format!("data: {delta}\n\n")
+    };
+    for stalled in [false, true] {
+        let suffix = if stalled { "" } else { "!" };
+        let (url, server) = serve(vec![
+            json!({"_anthropic":true,"_stream":chunk("中")}),
+            json!({"_anthropic":true,"_resume":"中","_stream":chunk("中🍐")}),
+            json!({"_anthropic":true,"_resume":"中🍐","_stream":format!("{}{}data: {{\"type\":\"message_stop\"}}\n\n",chunk("中"),chunk(&format!("🍐{suffix}")))}),
+        ])?;
+        let provider =
+            fixo_providers::Provider::new("anthropic", Some(&url), "test", "fixture-key".into())?
+                .with_resume(2);
+        let published = std::sync::Mutex::new(String::new());
+        let result = provider
+            .chat(
+                "test",
+                &[Message::User {
+                    text: "hello".into(),
+                }],
+                &[],
+                &CancellationToken::new(),
+                &|event| {
+                    if let Event::Text { delta } = event {
+                        published
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push_str(&delta);
+                    }
+                },
+            )
+            .await;
+        server.join().map_err(|_| anyhow::anyhow!("fixture"))??;
+        if stalled {
+            assert!(result.is_err_and(|error| error.to_string().contains("made no progress")));
+        } else {
+            let reply = result?;
+            assert_eq!(reply.text, "中🍐!");
+            assert_eq!((reply.usage.requests, reply.usage.retries), (3, 2));
+        }
+        assert_eq!(
+            published
+                .into_inner()
+                .map_err(|_| anyhow::anyhow!("poisoned stream observer"))?,
+            format!("中🍐{suffix}")
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn text_continuations_are_bounded_and_never_repeat_tools() -> Result<()> {
     let t = tempfile::tempdir()?;
@@ -3227,7 +3283,7 @@ fn inline_repairs_require_grants_and_rerun_real_checks() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     fs::write(root.join("note"), "bad\n")?;
-    let check = check_repaired_note();
+    let check = check_repaired_note(root)?;
     let mut cmd = cli(root);
     cmd.args(["--check", check]);
     let failed = conversation(cmd, "/test\n/fix-tests\n/exit\n")?;
@@ -3379,7 +3435,7 @@ fn profile_diagnostics_exclude_prompt_details_and_respect_opt_out() -> Result<()
 fn single_invocation_repair_preserves_first_failure_and_does_not_run_on_green() -> Result<()> {
     let t = tempfile::tempdir()?;
     let root = t.path();
-    let check = check_repaired_note();
+    let check = check_repaired_note(root)?;
     fs::write(root.join("note"), "bad\n")?;
     let before = run(cli(root).args(["--check", check, "/test"]), 1)?;
     assert_eq!(before["result"]["verification"], "failed");

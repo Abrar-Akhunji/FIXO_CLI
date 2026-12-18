@@ -421,6 +421,11 @@ impl Provider {
                             r.calls.is_empty(),
                             "unexpected tool call on text continuation"
                         );
+                        let delta = r.text.strip_prefix(&prefix).unwrap_or(&r.text);
+                        ensure!(!delta.is_empty(), "text continuation made no progress");
+                        emit(Event::Text {
+                            delta: delta.to_owned(),
+                        });
                         if !r.text.starts_with(&prefix) {
                             r.text.insert_str(0, &prefix);
                         }
@@ -443,6 +448,7 @@ impl Provider {
                         "text continuation attempts exhausted"
                     );
                     ensure!(!cancel.is_cancelled(), "cancelled");
+                    let previous_len = prefix.len();
                     if cut.text.starts_with(&prefix) {
                         prefix.clone_from(&cut.text);
                     } else {
@@ -452,6 +458,11 @@ impl Provider {
                         prefix.len() <= 64_000,
                         "interrupted response exceeds continuation limit"
                     );
+                    if attempt > 0 && prefix.len() > previous_len {
+                        emit(Event::Text {
+                            delta: prefix[previous_len..].to_owned(),
+                        });
+                    }
                     used.add(cut.usage);
                     used.retries += 1;
                     let mut next = messages.to_vec();
@@ -466,7 +477,15 @@ impl Provider {
                         attempt: attempt + 1,
                         delay_ms: 0,
                     });
-                    response = self.exchange(system, &next, &[], cancel, emit).await;
+                    // A continuation may replay the entire prefix across several chunks.
+                    // Publish new text only after checking the reply and any tool calls.
+                    response = self
+                        .exchange(system, &next, &[], cancel, &|event| {
+                            if !matches!(event, Event::Text { .. }) {
+                                emit(event);
+                            }
+                        })
+                        .await;
                 }
             }
         }

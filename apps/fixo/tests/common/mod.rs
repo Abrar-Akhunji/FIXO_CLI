@@ -236,7 +236,12 @@ pub fn serve(responses: Vec<Value>) -> Result<(String, thread::JoinHandle<Result
                 ensure!(
                     rows.len() >= 3
                         && rows[rows.len() - 2]["role"] == "assistant"
-                        && rows[rows.len() - 2]["content"] == prefix
+                        && rows[rows.len() - 2]["content"]
+                            == if response["_anthropic"] == true {
+                                json!([{"type":"text","text":prefix}])
+                            } else {
+                                json!(prefix)
+                            }
                         && req.get("tools").is_none(),
                     "invalid continuation request"
                 );

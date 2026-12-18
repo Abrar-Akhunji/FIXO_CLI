@@ -88,6 +88,34 @@ impl Editor {
         self.value.drain(at..self.at);
         self.at = at;
     }
+    fn control(&mut self, key: char) {
+        let left = &self.value[..self.at];
+        let right = &self.value[self.at..];
+        match key {
+            'a' => self.at = left.rfind('\n').map_or(0, |n| n + 1),
+            'e' => self.at += right.find('\n').unwrap_or(right.len()),
+            'u' | 'w' => {
+                let start = if key == 'u' {
+                    left.rfind('\n').map_or(0, |n| n + 1)
+                } else {
+                    // Treat paths and emoji as intact words. Erase trailing spaces first.
+                    left.grapheme_indices(true)
+                        .rev()
+                        .skip_while(|(_, g)| g.trim().is_empty())
+                        .take_while(|(_, g)| !g.trim().is_empty())
+                        .last()
+                        .map_or(0, |(i, _)| i)
+                };
+                self.value.drain(start..self.at);
+                self.at = start;
+            }
+            'k' => {
+                let count = right.find('\n').map_or(right.len(), |n| n.max(1));
+                self.value.drain(self.at..self.at + count);
+            }
+            _ => {}
+        }
+    }
     fn set(&mut self, text: String) {
         self.pasted = false;
         self.at = text.len();
@@ -165,6 +193,7 @@ pub struct Screen {
     lines: Option<std::sync::mpsc::Receiver<io::Result<String>>>,
     scroll: scroll::Scroll,
     history: Vec<String>,
+    draft: Option<Editor>,
     at: usize,
 }
 impl Screen {
@@ -181,6 +210,7 @@ impl Screen {
             lines: None,
             scroll: Default::default(),
             history: vec![],
+            draft: None,
             at: 0,
         };
         if inline {
@@ -397,6 +427,15 @@ impl Screen {
                         KeyCode::Char('r') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                             self.recall()?
                         }
+                        KeyCode::Char('p') if k.modifiers == KeyModifiers::CONTROL => {
+                            self.navigate_history(true)
+                        }
+                        KeyCode::Char('n') if k.modifiers == KeyModifiers::CONTROL => {
+                            self.navigate_history(false)
+                        }
+                        KeyCode::Char(c) if k.modifiers == KeyModifiers::CONTROL => {
+                            self.input.control(c)
+                        }
                         KeyCode::Tab => self.complete(help, &paths)?,
                         KeyCode::Left => self.input.left(),
                         KeyCode::Right => self.input.right(),
@@ -414,6 +453,7 @@ impl Screen {
                         KeyCode::Enter => {
                             let submitted = std::mem::take(&mut self.input);
                             let s = submitted.value;
+                            self.draft = None;
                             if !submitted.pasted {
                                 self.remember(&s);
                             } else {
@@ -422,16 +462,11 @@ impl Screen {
                             self.push(&fixo_telemetry::display_text(&format!("› {s}")));
                             return Ok(Input::Line(s));
                         }
-                        KeyCode::Esc => self.input = Editor::default(),
-                        KeyCode::Up | KeyCode::Down => {
-                            self.at = if k.code == KeyCode::Up {
-                                self.at.saturating_sub(1)
-                            } else {
-                                (self.at + 1).min(self.history.len())
-                            };
-                            self.input
-                                .set(self.history.get(self.at).cloned().unwrap_or_default())
+                        KeyCode::Esc => {
+                            self.input = self.draft.take().unwrap_or_default();
+                            self.at = self.history.len();
                         }
+                        KeyCode::Up | KeyCode::Down => self.navigate_history(k.code == KeyCode::Up),
                         KeyCode::PageUp => self.scroll.page(true),
                         KeyCode::PageDown => self.scroll.page(false),
                         _ => {}
@@ -580,4 +615,24 @@ fn high_contrast_applies_to_every_cell_and_preserves_diff_semantics() -> Result<
     assert_eq!(buf[(0, 0)].fg, Color::Rgb(0, 78, 35));
     assert_eq!(buf[(10, 4)].fg, Color::Black);
     Ok(())
+}
+
+#[test]
+fn control_edits_preserve_graphemes_line_boundaries_and_paste_privacy() {
+    let mut editor = Editor {
+        pasted: true,
+        ..Default::default()
+    };
+    editor.insert("一行目\nsrc/two.rs 👩🏽‍💻   ");
+    editor.control('w');
+    assert_eq!(editor.display(), "› 一行目\nsrc/two.rs ▏");
+    editor.control('a');
+    editor.insert("prefix ");
+    editor.control('u');
+    assert_eq!(editor.display(), "› 一行目\n▏src/two.rs ");
+    editor.control('e');
+    editor.left();
+    editor.control('k');
+    assert_eq!(editor.display(), "› 一行目\nsrc/two.rs▏");
+    assert!(editor.pasted);
 }

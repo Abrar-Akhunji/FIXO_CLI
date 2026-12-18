@@ -94,6 +94,15 @@ impl Job {
                 ""
             } else if safe == stream.text {
                 &safe[safe.ceil_char_boundary(pos)..]
+            } else if stream.text.contains('\r') && safe == stream.text.replace('\r', "") {
+                // Offsets count raw bytes. Terminal cleanup strips CRs even
+                // from ordinary Windows output. Keep the redaction path below
+                // whenever anything else changed.
+                let removed = stream.text.as_bytes()[..pos]
+                    .iter()
+                    .filter(|&&b| b == b'\r')
+                    .count();
+                &safe[safe.ceil_char_boundary(pos - removed)..]
             } else {
                 // A redaction changes byte lengths. Resend from the start of
                 // this line so only the fully redacted representation is used.
@@ -750,6 +759,24 @@ mod tests {
         let row = jobs.jobs["a"].report("a", &json!({"sinceBytes":4}));
         assert!(!row.to_string().contains("jklmnop"));
         assert_eq!(jobs.snapshots(false).len(), 2);
+        let mut job = add(true);
+        job.result
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing result"))?
+            .output = "abc\r\nhello\r\n".into();
+        for (offset, expected) in [(3, "\nhello\n"), (4, "\nhello\n"), (8, "lo\n"), (12, "")] {
+            let row = job.report("test", &json!({"sinceBytes":offset}));
+            assert_eq!(row["stdoutDelta"], expected);
+        }
+        job.result
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing result"))?
+            .output = "token=1234567890\r\n".into();
+        assert!(
+            !job.report("test", &json!({"sinceBytes":7}))
+                .to_string()
+                .contains("34567890")
+        );
         Ok(())
     }
     #[tokio::test]

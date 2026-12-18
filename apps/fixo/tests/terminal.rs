@@ -111,6 +111,10 @@ fn fullscreen_switches_buffers_cancels_picker_and_restores_terminal() -> Result<
     receive(&mut master, "Alt+Enter")?;
     // A differential terminal renderer may emit a label in multiple cursor
     // moves. Synchronize on the picker footer, then check state in storage.
+    // Start a draft, browse history and return to the original cursor.
+    // Ctrl+W removes the placeholder without erasing the rest of the draft.
+    master.write_all(b"/remember history-draft extra\x17\x1b[A\x1b[B\r")?;
+    receive(&mut master, "locally")?;
     master.write_all(b"/session\r")?;
     receive(&mut master, "close")?;
     master.write_all(b"\rsaved\r")?;
@@ -175,6 +179,10 @@ fn fullscreen_switches_buffers_cancels_picker_and_restores_terminal() -> Result<
     let notes = db.memory(&root.canonicalize()?)?;
     assert!(
         notes.iter().any(|note| note == "pty-note-edited"),
+        "{notes:?}"
+    );
+    assert!(
+        notes.iter().any(|note| note == "history-draft"),
         "{notes:?}"
     );
     let history = db.preference(&key)?.to_string();
