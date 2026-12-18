@@ -456,6 +456,11 @@ impl Provider {
                         bail!("text continuation failed: {error}")
                     };
                     if self.resume_attempts == 0 {
+                        if cut.limited {
+                            bail!(
+                                "Provider hit its output limit. Ask for a shorter answer or enable --stream-resume-attempts 1."
+                            )
+                        }
                         bail!("interrupted stream")
                     }
                     ensure!(
@@ -521,6 +526,18 @@ impl Provider {
                 retries: 0,
             })?;
             let mut body = request(&self.model, system, messages, tools, self.anthropic);
+            if self.name == "groq"
+                && self.url == "https://api.groq.com/openai/v1/chat/completions"
+                && matches!(
+                    self.model.as_str(),
+                    "openai/gpt-oss-20b" | "openai/gpt-oss-120b"
+                )
+            {
+                // Keep reasoning bounded for conversational requests. Leave edit and planning effort to the model.
+                if tools.is_empty() {
+                    body["reasoning_effort"] = json!("low");
+                }
+            }
             images::attach(&mut body, &self.images, self.anthropic)?;
             let req = self.authenticate(self.client.post(&self.url).json(&body));
             let mut retries = 0u8;
@@ -612,11 +629,25 @@ impl Provider {
                 parse_json(&serde_json::from_slice(&buf)?, self.anthropic)?
             } else {
                 decoder.finish(&mut state, self.anthropic, emit)?;
-                if !state.finished && state.parts.is_empty() && !state.text.is_empty() {
+                if state.limited {
+                    ensure!(
+                        state.parts.is_empty(),
+                        "Provider hit its output limit during a tool call. No partial call was run."
+                    );
+                    ensure!(
+                        !state.text.trim().is_empty(),
+                        "Provider reached its output limit before answering. Ask a narrower question or switch models."
+                    );
+                }
+                if (!state.finished || state.limited)
+                    && state.parts.is_empty()
+                    && !state.text.is_empty()
+                {
                     state.usage.requests = 1;
                     state.usage.retries = retries.into();
                     return Err(TextCut {
                         text: state.text,
+                        limited: state.limited,
                         usage: state.usage,
                     }
                     .into());
@@ -714,6 +745,8 @@ fn field(v: &Value, key: &str) -> Result<String> {
 fn record_usage(usage: &mut Usage, v: &Value) {
     let data = if v["usage"].is_object() {
         &v["usage"]
+    } else if v["x_groq"]["usage"].is_object() {
+        &v["x_groq"]["usage"]
     } else {
         &v["message"]["usage"]
     };
@@ -765,17 +798,28 @@ fn validate_tool_fields(message: &Value) -> Result<()> {
     }
     Ok(())
 }
+fn output_limited(reason: Option<&str>) -> Result<bool> {
+    match reason {
+        Some("length" | "max_tokens") => Ok(true),
+        Some("refusal" | "content_filter") => bail!("Provider declined this request."),
+        Some("pause_turn") => bail!("Provider paused the turn. No partial call was run."),
+        Some("model_context_window_exceeded") => {
+            bail!("Context full. Use /compact or /new before trying again.")
+        }
+        Some("function_call") => {
+            bail!("Provider returned a legacy function call. Choose a model supporting tool calls.")
+        }
+        _ => Ok(false),
+    }
+}
 fn parse_json(data: &Value, anthropic: bool) -> Result<Reply> {
     ensure!(data["error"].is_null(), "provider error in response");
     let mut r = Reply::default();
     record_usage(&mut r.usage, data);
     if anthropic {
         ensure!(
-            !matches!(
-                data["stop_reason"].as_str(),
-                Some("max_tokens" | "refusal" | "pause_turn" | "model_context_window_exceeded")
-            ),
-            "provider output truncated"
+            !output_limited(data["stop_reason"].as_str())?,
+            "Provider hit its output limit. Ask for a shorter answer."
         );
         for b in data["content"]
             .as_array()
@@ -795,11 +839,8 @@ fn parse_json(data: &Value, anthropic: bool) -> Result<Reply> {
     } else {
         let first = &data["choices"][0];
         ensure!(
-            !matches!(
-                first["finish_reason"].as_str(),
-                Some("length" | "content_filter" | "max_tokens" | "refusal" | "function_call")
-            ),
-            "provider output truncated"
+            !output_limited(first["finish_reason"].as_str())?,
+            "Provider hit its output limit. Ask for a shorter answer."
         );
         let m = &first["message"];
         validate_tool_fields(m)?;
@@ -824,6 +865,7 @@ fn parse_json(data: &Value, anthropic: bool) -> Result<Reply> {
     Ok(r)
 }
 struct TextCut {
+    limited: bool,
     text: String,
     usage: Usage,
 }
@@ -844,6 +886,7 @@ struct StreamState {
     text: String,
     parts: BTreeMap<u64, (String, String, String)>,
     finished: bool,
+    limited: bool,
 }
 impl StreamState {
     fn event(&mut self, payload: &str, anthropic: bool, emit: &Publish<'_>) -> Result<()> {
@@ -875,21 +918,7 @@ impl StreamState {
         let stop = first["finish_reason"]
             .as_str()
             .or_else(|| v["delta"]["stop_reason"].as_str());
-        ensure!(
-            !matches!(
-                stop,
-                Some(
-                    "length"
-                        | "content_filter"
-                        | "max_tokens"
-                        | "refusal"
-                        | "pause_turn"
-                        | "model_context_window_exceeded"
-                        | "function_call"
-                )
-            ),
-            "truncated stream"
-        );
+        self.limited |= output_limited(stop)?;
         if !anthropic {
             validate_tool_fields(&first["delta"])?;
             ensure!(
@@ -964,7 +993,7 @@ impl StreamState {
         Ok(())
     }
     fn complete(self) -> Result<Reply> {
-        ensure!(self.finished, "interrupted stream");
+        ensure!(self.finished && !self.limited, "interrupted stream");
         let mut calls = vec![];
         for (id, name, raw) in self.parts.into_values() {
             ensure!(!id.is_empty() && !name.is_empty(), "invalid tool call");
@@ -992,6 +1021,25 @@ impl StreamState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn limit_and_refusal_cannot_turn_into_complete_answers() -> Result<()> {
+        let mut s = StreamState::default();
+        s.event(r#"{"choices":[{"delta":{"content":"partial"},"finish_reason":"length"}],"x_groq":{"usage":{"prompt_tokens":40,"completion_tokens":9}}}"#,false,&|_|{})?;
+        s.event("[DONE]", false, &|_| {})?;
+        assert_eq!(s.usage.input_tokens, 40);
+        assert_eq!(s.usage.output_tokens, 9);
+        assert!(s.limited && s.complete().is_err());
+        for reason in [
+            "content_filter",
+            "refusal",
+            "pause_turn",
+            "function_call",
+            "model_context_window_exceeded",
+        ] {
+            assert!(output_limited(Some(reason)).is_err());
+        }
+        Ok(())
+    }
     #[test]
     fn interrupted_calls_are_never_executed() -> Result<()> {
         let mut s = StreamState::default();

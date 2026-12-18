@@ -4217,6 +4217,60 @@ fn selected_skill_prompt_is_bounded_without_mutating_the_source() -> Result<()> 
     Ok(())
 }
 #[test]
+fn project_overview_can_answer_with_a_single_small_request() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::create_dir(root.join("src"))?;
+    fs::write(
+        root.join("README.md"),
+        "# Pantry\nCompare grocery prices from two CSV files and select the cheapest store for each product.",
+    )?;
+    fs::write(root.join("src/main.rs"), "fn main(){compare_prices()}")?;
+    let mut answer = message("Pantry compares prices.");
+    answer["_tools"] = json!([]);
+    answer["_required_text"] = json!("compare_prices");
+    let result = agent(
+        root,
+        vec![answer],
+        &["can you explain me this project ?"],
+        0,
+    )?;
+    assert_eq!(result["result"]["usage"]["requests"], 1);
+    Ok(())
+}
+
+#[test]
+fn explicit_length_stop_resumes_only_valid_text() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let stop = json!({"choices":[{"delta":{"content":"Rice costs "},"finish_reason":"length"}],"x_groq":{"usage":{"prompt_tokens":12,"completion_tokens":3}}});
+    let response = json!({"_stream":format!("data: {stop}\n\ndata: [DONE]\n\n")});
+    let mut next = message("less.");
+    next["_resume"] = json!("Rice costs ");
+    let result = agent(
+        temp.path(),
+        vec![response, next],
+        &["--stream-resume-attempts", "1", "compare prices"],
+        0,
+    )?;
+    assert_eq!(result["result"]["response"], "Rice costs less.");
+    assert_eq!(result["result"]["usage"]["requests"], 2);
+    assert_eq!(result["result"]["usage"]["input_tokens"], 12);
+    let reject = json!({"choices":[{"delta":{"content":"draft","tool_calls":[{"id":"t","index":0,"function":{"name":"write_file","arguments":"{"}}]},"finish_reason":"length"}]});
+    let result = agent(
+        temp.path(),
+        vec![json!({"_stream":format!("data: {reject}\n\ndata: [DONE]\n\n")})],
+        &["--stream-resume-attempts", "2", "write a note"],
+        1,
+    )?;
+    ensure!(
+        result["result"]["reason"]
+            .as_str()
+            .is_some_and(|s| s.contains("No partial call"))
+    );
+    Ok(())
+}
+
+#[test]
 fn failed_searches_and_jobs_cannot_be_cleared_by_unrelated_results() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();

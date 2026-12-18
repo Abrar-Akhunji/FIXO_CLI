@@ -39,11 +39,11 @@ impl Header {
     }
     pub(super) fn home_hint(&self) -> &'static str {
         if self.provider == "no provider" {
-            "Press F6 for guided setup or try /index offline"
+            "F6 connect   ·   /overview offline   ·   /start guide"
         } else if self.model == "no model" {
             "Press F5 for models or type /model ID"
         } else {
-            "Ask about your code or start with /plan"
+            "/start guide   ·   /overview project   ·   /style answers"
         }
     }
     pub(super) fn line(&self, width: usize) -> Line<'static> {

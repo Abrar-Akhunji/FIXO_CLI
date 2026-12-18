@@ -285,6 +285,46 @@ impl Client<'_> {
         Ok(format!("New conversation   {name} / {model}"))
     }
 
+    /// A native credential prompt can block for a long time. Keep it off the
+    /// terminal thread and discard the read if the user cancels the request.
+    pub(super) async fn ready_provider(
+        &self,
+        model: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Provider> {
+        let Some(name) = self.settings.provider.as_deref() else {
+            return self.provider(model);
+        };
+        if self.settings.endpoint.is_some()
+            || env::var_os("FIXO_API_KEY").is_some()
+            || self.session_key.is_some()
+            || !REGISTRY.iter().any(|r| r.0 == name)
+            || env::var_os(format!("{}_API_KEY", name.to_ascii_uppercase())).is_some()
+            || self.store.has_protected(name)?
+            || (name == "proxy" && self.settings.legacy_custom_proxy)
+        {
+            return self.provider(model);
+        }
+        ensure!(!cancel.is_cancelled(), "cancelled");
+        let id = name.to_owned();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("provider-access".into())
+            .spawn(move || {
+                let value =
+                    credentials::with_key(&id, |key| Ok(credentials::Secret::new(key.to_owned())));
+                let _ = send.send(value);
+            })?;
+        let value = tokio::select! {biased;_=cancel.cancelled()=>bail!("cancelled"),result=receive=>result.context("Credential lookup stopped")??};
+        self.connection_with(
+            name,
+            model,
+            None,
+            false,
+            Some(&(name.to_owned(), value.unwrap_or_default())),
+        )
+    }
+
     pub(super) fn connection(
         &self,
         name: &str,

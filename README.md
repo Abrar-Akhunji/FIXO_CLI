@@ -74,9 +74,11 @@ Use `fixo-rs undo RUN_ID` to restore tracked edits. Shell side effects fall outs
 
 ## Work interactively
 
-Open a terminal in your project folder and run **`fixo-rs`**. The npm command `fixo` still launches TypeScript v1. To try the interface without an API key, type `/index` and press Enter.
+Open a terminal in your project folder and run **`fixo-rs`**. The npm command `fixo` still launches TypeScript v1. Type `/start` for a guided choice of tasks or `/overview` for a local introduction without an API key.
 
 ![FIXO Rust home screen showing the workspace, provider, mode and command shortcuts](docs/terminal.png)
+
+Once connected, try **Can you explain this project?** Brief answers are the default. For a standalone overview question, FIXO can send your provider a short README excerpt, opening lines from one source file and selected project paths. Use `/overview` to inspect the introduction locally. Use `/style` to change the saved preference.
 
 Press **F6** or enter `/setup` to choose a provider, configure access and select a model. You can keep the selection for this session or save it as the default. If you submit a question before choosing a provider, FIXO opens setup and restores your draft for review.
 
@@ -102,6 +104,9 @@ Run `fixo-rs -i "Explain the test failures"` to edit a draft before submitting i
 
 | Goal | Commands |
 | --- | --- |
+| Get started | `/start`, `/overview` |
+| Choose answer length | `/style brief`, `/style balanced`, `/style detailed` |
+| Edit a failed prompt before resending | `/retry` in full screen, then review and press Enter |
 | Understand the project | `/index`, `/find SYMBOL`, `/explain PATH` |
 | Plan before editing | `/plan TASK`, `/view-plan`, `/run-plan REVISION` |
 | Review work | `/diff`, `/review`, `/test`, `/fix-tests` |

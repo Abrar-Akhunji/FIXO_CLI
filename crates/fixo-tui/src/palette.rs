@@ -138,6 +138,10 @@ fn description(cmd: &str) -> &'static str {
         "/edit" => "Edit a paste",
         "/telemetry" => "Inspect or configure telemetry",
         "/doctor" | "/status" => "Check your environment",
+        "/start" => "Choose a task or set up FIXO",
+        "/style" => "Choose how detailed answers should be",
+        "/overview" => "See project files and README locally",
+        "/retry" => "Review the last failed prompt before resending",
         "/help" | "/commands" => "Browse commands",
         "/shortcuts" | "/keybinds" => "Show keyboard shortcuts",
         "/settings" | "/config" => "Customize appearance and accessibility",
@@ -157,6 +161,9 @@ impl Screen {
         let priority = [
             "/models",
             "/setup",
+            "/start",
+            "/overview",
+            "/style",
             "/sessions",
             "/mode",
             "/settings",
@@ -181,6 +188,9 @@ impl Screen {
             if matches!(
                 cmd,
                 "/models"
+                    | "/start"
+                    | "/overview"
+                    | "/style"
                     | "/setup"
                     | "/sessions"
                     | "/mode"

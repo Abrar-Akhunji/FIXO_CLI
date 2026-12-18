@@ -382,7 +382,8 @@ impl Client<'_> {
         self.connection(name, model, self.settings.endpoint.as_deref(), false)
     }
     async fn models(&self, cancel: &CancellationToken) -> Result<Value> {
-        self.catalog(self.provider("discovery")?, cancel).await
+        self.catalog(self.ready_provider("discovery", cancel).await?, cancel)
+            .await
     }
     async fn catalog(&self, provider: Provider, cancel: &CancellationToken) -> Result<Value> {
         let id = provider.catalog_id();
@@ -456,7 +457,7 @@ impl Client<'_> {
             .selected_model(&routes)
             .context("set FIXO_MODEL or pass --model")?
             .to_owned();
-        let mut provider = self.provider(&model)?;
+        let mut provider = self.ready_provider(&model, cancel).await?;
         if let (Some(name), Some(fallback)) =
             (&self.args.fallback_provider, &self.args.fallback_model)
         {
@@ -689,6 +690,7 @@ impl Client<'_> {
         let mut index = fixo_tools::index::Index::default();
         let mut recurring = loops::Loops::default();
         let mut history_cache = None;
+        let mut retry_draft: Option<(Option<String>, String)> = None;
         loop {
             let routes = self.routes()?;
             let model_label = self
@@ -763,7 +765,104 @@ impl Client<'_> {
                     .set_preference(&history_key, &json!(screen.history()))?;
             }
             let (cmd, mut arg) = input.split_once(' ').unwrap_or((input, ""));
-            let cmd = commands::canonical(cmd);
+            let mut cmd = commands::canonical(cmd);
+            if matches!(
+                cmd,
+                "/new" | "/setup" | "/providers" | "/clear" | "/resume" | "/session" | "/sessions"
+            ) {
+                retry_draft = None;
+            }
+            if !timer && cmd == "/start" {
+                if !terminal_input {
+                    screen.push("Use /overview for a local introduction, /connect to choose a model, or /help for all commands.");
+                    continue;
+                }
+                let options = [
+                    "Explore this project locally · no model needed",
+                    "Explain this project in plain language",
+                    "Plan a change before editing",
+                    "Review local changes",
+                    "Connect a provider",
+                    "Choose answer length",
+                    "Keyboard shortcuts",
+                ]
+                .map(String::from);
+                let Some(action) = screen.choose("What would you like to do?", &options)? else {
+                    continue;
+                };
+                arg = "";
+                cmd = match action {
+                    0 => "/overview",
+                    1 | 2 => {
+                        let prompt = if action == 1 {
+                            "Explain this project"
+                        } else {
+                            "/plan "
+                        };
+                        if inline {
+                            screen.push(&format!(
+                                "Type {prompt}{}",
+                                if action == 1 {
+                                    " to ask your model."
+                                } else {
+                                    "followed by the change you want."
+                                }
+                            ))
+                        } else {
+                            screen.prefill(prompt.to_owned())
+                        }
+                        continue;
+                    }
+                    3 => "/review",
+                    4 => "/setup",
+                    5 => "/style",
+                    _ => "/shortcuts",
+                };
+            }
+            if !timer && cmd == "/style" && arg.is_empty() && terminal_input {
+                let choices = [
+                    "Brief · direct answers and short summaries",
+                    "Balanced · explanation and evidence",
+                    "Detailed · examples and trade-offs",
+                ]
+                .map(String::from);
+                let Some(i) = screen.choose("Answer style · saved across sessions", &choices)?
+                else {
+                    continue;
+                };
+                arg = ["brief", "balanced", "detailed"][i];
+            }
+            if !timer && cmd == "/retry" {
+                if let Some((id, text)) = &retry_draft
+                    && id == &resume
+                {
+                    if inline {
+                        screen.push("Resubmit your previous prompt when ready. Attach files again if needed.");
+                    } else {
+                        screen.restore_draft(text);
+                        screen.push("Review before sending. Reattach any files or images.");
+                    }
+                } else {
+                    screen.push("No failed prompt to restore in this conversation.")
+                }
+                continue;
+            }
+            if !timer
+                && !inline
+                && resume.is_none()
+                && self.images.is_empty()
+                && self.selected.is_empty()
+                && matches!(
+                    input
+                        .trim_end_matches(['!', '.'])
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "hi" | "hello" | "hey"
+                )
+            {
+                screen.assistant("Hi! Ask about your code or use /start to choose a task.");
+                continue;
+            }
             if !timer
                 && matches!(
                     cmd,
@@ -873,8 +972,13 @@ impl Client<'_> {
             if !timer && test {
                 let token = CancellationToken::new();
                 let rx = fixo_tui::Dashboard::operation("Checking access");
-                let check =
-                    async { onboarding::check_access(self.provider("discovery")?, &token).await };
+                let check = async {
+                    onboarding::check_access(
+                        self.ready_provider("discovery", &token).await?,
+                        &token,
+                    )
+                    .await
+                };
                 let result = screen.wait(&title, check, &token, rx).await?;
                 match result {
                     Ok(text) => screen.push(text),
@@ -1319,10 +1423,29 @@ impl Client<'_> {
                     if let Some(f) = &r.fallback {
                         screen.push(&format!("Fallback provider   {}", display_text(f)));
                     }
-                    screen.assistant(&display_text(&r.response));
-                    screen.report(&r)
+                    if r.reason.as_deref() != Some(r.response.as_str()) && !r.response.is_empty() {
+                        screen.assistant(&display_text(&r.response));
+                    }
+                    screen.report(&r);
+                    if !timer {
+                        retry_draft = None;
+                        if !inline
+                            && !cmd.starts_with('/')
+                            && r.outcome == fixo_core::TaskOutcome::Failed
+                            && r.modified.is_empty()
+                        {
+                            retry_draft = Some((resume.clone(), input.to_owned()));
+                            screen.push("Use /retry to edit this prompt.");
+                        }
+                    }
                 }
-                Err(e) => screen.push(&display_text(&e.to_string())),
+                Err(e) => {
+                    screen.push(&display_text(&e.to_string()));
+                    if !timer && !inline && !cmd.starts_with('/') {
+                        retry_draft = Some((resume.clone(), input.to_owned()));
+                        screen.push("Use /retry to edit this prompt.");
+                    }
+                }
             }
         }
         Ok(0)

@@ -155,10 +155,31 @@ impl Activity {
                 self.jobs = jobs;
             }
             Event::ToolStarted { id, name } => {
-                self.record(Some(id.clone()), format!("… {}", display_text(&name)));
+                let label = match name.as_str() {
+                    "list_dir" => "Listing files",
+                    "search_code" => "Searching code",
+                    "glob_files" => "Finding files",
+                    "read_file" => "Reading file",
+                    "extract_symbols" => "Finding definitions",
+                    "extract_imports" => "Checking imports",
+                    _ => "",
+                };
+                let name = display_text(&name);
+                self.record(
+                    Some(id.clone()),
+                    if label.is_empty() {
+                        format!("… {name}")
+                    } else {
+                        format!("… {label} · {name}")
+                    },
+                );
                 self.active = Some(id);
                 self.tools += 1;
-                self.phase = format!("Running {}", display_text(&name));
+                self.phase = if label.is_empty() {
+                    format!("Running {name}")
+                } else {
+                    label.into()
+                };
                 self.raw.clear();
                 self.preview.clear();
                 self.discard = false;
@@ -191,7 +212,11 @@ impl Activity {
                 )
             }
             Event::Retry { attempt, delay_ms } => {
-                self.phase = format!("Retry {attempt} in {}", duration(delay_ms));
+                self.phase = if delay_ms == 0 {
+                    format!("Resuming answer · {attempt}")
+                } else {
+                    format!("Retry {attempt} in {}", duration(delay_ms))
+                };
                 self.record(None, self.phase.clone());
             }
             Event::Checking { .. } => {
@@ -229,6 +254,12 @@ impl Activity {
         }
     }
     pub fn status_for_width(&self, elapsed: Duration, cancelled: bool, width: usize) -> String {
+        if !cancelled && self.run == 0 && self.phase.is_empty() && elapsed.as_secs() >= 2 {
+            return format!(
+                "{} Preparing request · check for an OS prompt · Esc cancel",
+                spinner(elapsed)
+            );
+        }
         if self.operation && !cancelled {
             let elapsed_label = duration(elapsed.as_millis() as u64);
             let frame = spinner(elapsed);
@@ -247,12 +278,13 @@ impl Activity {
         }
         if width < 64 {
             let time = duration(elapsed.as_millis() as u64);
+            let frame = spinner(elapsed);
             let label = if self.phase.is_empty() {
                 "Thinking"
             } else {
                 &self.phase
             };
-            return format!("{time} · {label}");
+            return format!("{frame} {time} · {label}");
         }
         if let Some(mode) = self.mode
             && width > 88
@@ -319,7 +351,7 @@ mod tests {
             id: "1".into(),
             name: "read_file".into(),
         });
-        assert!(a.status(t, false).contains("Running read_file"));
+        assert!(a.status(t, false).contains("Reading file"));
         a.apply(Event::ToolFinished {
             id: "1".into(),
             ok: false,

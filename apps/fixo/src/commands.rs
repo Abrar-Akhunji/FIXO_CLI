@@ -1,7 +1,7 @@
 //! Local commands never send their arguments or session data to a provider.
 use super::*;
 use fixo_core::Message;
-pub const HELP: &str = "Sessions   /new  /session [list|load ID|new|rename ID NAME|delete ID confirm]  /sessions  /resume [ID or label]  /continue  /rename NAME  /snapshot [NAME]  /rewind TURN  /log  /stats  /runs [LIMIT]  /jobs [ID]  /show-run [ID [output N]]  /usage  /compact  /context  /context-window\nWorkspace  /diff [ID]  /undo [ID] [last]  /view PATH|PASTE_ID  /index  /map [QUERY]  /find QUERY  /explain QUERY  /select PATH  /unselect  /memory [QUERY|history]  /remember NOTE  /forget confirm  /todo help  /skills [use ID|show ID|clear]  /mcp [list|add NAME COMMAND|remove NAME|test NAME]  /trust [yes|revoke]  /test  /review  /fix-tests  /fix-ci\nAgent      /setup  /connect [ID|add|status|test]  /lock  /unlock  /model [list|ID|save]  /model-routing [TIER MODEL]  /providers [health|use ID MODEL]  /image PATH  /loop 30s PROMPT  /mode PLAN|BUILD|EXPLORE|SCOUT  /plan TASK  /view-plan  /run-plan REVISION\nTerminal   /history clear  /theme  /variant  /pastes  /edit ID  /telemetry [on|off|report|recent|clear confirm]  /clear  /doctor  /help  /exit\nInterface  /commands  /shortcuts  /settings  /sidebar  /search  /models  /agents  /connector  /connectors\nAliases    /auth  /login  /m  /home  /title  /fork  /tasks  /dashboard  /config  /t  /keybinds  /status  /mcps  /mem  /quit";
+pub const HELP: &str = "Sessions   /new  /session [list|load ID|new|rename ID NAME|delete ID confirm]  /sessions  /resume [ID or label]  /continue  /rename NAME  /snapshot [NAME]  /rewind TURN  /log  /stats  /runs [LIMIT]  /jobs [ID]  /show-run [ID [output N]]  /usage  /compact  /context  /context-window\nWorkspace  /overview  /diff [ID]  /undo [ID] [last]  /view PATH|PASTE_ID  /index  /map [QUERY]  /find QUERY  /explain QUERY  /select PATH  /unselect  /memory [QUERY|history]  /remember NOTE  /forget confirm  /todo help  /skills [use ID|show ID|clear]  /mcp [list|add NAME COMMAND|remove NAME|test NAME]  /trust [yes|revoke]  /test  /review  /fix-tests  /fix-ci\nAgent      /setup  /connect [ID|add|status|test]  /lock  /unlock  /model [list|ID|save]  /model-routing [TIER MODEL]  /providers [health|use ID MODEL]  /image PATH  /loop 30s PROMPT  /mode PLAN|BUILD|EXPLORE|SCOUT  /plan TASK  /view-plan  /run-plan REVISION\nTerminal   /history clear  /theme  /variant  /pastes  /edit ID  /telemetry [on|off|report|recent|clear confirm]  /clear  /doctor  /help  /exit\nInterface  /start  /style [brief|balanced|detailed]  /retry  /commands  /shortcuts  /settings  /sidebar  /search  /models  /agents  /connector  /connectors\nAliases    /auth  /login  /m  /home  /title  /fork  /tasks  /dashboard  /config  /t  /keybinds  /status  /mcps  /mem  /quit";
 
 pub(super) fn canonical(cmd: &str) -> &str {
     match cmd {
@@ -626,6 +626,30 @@ impl Client<'_> {
     ) -> Result<Option<String>> {
         Ok(Some(match cmd {
             "/help" => HELP.into(),
+            "/style" => {
+                if !arg.is_empty() {
+                    ensure!(
+                        matches!(arg, "brief" | "balanced" | "detailed"),
+                        "Use /style brief, /style balanced or /style detailed."
+                    );
+                    self.store.set_preference("reply_style", &json!(arg))?;
+                }
+                let value = self.store.preference("reply_style")?;
+                format!("Answer style · {}", value.as_str().unwrap_or("brief"))
+            }
+            "/overview" => {
+                ensure!(
+                    mode != AgentMode::Scout,
+                    "Switch to Explore to inspect local project files."
+                );
+                let rules = fixo_tools::Rules::load(self.home, self.root)?;
+                let text = fixo_tools::overview(self.root, &rules, self.settings.read_limits)?;
+                if text.is_empty() {
+                    "No visible README or common project files. Open the project folder or try /index.".into()
+                } else {
+                    format!("Local overview · no model request\n{text}")
+                }
+            }
             "/providers" if arg == "health" => {
                 let reports = fixo_providers::health();
                 if reports.is_empty() {

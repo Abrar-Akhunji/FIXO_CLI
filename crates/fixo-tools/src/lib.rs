@@ -4,6 +4,8 @@ use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
 };
+mod overview;
+pub use overview::{overview, project_brief};
 mod rules;
 mod search;
 pub use rules::Rules;
@@ -32,7 +34,7 @@ static TOOLS: &[Entry] = &[
     ),
     entry!(
         "list_dir",
-        "List a workspace directory. Defaults to root.",
+        "List a workspace directory. Omit path or use . for the project root.",
         false,
     ),
     entry!(
@@ -44,7 +46,7 @@ static TOOLS: &[Entry] = &[
     entry!("extract_imports", "List import statements.", false, "path"),
     entry!(
         "search_code",
-        "Search for text or regex in non-ignored project files.",
+        "Search project text or regex. Omit path or use . for the project root.",
         false,
         "query"
     ),
@@ -126,6 +128,19 @@ fn optional(name: &str) -> &'static [(&'static str, &'static str)] {
         _ => &[],
     }
 }
+/// Some providers serialize an omitted search root as an empty string.
+/// Only optional directory scopes have a default. File paths always stay exact.
+pub fn normalize_scope(call: &mut ToolCall) {
+    let field = match call.name.as_str() {
+        "list_dir" | "search_code" => "path",
+        "glob_files" => "cwd",
+        _ => return,
+    };
+    if call.args[field].as_str() == Some("") {
+        call.args[field] = json!(".");
+    }
+}
+
 pub struct Tools {
     pub limits: fixo_core::ReadLimits,
     pub ws: Workspace,
@@ -221,6 +236,14 @@ impl Tools {
         self.execute_once(call, &[])
     }
     pub fn execute_once(&mut self, call: &ToolCall, grants: &[PathBuf]) -> Result<String> {
+        let mut scoped;
+        let call = if call.args["path"] == "" || call.args["cwd"] == "" {
+            scoped = call.clone();
+            normalize_scope(&mut scoped);
+            &scoped
+        } else {
+            call
+        };
         let e = TOOLS
             .iter()
             .find(|e| e.name == call.name)
@@ -309,6 +332,10 @@ impl Tools {
                                 text.lines().count()
                             )
                         };
+                        // Exploration cannot edit. A valid range may end beyond EOF.
+                        if self.mode == AgentMode::Explore && lo.is_some() && hi.is_none() {
+                            hi = Some(text.len());
+                        }
                         lo.with_context(|| format!("startLine outside file: {}", hint()))?
                             ..hi.with_context(|| format!("endLine outside file: {}", hint()))?
                     }
@@ -503,6 +530,27 @@ mod tests {
         tools.conversation = Some((String::new(), 1000, 1000));
         assert_eq!(tools.execute(&read("file"))?, "hello");
         assert_eq!(tools.deferred_reads, 1);
+        Ok(())
+    }
+    #[test]
+    fn only_exploration_can_clamp_reads_at_eof() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("tiny"), "one\ntwo")?;
+        let mut t = Tools::new(dir.path(), AgentMode::Explore, vec![])?;
+        assert_eq!(
+            t.execute(&call(
+                "read_file",
+                json!({"path":"tiny","startLine":2,"endLine":100})
+            ))?,
+            "two"
+        );
+        assert!(
+            t.execute(&call(
+                "read_file",
+                json!({"path":"tiny","startLine":3,"endLine":100})
+            ))
+            .is_err()
+        );
         Ok(())
     }
     #[test]
@@ -737,6 +785,30 @@ mod tests {
         let mut tools = Tools::new(root, AgentMode::Explore, vec![])?;
         tools.rules = Rules::load(root, root)?;
         let result = tools.execute(&call("list_dir", json!({})))?;
+        assert_eq!(
+            tools.execute(&call("list_dir", json!({"path":""})))?,
+            result
+        );
+        for (name, args, field) in [
+            ("search_code", json!({"query":"needle","path":""}), "path"),
+            ("glob_files", json!({"pattern":"*.rs","cwd":""}), "cwd"),
+        ] {
+            let mut explicit = args.clone();
+            explicit[field] = json!(".");
+            assert_eq!(
+                tools.execute(&call(name, args))?,
+                tools.execute(&call(name, explicit.clone()))?
+            );
+            for path in ["../", "/", ".env", " "] {
+                explicit[field] = json!(path);
+                assert!(tools.execute(&call(name, explicit.clone())).is_err());
+            }
+        }
+        assert!(
+            tools
+                .execute(&call("read_file", json!({"path":""})))
+                .is_err()
+        );
         assert_eq!(
             serde_json::from_str::<Value>(&result)?,
             json!(["lib.rs", "main.rs"])

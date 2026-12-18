@@ -374,6 +374,13 @@ fn accessible_mode_uses_plain_lines_on_a_terminal() -> Result<()> {
     let (mut master, mut child) = isolated_terminal(tmp.path(), &["--accessible"], None)?;
     let start = receive(&mut master, "/help")?;
     ensure!(!start.contains('\x1b'));
+    master.write_all(b"/start\r")?;
+    receive(&mut master, "blank cancels")?;
+    master.write_all(b"6\r")?;
+    receive(&mut master, "trade-offs")?;
+    master.write_all(b"1\r")?;
+    let style = receive(&mut master, "Answer style · brief")?;
+    ensure!(!style.contains('\x1b'));
     master.write_all(b"/connect openrouter\r")?;
     let choices = receive(&mut master, "blank cancels")?;
     ensure!(choices.contains("3. Use a key") && !choices.contains('\x1b'));
@@ -516,6 +523,102 @@ fn connector_cancel_does_not_persist_and_temporary_key_expires() -> Result<()> {
     let db = fixo_storage::Store::open(&tmp.path().join(".state"))?;
     ensure!(!db.has_protected("openrouter")?);
     ensure!(db.preference("default_provider")?["model"] == "~recursive/flint-latest:free");
+    Ok(())
+}
+
+#[test]
+fn project_question_recovers_empty_scopes_in_the_terminal() -> Result<()> {
+    use common::{message, reply, serve};
+    use serde_json::json;
+    let tmp = tempfile::tempdir()?;
+    std::fs::write(
+        tmp.path().join("README.md"),
+        "# Pantry\nA tiny grocery price app.",
+    )?;
+    std::fs::write(tmp.path().join("tiny.rs"), "fn cheapest_store() {}")?;
+    let mut search = reply(
+        "search_code",
+        json!({"path":"","literal":true,"query":"cheapest_store"}),
+    );
+    search["choices"][0]["message"]["tool_calls"][0]["id"] = json!("search2");
+    search["_required_text"] = json!("tiny.rs");
+    let mut done = message("Pantry compares grocery prices.");
+    done["_required_text"] = json!("cheapest_store");
+    done["_exclude_text"] = json!("Error: path outside");
+    let (url, server) = serve(vec![reply("list_dir", json!({"path":""})), search, done])?;
+    let (mut m, mut child) = isolated_terminal(
+        tmp.path(),
+        &["--provider", "groq", "--model", "test"],
+        Some(&url),
+    )?;
+    receive(&mut m, "Alt+Enter")?;
+    m.write_all(b"hey\r")?;
+    receive(&mut m, "choose a task")?;
+    m.write_all(b"can you explain me this project ?\r")?;
+    let out = receive(&mut m, "grocery prices")?;
+    ensure!(!out.contains("tool failed"));
+    m.write_all(b"\x11")?;
+    receive(&mut m, "\x1b[?1049l")?;
+    ensure!(child.0.wait()?.success());
+    server
+        .join()
+        .map_err(|_| anyhow::anyhow!("project fixture"))??;
+    Ok(())
+}
+
+#[test]
+fn retry_restores_failed_text_for_review_without_replaying_actions() -> Result<()> {
+    use common::{message, serve};
+    let tmp = tempfile::tempdir()?;
+    let (url, server) = serve(vec![
+        serde_json::json!({"_http":413}),
+        message("second-turn-ok"),
+    ])?;
+    let (mut m, mut child) = isolated_terminal(
+        tmp.path(),
+        &["--provider", "groq", "--model", "test"],
+        Some(&url),
+    )?;
+    receive(&mut m, "Alt+Enter")?;
+    m.write_all(b"Explain this directory\r")?;
+    receive(&mut m, "Use /retry")?;
+    m.write_all(b"/retry\r")?;
+    receive(&mut m, "Reattach")?;
+    m.write_all(b" briefly\r")?;
+    receive(&mut m, "second-turn-ok")?;
+    m.write_all(b"\x11")?;
+    receive(&mut m, "\x1b[?1049l")?;
+    ensure!(child.0.wait()?.success());
+    server
+        .join()
+        .map_err(|_| anyhow::anyhow!("retry fixture"))??;
+    Ok(())
+}
+
+#[test]
+fn guided_local_overview_and_answer_styles_work_without_provider() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    std::fs::write(
+        tmp.path().join("README.md"),
+        "# Pantry\nCompare cereal prices",
+    )?;
+    let (mut m, mut child) = isolated_terminal(tmp.path(), &[], None)?;
+    receive(&mut m, "Alt+Enter")?;
+    m.write_all(b"/start\r")?;
+    receive(&mut m, "What would you like")?;
+    m.write_all(b"\r")?;
+    receive(&mut m, "cereal prices")?;
+    m.write_all(b"/style\r")?;
+    receive(&mut m, "trade-offs")?;
+    m.write_all(b"detailed\r")?;
+    receive(&mut m, "detailed")?;
+    m.write_all(b"\x11")?;
+    receive(&mut m, "\x1b[?1049l")?;
+    ensure!(child.0.wait()?.success());
+    ensure!(
+        fixo_storage::Store::open(&tmp.path().join(".state"))?.preference("reply_style")?
+            == "detailed"
+    );
     Ok(())
 }
 
