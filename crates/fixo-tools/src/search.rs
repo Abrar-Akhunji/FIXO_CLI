@@ -37,7 +37,7 @@ pub fn find(ws: &Workspace, rules: &super::Rules, a: &Value) -> Result<String> {
         a["maxResults"].as_u64().unwrap_or(1000).clamp(1, 5000) as usize
     };
     let mut builder = ignore::WalkBuilder::new(&base);
-    if let Some(pattern) = glob.or(a["file_pattern"].as_str()) {
+    let filter = if let Some(pattern) = glob.or(a["file_pattern"].as_str()) {
         ensure!(
             !pattern.starts_with('!') && !pattern.trim().is_empty(),
             "expected a positive glob"
@@ -53,24 +53,35 @@ pub fn find(ws: &Workspace, rules: &super::Rules, a: &Value) -> Result<String> {
         {
             globs.add(&format!("!{ignore}"))?;
         }
-        builder.overrides(globs.build()?);
-    }
+        Some(globs.build()?)
+    } else {
+        None
+    };
+    let mut total = 0usize;
+    let mut truncated = false;
+    let mut bytes = 0usize;
     builder
         .require_git(false)
-        .max_filesize(Some(500_000))
+        .max_filesize(matcher.as_ref().map(|_| 500_000))
         .follow_links(false)
         .sort_by_file_path(|a, b| a.cmp(b));
     let mut hits = vec![];
     let mut remaining = 16_000_000usize;
     for (n, item) in builder.build().enumerate() {
         if n >= 25_000 {
-            hits.push("[entry limit reached]".into());
+            if glob.is_none() {
+                hits.push("[entry limit reached]".into());
+            }
+            truncated = true;
             break;
         }
         let item = item?;
         let path = item.path();
         let rel = path.strip_prefix(ws.root())?;
-        if !allowed(rel)
+        if filter
+            .as_ref()
+            .is_some_and(|f| f.matched(path, false).is_ignore())
+            || !allowed(rel)
             || rules.check("read_file", &rel.to_string_lossy()).is_err()
             || !item.file_type().is_some_and(|t| t.is_file())
         {
@@ -103,11 +114,22 @@ pub fn find(ws: &Workspace, rules: &super::Rules, a: &Value) -> Result<String> {
                 ));
             }
         } else if !rel.components().any(|p| p.as_os_str() == "dist") {
-            hits.push(rel.display().to_string())
+            total += 1;
+            let name = rel.to_string_lossy().replace('\\', "/");
+            let cost = serde_json::to_string(&name)?.len() + 1;
+            if hits.len() < limit && bytes + cost <= 55_000 {
+                hits.push(name);
+                bytes += cost;
+            } else {
+                truncated = true;
+            }
         }
-        if hits.len() >= limit {
+        if matcher.is_some() && hits.len() >= limit {
             break;
         }
+    }
+    if let Some(pattern) = glob {
+        return Ok(serde_json::json!({"pattern":pattern,"matches":hits,"total":total,"truncated":truncated}).to_string());
     }
     Ok(hits.join("\n"))
 }
@@ -115,6 +137,46 @@ pub fn find(ws: &Workspace, rules: &super::Rules, a: &Value) -> Result<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn glob_reports_limits_and_never_includes_ignored_content() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let ws = Workspace::new(root.path())?;
+        for dir in [
+            "nested",
+            "dist",
+            "node_modules",
+            ".git",
+            ".fixocli",
+            ".fixo",
+            "ignored",
+        ] {
+            let folder = root.path().join(dir);
+            fs::create_dir_all(&folder)?;
+            fs::write(folder.join("inside.ts"), "")?;
+        }
+        fs::write(root.path().join(".gitignore"), "ignored/\n")?;
+        for i in 0..50 {
+            fs::write(root.path().join(format!("a{i:02}.ts")), "")?;
+        }
+        for limit in [10, 50, 100, 99999] {
+            let raw = find(
+                &ws,
+                &Default::default(),
+                &json!({"pattern":"**/*.ts","maxResults":limit}),
+            )?;
+            let result: Value = serde_json::from_str(&raw)?;
+            assert_eq!(result["truncated"], limit < 51);
+            assert_eq!(result["total"], 51);
+            assert_eq!(
+                result["matches"].as_array().map(Vec::len),
+                Some(limit.min(51))
+            );
+            if limit > 50 {
+                assert!(raw.contains("nested/inside.ts"));
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn scoped_regex_globs_and_limits() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -135,24 +197,22 @@ mod tests {
             &json!({"query":"^café","path":"src","file_pattern":"*.rs"}),
         )?;
         assert_eq!(hits.lines().count(), 2);
-        assert_eq!(
-            find(
-                &ws,
-                &super::super::Rules::default(),
-                &json!({"pattern":"*.rs","cwd":"src","ignore":"other.rs"})
-            )?,
-            Path::new("src").join("lib.rs").display().to_string()
-        );
-        assert_eq!(
-            find(
-                &ws,
-                &super::super::Rules::default(),
-                &json!({"pattern":"**/*","maxResults":2})
-            )?
-            .lines()
-            .count(),
-            2
-        );
+        let rules = super::super::Rules::default();
+        let one: Value = serde_json::from_str(&find(
+            &ws,
+            &rules,
+            &json!({"pattern":"*.rs","cwd":"src","ignore":"other.rs"}),
+        )?)?;
+        assert_eq!(one["matches"], json!(["src/lib.rs"]));
+        assert_eq!(one["truncated"], false);
+        let two: Value = serde_json::from_str(&find(
+            &ws,
+            &rules,
+            &json!({"pattern":"**/*","maxResults":2}),
+        )?)?;
+        assert_eq!(two["matches"].as_array().map(Vec::len), Some(2));
+        assert_eq!(two["total"], 4);
+        assert_eq!(two["truncated"], true);
         assert!(
             find(
                 &ws,

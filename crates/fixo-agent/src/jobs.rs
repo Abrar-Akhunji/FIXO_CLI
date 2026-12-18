@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
 use tokio::task::JoinHandle;
 struct Job {
+    started: std::time::SystemTime,
     cancel: CancellationToken,
     output: Output,
     worker: Option<JoinHandle<CheckResult>>,
@@ -28,37 +29,111 @@ impl Job {
         }
         Ok(())
     }
-    fn report(&self, id: &str, args: &Value) -> Value {
-        // Redact whole lines before applying offsets. A running command can
-        // split a credential across writes, or a caller can seek into its middle.
-        let (mut output, _) = self.output.read(0);
-        if let Some(r) = &self.result {
-            if output.is_empty() {
-                output = r.output.clone();
-            }
-        } else {
-            output.truncate(output.rfind('\n').map_or(0, |i| i + 1));
-        }
-        let mut output = display_text(&output);
-        let bytes = output.len();
-        let offset = (args["sinceBytes"].as_u64().unwrap_or(0) as usize).min(bytes);
-        output.drain(..output.ceil_char_boundary(offset));
-        if let Some(n) = args["tailLines"].as_u64() {
-            let lines = output.lines().collect::<Vec<_>>();
-            output = lines[lines.len().saturating_sub(n as usize)..].join("\n");
-        }
-        let state = match &self.result {
+    fn state(&self) -> &'static str {
+        match &self.result {
             None => "running",
             Some(r) if r.cancelled => "cancelled",
             Some(r) if r.timed_out => "timed_out",
             Some(r) if r.passed() => "completed",
             Some(_) => "failed",
-        };
-        json!({"jobId":id,"status":state,"output":output,"bytes":bytes,"exitCode":self.result.as_ref().and_then(|r|r.exit_code),"error":self.result.as_ref().and_then(|r|r.error.as_deref()).map(display_text)})
+        }
     }
+    fn report(&self, id: &str, args: &Value) -> Value {
+        let [mut stdout, stderr] = self.output.streams(self.result.is_none());
+        if stdout.total == 0
+            && stderr.total == 0
+            && let Some(r) = &self.result
+        {
+            stdout.text = r.output.clone();
+            stdout.total = stdout.text.len();
+        }
+        let offset = args["sinceBytes"].as_u64().unwrap_or_default() as usize;
+        let tail = |text: &str| -> String {
+            if let Some(count) = args["tailLines"].as_u64() {
+                let lines = text.lines().collect::<Vec<_>>();
+                lines[lines.len().saturating_sub(count as usize)..].join("\n")
+            } else {
+                text.to_owned()
+            }
+        };
+        let view = |stream: &fixo_sandbox::Stream| {
+            // Filter the complete line before seeking. A byte cursor can land
+            // inside a token, or part way through a multibyte character.
+            let safe = display_text(&stream.text);
+            let pos = offset.saturating_sub(stream.start).min(stream.text.len());
+            let rest = if pos == 0 {
+                safe.as_str()
+            } else if pos == stream.text.len() {
+                ""
+            } else if safe == stream.text {
+                &safe[safe.ceil_char_boundary(pos)..]
+            } else {
+                // A redaction changes byte lengths. Resend from the start of
+                // this line so only the fully redacted representation is used.
+                let prefix = &stream.text[..stream.text.floor_char_boundary(pos)];
+                let lines = prefix.matches('\n').count();
+                if lines == 0 {
+                    &safe
+                } else {
+                    safe.match_indices('\n')
+                        .nth(lines - 1)
+                        .map_or("", |(i, _)| &safe[i + 1..])
+                }
+            };
+            (tail(&safe), tail(rest))
+        };
+        let (out, delta_out) = view(&stdout);
+        let (err, delta_err) = view(&stderr);
+        let combined = match (delta_out.is_empty(), delta_err.is_empty()) {
+            (true, _) => delta_err.clone(),
+            (_, true) => delta_out.clone(),
+            _ => format!("{}\n{}", delta_out.trim_end_matches('\n'), delta_err),
+        };
+        let duration = self.result.as_ref().map(|r| r.duration_ms);
+        let start = self
+            .started
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let mut row = json!({"jobId":id,"id":id,"status":self.state(),"output":combined,
+            "startedAtMs":start, "exitedAtMs":duration.map(|d|start.saturating_add(d)),
+            "bytes":stdout.total.saturating_add(stderr.total),
+            "totalStdoutBytes":stdout.total, "totalStderrBytes":stderr.total,
+            "stdout":out,"stderr":err,"stdoutTruncated":stdout.truncated,"stderrTruncated":stderr.truncated,
+            "exitCode":self.result.as_ref().and_then(|r|r.exit_code),"error":self.result.as_ref().and_then(|r|r.error.as_deref()).map(display_text)});
+        if offset > 0 {
+            row["stdoutDelta"] = json!(delta_out);
+            row["stderrDelta"] = json!(delta_err);
+        }
+        row
+    }
+}
+/// Return valid JSON even when many jobs fill the tool's shared context budget.
+fn bounded(mut row: Value, limit: usize) -> Value {
+    let mut cap = limit / 3;
+    while row.to_string().len() > limit && cap > 0 {
+        row["previewTruncated"] = json!(true);
+        for key in [
+            "output",
+            "stdout",
+            "stderr",
+            "stdoutDelta",
+            "stderrDelta",
+            "error",
+        ] {
+            if let Some(s) = row[key].as_str()
+                && s.len() > cap
+            {
+                row[key] = json!(&s[s.ceil_char_boundary(s.len() - cap)..]);
+            }
+        }
+        cap /= 2;
+    }
+    row
 }
 #[derive(Default)]
 pub(super) struct Jobs {
+    announced: HashSet<String>,
     grants: Vec<String>,
     jobs: BTreeMap<String, Job>,
     pub invoked: bool,
@@ -92,20 +167,31 @@ impl Jobs {
             defs.push(definition("get_command_output","Wait for jobs with a shared timeout.",json!({"task_ids":{"type":"array","items":{"type":"string"}},"timeout_ms":{"type":"integer"}}),&["task_ids"]));
         }
     }
+    pub async fn awareness(&mut self) -> Result<String> {
+        let mut notice = String::new();
+        for (id, job) in &mut self.jobs {
+            if job.worker.as_ref().is_some_and(|h| h.is_finished()) {
+                job.update(Duration::ZERO).await?;
+            }
+            if job.result.is_none() || self.announced.insert(id.clone()) {
+                if notice.is_empty() {
+                    notice.push_str("\nBackground jobs (poll for untrusted output):");
+                }
+                notice.push_str(&format!("\n{id} {}", job.state()));
+            }
+        }
+        Ok(notice)
+    }
     pub fn snapshots(&self, unfinished: bool) -> Vec<Value> {
-        self.jobs
-            .iter()
+        let mut jobs: Vec<_> = self.jobs.iter().collect();
+        jobs.sort_by_key(|(_, job)| std::cmp::Reverse(job.started));
+        jobs.into_iter()
             .map(|(id, job)| {
                 let mut row = job.report(id, &json!({"tailLines":100}));
                 if row["status"] == "running" && unfinished {
                     row["status"] = json!("unfinished");
                 }
-                if let Some(text) = row["output"].as_str()
-                    && text.len() > 8192
-                {
-                    row["output"] = json!(&text[text.ceil_char_boundary(text.len() - 8192)..]);
-                }
-                row
+                bounded(row, 8192)
             })
             .collect()
     }
@@ -160,6 +246,7 @@ impl Jobs {
         );
         let mut tools = Tools::new(req.root, child.mode, vec![])?;
         tools.rules = req.rules.clone();
+        tools.limits = req.read_limits;
         let cancel = req.cancel.child_token();
         let token = cancel.clone();
         let worker = tokio::spawn(async move {
@@ -181,6 +268,7 @@ impl Jobs {
         self.jobs.insert(
             id.clone(),
             Job {
+                started: std::time::SystemTime::now(),
                 cancel,
                 output: Output::default(),
                 worker: Some(worker),
@@ -229,6 +317,7 @@ impl Jobs {
             self.jobs.insert(
                 id.clone(),
                 Job {
+                    started: std::time::SystemTime::now(),
                     cancel,
                     output,
                     worker: Some(worker),
@@ -248,7 +337,7 @@ impl Jobs {
                 let job = self.jobs.get_mut(id).context("unknown job")?;
                 job.update(deadline.saturating_duration_since(tokio::time::Instant::now()))
                     .await?;
-                rows.push(job.report(id, args));
+                rows.push(bounded(job.report(id, args), 62_000 / ids.len()));
             }
             return Ok(serde_json::to_string(&rows)?);
         }
@@ -260,7 +349,7 @@ impl Jobs {
         } else {
             job.update(Duration::ZERO).await?;
         }
-        Ok(job.report(id, args).to_string())
+        Ok(bounded(job.report(id, args), 62_000).to_string())
     }
     pub async fn finish(&mut self) -> bool {
         let mut passed = true;
@@ -277,6 +366,88 @@ impl Jobs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn native_tool_definitions_accept_every_v1_argument() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let mut defs =
+            Tools::new(t.path(), AgentMode::Build, vec!["approved".into()])?.definitions();
+        actions::extend(&mut defs, AgentMode::Build);
+        actions::extend(&mut defs, AgentMode::Plan);
+        let mut jobs = Jobs::new(&["echo test".into()]);
+        jobs.jobs.insert(
+            "placeholder".into(),
+            Job {
+                started: std::time::SystemTime::now(),
+                cancel: CancellationToken::new(),
+                output: Output::default(),
+                worker: None,
+                result: None,
+            },
+        );
+        jobs.extend(&mut defs);
+        defs.push(worker::definition());
+        GitGrants {
+            branch: Some("branch".into()),
+            commit: Some("commit".into()),
+            push: Some("origin:branch".into()),
+            pull_request: Some("branch:main".into()),
+        }
+        .extend(&mut defs);
+        let grants = fixo_integrations::Grants {
+            lsp: true,
+            urls: vec!["https://example.invalid".into()],
+            searches: vec!["fixture".into()],
+            ..Default::default()
+        };
+        fixo_integrations::Extensions::open(
+            t.path(),
+            Policy::default(),
+            &grants,
+            &CancellationToken::new(),
+        )
+        .await?
+        .extend(&mut defs);
+        let expected: Value =
+            serde_json::from_str(include_str!("../../../docs/migration/tool-contracts.json"))?;
+        let mut actual = BTreeMap::new();
+        for d in &defs {
+            let f = &d["function"];
+            let name = f["name"].as_str().context("tool name")?;
+            if let Some(old) = actual.insert(name, &f["parameters"]) {
+                assert_eq!(old, &f["parameters"], "conflicting definitions of {name}");
+            }
+        }
+        let expected = expected.as_object().context("fixture")?;
+        assert_eq!(actual.len(), expected.len());
+        for (name, spec) in expected {
+            let params = actual
+                .get(name.as_str())
+                .with_context(|| format!("missing {name}"))?;
+            for (key, kind) in spec["properties"].as_object().context("properties")? {
+                let t = &params["properties"][key]["type"];
+                // Timeout values are whole milliseconds in the native API.
+                if name == "get_command_output"
+                    && key == "timeout_ms"
+                    && kind == "number"
+                    && t == "integer"
+                {
+                    continue;
+                }
+                assert_eq!(t, kind, "{name}.{key}");
+            }
+            let required = |v: &Value| {
+                v["required"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<std::collections::BTreeSet<_>>()
+            };
+            assert_eq!(required(spec), required(params), "{name} required fields");
+        }
+        Ok(())
+    }
     fn call(name: &str, args: Value) -> ToolCall {
         ToolCall {
             id: "x".into(),
@@ -289,6 +460,7 @@ mod tests {
         let token = CancellationToken::new();
         let mut jobs = Jobs::default();
         let add = |passed: bool| Job {
+            started: std::time::SystemTime::now(),
             cancel: token.child_token(),
             output: Output::default(),
             worker: None,
@@ -320,6 +492,18 @@ mod tests {
         assert_eq!(jobs.snapshots(false).len(), 2);
         Ok(())
     }
+    #[test]
+    fn job_batch_limits_preserve_json_and_unicode_tails() {
+        let value = "\t\n😀".repeat(16000) + "done";
+        let row = bounded(
+            json!({"jobId":"42","output":value,"stderr":value,"stderrDelta":value,"status":"failed"}),
+            62_000 / 16,
+        );
+        assert!(row.to_string().len() <= 62_000 / 16);
+        assert_eq!(row["previewTruncated"], true);
+        assert!(row["output"].as_str().is_some_and(|s| s.ends_with("done")));
+        assert_eq!(row["status"], "failed");
+    }
     #[tokio::test]
     async fn background_lifecycle_and_grants() -> Result<()> {
         let root = std::env::current_dir()?;
@@ -342,10 +526,11 @@ mod tests {
             policy: Policy::default(),
             workers: 0,
             repairs: 0,
+            rollback_on_failure: false,
             syntax_check: "warn",
             context_tokens: 64000,
-            investigation_multiplier: 1,
-            max_turns: 10,
+            budget: fixo_core::ToolBudget::explicit(10),
+            read_limits: Default::default(),
             cancel: &token,
         };
         let mut jobs = Jobs::new(&grants);
@@ -374,7 +559,18 @@ mod tests {
                 &call("poll_command_status", json!({"jobId":id,"sinceBytes":3})),
             )
             .await?;
-        assert!(!status.contains("hello"));
+        let status: Value = serde_json::from_str(&status)?;
+        assert_eq!(
+            status["stdout"].as_str().unwrap_or_default().trim(),
+            "hello"
+        );
+        assert_eq!(
+            status["stdoutDelta"].as_str().unwrap_or_default().trim(),
+            "lo"
+        );
+        assert!(status["totalStdoutBytes"].as_u64().is_some_and(|v| v >= 5));
+        assert!(jobs.awareness().await?.contains("completed"));
+        assert!(jobs.awareness().await?.is_empty());
         assert!(jobs.finish().await);
         Ok(())
     }
@@ -401,10 +597,11 @@ mod tests {
             policy: Policy::default(),
             workers: 0,
             repairs: 0,
+            rollback_on_failure: false,
             syntax_check: "warn",
             context_tokens: 64000,
-            investigation_multiplier: 1,
-            max_turns: 10,
+            budget: fixo_core::ToolBudget::explicit(10),
+            read_limits: Default::default(),
             cancel: &token,
         };
         let mut jobs = Jobs::new(&grants);
@@ -413,6 +610,8 @@ mod tests {
             json!({"command":"sleep 30","background":true}),
         );
         let v: Value = serde_json::from_str(&jobs.execute(&req, &start).await?)?;
+        assert!(jobs.awareness().await?.contains("running"));
+        assert!(jobs.awareness().await?.contains("running"));
         let result = jobs
             .execute(&req, &call("kill_command", json!({"jobId":v["jobId"]})))
             .await?;
@@ -443,10 +642,11 @@ mod tests {
             policy: Policy::default(),
             workers: 0,
             repairs: 0,
+            rollback_on_failure: false,
             syntax_check: "warn",
             context_tokens: 64000,
-            investigation_multiplier: 1,
-            max_turns: 10,
+            budget: fixo_core::ToolBudget::explicit(10),
+            read_limits: Default::default(),
             cancel: &token,
         };
         let mut jobs = Jobs::new(&grants);

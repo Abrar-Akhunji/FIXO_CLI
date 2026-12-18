@@ -125,6 +125,7 @@ fn optional(name: &str) -> &'static [(&'static str, &'static str)] {
     }
 }
 pub struct Tools {
+    pub limits: fixo_core::ReadLimits,
     pub ws: Workspace,
     pub conversation: Option<(String, usize, usize)>,
     pub rules: Rules,
@@ -144,6 +145,7 @@ impl Tools {
         let mut ws = Workspace::new(root)?;
         ws.write_check = Some(fixo_context::check_syntax);
         Ok(Self {
+            limits: Default::default(),
             conversation: None,
             rules: Rules::default(),
             ws,
@@ -274,16 +276,19 @@ impl Tools {
         match e.name {
             "read_file" => {
                 let text = self.ws.inspect(path)?;
-                if (text.len() > 15 * 1024 || text.lines().count() > 350)
+                if (text.len() > self.limits.large_file_gate_bytes
+                    || text.lines().count() > self.limits.large_file_gate_lines)
                     && self.maps.get(path) != Some(&fixo_workspace::digest(text.as_bytes()))
                 {
                     return Ok("[Context-Budget Guard] Call extract_symbols or extract_imports before reading this large file.".into());
                 }
-                if let Some((model, current, limit)) = &self.conversation
-                    && text.len() + current > *limit
-                    && fixo_context::tokens::count(model, &text) + current > *limit
-                {
-                    return Ok("[Context-Budget Guard] This file exceeds the remaining context. Use extract_symbols, extract_imports or search_code.".into());
+                if let Some((model, current, limit)) = &self.conversation {
+                    let cap = (*limit as f64 * self.limits.predictive_budget_pct) as usize;
+                    if text.len() + current > cap
+                        && fixo_context::tokens::count(model, &text) + current > cap
+                    {
+                        return Ok("[Context-Budget Guard] This file exceeds the remaining context. Use extract_symbols, extract_imports or search_code.".into());
+                    }
                 }
                 let text = self.ws.read(path)?;
                 self.inspected.insert(path.into());

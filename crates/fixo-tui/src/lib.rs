@@ -1,5 +1,7 @@
 //! Terminal ownership lives here. The agent sends events and never writes stdout.
 mod activity;
+pub use activity::activity_channel;
+mod completion;
 mod dialog;
 mod markdown;
 use anyhow::Result;
@@ -169,11 +171,7 @@ impl Screen {
             .join("\n")
     }
     fn paste(&mut self, text: &str) {
-        let clean = text
-            .chars()
-            .filter(|ch| !ch.is_control() || *ch == '\n')
-            .take(100_000)
-            .collect::<String>();
+        let clean = completion::paste_text(text);
         if self.pastes.len() < 32 {
             self.pastes.push(clean.clone());
         }
@@ -279,7 +277,42 @@ impl Screen {
         })?;
         Ok(())
     }
-    pub fn read(&mut self, title: &str, deadline: Option<std::time::Instant>) -> Result<Input> {
+    /// Read a credential without ever putting it in the editor, the log, or
+    /// command history. Bracketed paste cannot inject an Enter key.
+    pub fn secret(&mut self, provider: &str, value: &mut String) -> Result<()> {
+        anyhow::ensure!(self.terminal.is_some(), "secret input requires a terminal");
+        self.draw(
+            &format!("Save a key for {provider}"),
+            "Input hidden    Enter save    Esc cancel",
+            "",
+        )?;
+        loop {
+            match event::read()? {
+                event::Event::Key(k) if k.kind != KeyEventKind::Release => match k.code {
+                    KeyCode::Esc => anyhow::bail!("login cancelled"),
+                    KeyCode::Char('c' | 'd') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                        anyhow::bail!("login cancelled")
+                    }
+                    KeyCode::Enter => return Ok(()),
+                    KeyCode::Backspace => {
+                        value.pop();
+                    }
+                    KeyCode::Char(c) if !c.is_control() => value.push(c),
+                    _ => {}
+                },
+                event::Event::Paste(paste) => value.push_str(paste.trim_end_matches(['\n', '\r'])),
+                _ => {}
+            }
+            anyhow::ensure!(value.len() <= 8192, "credential too long");
+        }
+    }
+    pub fn read(
+        &mut self,
+        title: &str,
+        deadline: Option<std::time::Instant>,
+        help: &str,
+        paths: impl Fn(&str) -> Vec<String>,
+    ) -> Result<Input> {
         if let Some(lines) = &self.lines {
             print!("› ");
             io::stdout().flush()?;
@@ -298,11 +331,7 @@ impl Screen {
             return Ok(Input::Line(line));
         }
         loop {
-            self.draw(
-                title,
-                "/help    Alt+Enter newline    ↑ history    Ctrl+C quit",
-                "",
-            )?;
+            self.draw(title, &self.suggest(help), "")?;
             if let Some(end) = deadline
                 && !event::poll(end.saturating_duration_since(std::time::Instant::now()))?
             {
@@ -316,6 +345,10 @@ impl Screen {
                         KeyCode::Char('c' | 'd') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                             return Ok(Input::Closed);
                         }
+                        KeyCode::Char('r') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                            self.recall()?
+                        }
+                        KeyCode::Tab => self.complete(help, &paths)?,
                         KeyCode::Left => self.input.left(),
                         KeyCode::Right => self.input.right(),
                         KeyCode::Home => self.input.at = 0,
@@ -331,12 +364,8 @@ impl Screen {
                         }
                         KeyCode::Enter => {
                             let s = std::mem::take(&mut self.input).value;
-                            if self.history.len() >= 500 {
-                                self.history.remove(0);
-                            }
-                            self.history.push(s.clone());
-                            self.at = self.history.len();
-                            self.push(&format!("› {s}"));
+                            self.remember(&s);
+                            self.push(&fixo_telemetry::display_text(&format!("› {s}")));
                             return Ok(Input::Line(s));
                         }
                         KeyCode::Esc => self.input = Editor::default(),

@@ -1,13 +1,51 @@
 //! Local commands never send their arguments or session data to a provider.
 use super::*;
 use fixo_core::Message;
-pub const HELP: &str = "Sessions   /new  /sessions  /resume [ID]  /continue  /rename NAME  /snapshot [NAME]  /rewind TURN  /log  /stats  /runs  /jobs [ID]  /show-run [ID]  /usage  /compact  /context  /context-window\nWorkspace  /diff [ID]  /undo [ID]  /view PATH  /index  /map [QUERY]  /find QUERY  /explain QUERY  /select PATH  /unselect  /memory  /remember NOTE  /forget confirm  /todo help  /skills [use ID|show ID|clear]  /mcp list  /trust  /test  /review  /fix-tests  /fix-ci\nAgent      /model NAME  /model-routing [TIER MODEL]  /providers  /image PATH  /loop 30s PROMPT  /mode PLAN|BUILD|EXPLORE  /plan TASK  /view-plan  /run-plan REVISION\nTerminal   /theme  /variant  /pastes  /edit ID  /telemetry [on|off]  /clear  /doctor  /help  /exit";
+pub const HELP: &str = "Sessions   /new  /sessions  /resume [ID]  /continue  /rename NAME  /snapshot [NAME]  /rewind TURN  /log  /stats  /runs  /jobs [ID]  /show-run [ID]  /usage  /compact  /context  /context-window\nWorkspace  /diff [ID]  /undo [ID]  /view PATH  /index  /map [QUERY]  /find QUERY  /explain QUERY  /select PATH  /unselect  /memory  /remember NOTE  /forget confirm  /todo help  /skills [use ID|show ID|clear]  /mcp list  /trust  /test  /review  /fix-tests  /fix-ci\nAgent      /model NAME  /model-routing [TIER MODEL]  /providers [use ID MODEL]  /image PATH  /loop 30s PROMPT  /mode PLAN|BUILD|EXPLORE|SCOUT  /plan TASK  /view-plan  /run-plan REVISION\nTerminal   /history clear  /theme  /variant  /pastes  /edit ID  /telemetry [on|off]  /clear  /doctor  /help  /exit";
 impl Client<'_> {
-    pub(super) fn routing(&self, arg: &str) -> Result<String> {
-        let mut map = self.store.preference("routing")?;
-        if map.is_null() {
-            map = json!({});
+    pub(super) fn complete_paths(&self, prefix: &str) -> Vec<String> {
+        let directory = prefix.rsplit_once('/').map_or(".", |(folder, _)| folder);
+        let Ok(ws) = fixo_workspace::Workspace::new(self.root) else {
+            return vec![];
+        };
+        let Ok(rules) = fixo_tools::Rules::load(self.home, self.root) else {
+            return vec![];
+        };
+        if rules.check("list_dir", directory).is_err() {
+            return vec![];
         }
+        let Ok(files) = ws.list(Path::new(directory)) else {
+            return vec![];
+        };
+        files
+            .into_iter()
+            .filter_map(|p| {
+                let name = p.to_str()?.replace('\\', "/");
+                if !name.starts_with(prefix)
+                    || name.contains(char::is_whitespace)
+                    || rules.check("read_file", &name).is_err()
+                {
+                    return None;
+                }
+                Some(if ws.resolve(&p).ok()?.is_dir() {
+                    format!("{name}/")
+                } else {
+                    name
+                })
+            })
+            .take(150)
+            .collect()
+    }
+    pub(super) fn routes(&self) -> Result<Value> {
+        let v = self.store.preference("routing")?;
+        Ok(if v.is_null() {
+            json!(self.settings.model_routing)
+        } else {
+            v
+        })
+    }
+    pub(super) fn routing(&self, arg: &str) -> Result<String> {
+        let mut map = self.routes()?;
         let tiers = ["fast", "default", "heavy"];
         if !arg.is_empty() {
             let (op, value) = arg.split_once(' ').unwrap_or((arg, ""));

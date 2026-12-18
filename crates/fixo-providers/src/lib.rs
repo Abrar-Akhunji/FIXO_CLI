@@ -48,7 +48,7 @@ pub const REGISTRY: &[(&str, &str)] = &[
     ("github", "https://models.github.ai/inference"),
     ("xai", "https://api.x.ai/v1"),
     ("zen", "https://opencode.ai/zen/v1"),
-    ("proxy", "https://freellm-for-fixo.vercel.app/v1"),
+    ("proxy", fixo_core::PROXY_URL),
 ];
 pub fn validate_endpoint(base: &str) -> Result<bool> {
     let parsed = reqwest::Url::parse(base)?;
@@ -88,6 +88,7 @@ struct Fallback {
 }
 #[derive(Clone)]
 pub struct Provider {
+    resume_attempts: u8,
     fallback: Option<Fallback>,
     models_url: String,
     images: Vec<Attachment>,
@@ -126,6 +127,7 @@ impl Provider {
             "chat/completions"
         };
         Ok(Self {
+            resume_attempts: 0,
             fallback: None,
             models_url: format!("{}/models", base.trim_end_matches('/')),
             images: vec![],
@@ -135,6 +137,13 @@ impl Provider {
             model: model.into(),
             key,
         })
+    }
+    pub fn with_resume(mut self, attempts: u8) -> Self {
+        self.resume_attempts = attempts.min(3);
+        if let Some(other) = &mut self.fallback {
+            other.client.resume_attempts = self.resume_attempts;
+        }
+        self
     }
     pub fn image_count(&self) -> usize {
         self.images.len()
@@ -152,6 +161,7 @@ impl Provider {
             "choose a distinct fallback model or endpoint"
         );
         ensure!(client.fallback.is_none(), "only one fallback is supported");
+        client.resume_attempts = self.resume_attempts;
         client.images = self.images.clone();
         self.fallback = Some(Fallback {
             name: name.to_owned(),
@@ -261,10 +271,82 @@ impl Provider {
             .single(system, messages, tools, cancel, emit)
             .await?;
         reply.usage.retries += u64::from(retries);
-        reply.usage.fallback_requests = 1;
+        reply.usage.fallback_requests = reply.usage.requests;
         Ok(reply)
     }
+    /// Recover only a text-only interruption at a complete event boundary.
+    /// Never cross providers or offer tools on a continuation.
     async fn single(
+        &self,
+        system: &str,
+        messages: &[Message],
+        tools: &[Value],
+        cancel: &CancellationToken,
+        emit: &Publish<'_>,
+    ) -> Result<Reply> {
+        let mut prefix = String::new();
+        let mut used = Usage::default();
+        let mut response = self.exchange(system, messages, tools, cancel, emit).await;
+        for attempt in 0..=self.resume_attempts {
+            match response {
+                Ok(mut r) => {
+                    if attempt > 0 {
+                        ensure!(
+                            r.calls.is_empty(),
+                            "unexpected tool call on text continuation"
+                        );
+                        if !r.text.starts_with(&prefix) {
+                            r.text.insert_str(0, &prefix);
+                        }
+                        r.usage.add(used);
+                    }
+                    return Ok(r);
+                }
+                Err(error) => {
+                    let Some(cut) = error.downcast_ref::<TextCut>() else {
+                        if attempt == 0 {
+                            return Err(error);
+                        }
+                        bail!("text continuation failed: {error}")
+                    };
+                    if self.resume_attempts == 0 {
+                        bail!("interrupted stream")
+                    }
+                    ensure!(
+                        attempt < self.resume_attempts,
+                        "text continuation attempts exhausted"
+                    );
+                    ensure!(!cancel.is_cancelled(), "cancelled");
+                    if cut.text.starts_with(&prefix) {
+                        prefix.clone_from(&cut.text);
+                    } else {
+                        prefix.push_str(&cut.text);
+                    }
+                    ensure!(
+                        prefix.len() <= 64_000,
+                        "interrupted response exceeds continuation limit"
+                    );
+                    used.add(cut.usage);
+                    used.retries += 1;
+                    let mut next = messages.to_vec();
+                    next.push(Message::Assistant {
+                        reply: Reply {
+                            text: prefix.clone(),
+                            ..Default::default()
+                        },
+                    });
+                    next.push(Message::User{text:"Your text was interrupted. Continue from the exact end of the previous message. Do not repeat it or call tools.".into()});
+                    emit(Event::Retry {
+                        attempt: attempt + 1,
+                        delay_ms: 0,
+                    });
+                    response = self.exchange(system, &next, &[], cancel, emit).await;
+                }
+            }
+        }
+        bail!("text continuation attempts exhausted")
+    }
+    async fn exchange(
         &self,
         system: &str,
         messages: &[Message],
@@ -357,7 +439,18 @@ impl Provider {
             let mut total = 0;
             let mut state = StreamState::default();
             while let Some(chunk) = stream.next().await {
-                let chunk = chunk?;
+                let chunk = match chunk {
+                    Err(_)
+                        if sse
+                            && !state.finished
+                            && !state.text.is_empty()
+                            && state.parts.is_empty()
+                            && buf.iter().all(u8::is_ascii_whitespace) =>
+                    {
+                        break;
+                    }
+                    other => other?,
+                };
                 total += chunk.len();
                 ensure!(total <= 8 * 1024 * 1024, "response over 8 MiB");
                 buf.extend_from_slice(&chunk);
@@ -377,6 +470,15 @@ impl Provider {
             } else {
                 if !buf.is_empty() {
                     state.line(std::str::from_utf8(&buf)?, emit)?
+                }
+                if !state.finished && state.parts.is_empty() && !state.text.is_empty() {
+                    state.usage.requests = 1;
+                    state.usage.retries = retries.into();
+                    return Err(TextCut {
+                        text: state.text,
+                        usage: state.usage,
+                    }
+                    .into());
                 }
                 state.complete()?
             };
@@ -526,6 +628,21 @@ fn parse_json(data: &Value, anthropic: bool) -> Result<Reply> {
     );
     Ok(r)
 }
+struct TextCut {
+    text: String,
+    usage: Usage,
+}
+impl std::fmt::Display for TextCut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("interrupted stream")
+    }
+}
+impl std::fmt::Debug for TextCut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+impl std::error::Error for TextCut {}
 #[derive(Default)]
 struct StreamState {
     usage: Usage,

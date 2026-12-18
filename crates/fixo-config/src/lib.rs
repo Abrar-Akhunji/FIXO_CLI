@@ -32,10 +32,17 @@ pub struct Settings {
     pub model: Option<String>,
     pub provider: Option<String>,
     pub endpoint: Option<String>,
+    #[serde(skip)]
+    pub legacy_custom_proxy: bool,
     pub profile: Profile,
     pub os_sandbox: bool,
     pub max_turns: Option<u32>,
     pub checks: Vec<String>,
+    pub syntax_check: Option<String>,
+    pub stream_resume_attempts: u8,
+    pub tool_calls: fixo_core::ToolBudget,
+    pub read_limits: fixo_core::ReadLimits,
+    pub model_routing: std::collections::BTreeMap<String, String>,
 }
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -46,6 +53,14 @@ struct Project {
 
 impl Settings {
     pub fn load(home: &Path, cwd: &Path, trust: bool) -> Result<Self> {
+        Self::load_with_selection(home, cwd, trust, None)
+    }
+    pub fn load_with_selection(
+        home: &Path,
+        cwd: &Path,
+        trust: bool,
+        preferred: Option<(&str, &str)>,
+    ) -> Result<Self> {
         let dir = home.join("v2");
         let path = dir.join("settings.json");
         let mut config: Self = if path.try_exists()? {
@@ -53,25 +68,48 @@ impl Settings {
         } else {
             Self::default()
         };
-        if !path.exists() {
-            let old = home.join("config.json");
-            if old.try_exists()? {
-                ensure!(
-                    old.symlink_metadata()?.is_file() && old.metadata()?.len() <= 1024 * 1024,
-                    "invalid v1 config"
-                );
-                let cfg: serde_json::Value =
-                    serde_json::from_slice(&fs::read(old)?).context("invalid v1 config")?;
+        let old = home.join("config.json");
+        if old.try_exists()? {
+            ensure!(
+                old.symlink_metadata()?.is_file() && old.metadata()?.len() <= 1024 * 1024,
+                "invalid v1 config"
+            );
+            let cfg: serde_json::Value =
+                serde_json::from_slice(&fs::read(old)?).context("invalid v1 config")?;
+            let safety = &cfg["preferences"]["safety"];
+            let legacy_mode = safety["sandboxMode"].as_str();
+            let legacy_profile = match legacy_mode {
+                Some(mode @ ("strict" | "devbox" | "read-only")) => Some(mode),
+                Some("guard" | "os-sandbox") | None => safety["sandboxProfile"].as_str(),
+                _ => anyhow::bail!("unknown v1 sandbox mode"),
+            };
+            if matches!(
+                legacy_mode,
+                Some("os-sandbox" | "strict" | "read-only" | "devbox")
+            ) {
+                config.os_sandbox = true;
+                config.profile = match legacy_profile {
+                    Some("strict") => Profile::Strict,
+                    Some("read-only") if config.profile != Profile::Strict => Profile::ReadOnly,
+                    Some("read-only" | "devbox") | None => config.profile,
+                    _ => anyhow::bail!("unknown v1 sandbox profile"),
+                };
+            }
+            if !path.exists() {
                 let proxy = cfg["provider_mode"] == "proxy"
                     || (cfg.get("provider_mode").is_none()
                         && cfg["freellmapi_api_key"].is_string());
                 let last = &cfg["lastSession"];
                 config.provider = if proxy {
+                    config.legacy_custom_proxy = !fixo_core::uses_default_proxy(&cfg);
                     Some("proxy".into())
                 } else {
                     last["provider"]
                         .as_str()
-                        .or(cfg["directProvider"]["name"].as_str())
+                        .filter(|s| *s != "proxy" && !s.is_empty())
+                        .or(cfg["directProvider"]["name"]
+                            .as_str()
+                            .filter(|s| *s != "proxy" && !s.is_empty()))
                         .map(str::to_owned)
                 };
                 config.model = last["model"]
@@ -79,14 +117,48 @@ impl Settings {
                     .or(cfg["defaultModel"].as_str())
                     .or(cfg["directProvider"]["defaultModel"].as_str())
                     .map(str::to_owned);
-                let safety = &cfg["preferences"]["safety"];
-                config.os_sandbox = safety["sandboxMode"] == "os-sandbox";
-                config.profile = match safety["sandboxProfile"].as_str() {
-                    Some("strict") => Profile::Strict,
-                    Some("read-only") => Profile::ReadOnly,
-                    _ => Profile::Devbox,
-                };
+                let resilience = &cfg["preferences"]["resilience"];
+                if resilience["streamResume"] == "auto" {
+                    config.stream_resume_attempts =
+                        resilience["maxResumeAttempts"].as_u64().unwrap_or(3).min(3) as u8;
+                }
+                if !safety.is_null() {
+                    config.read_limits =
+                        serde_json::from_value(safety.clone()).context("invalid v1 read limits")?;
+                    if let Some(calls) = safety.get("toolCalls").filter(|v| !v.is_null()) {
+                        config.tool_calls = serde_json::from_value(calls.clone())
+                            .context("invalid v1 tool limits")?;
+                    }
+                    config.syntax_check = match safety["lspPreSave"].as_str() {
+                        Some(s @ ("off" | "warn" | "block" | "sandbox-mock")) => Some(s.to_owned()),
+                        _ => None,
+                    };
+                }
+                if let Some(routes) = cfg["preferences"]
+                    .get("modelRouting")
+                    .and_then(|v| v.as_object())
+                {
+                    for tier in ["fast", "default", "heavy"] {
+                        if let Some(name) = routes
+                            .get(tier)
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            config.model_routing.insert(tier.into(), name.to_owned());
+                        }
+                    }
+                }
             }
+        }
+        if let Some((name, model)) = preferred
+            && (!path.exists()
+                || (config.provider.is_none()
+                    && config.model.is_none()
+                    && config.endpoint.is_none()))
+        {
+            config.legacy_custom_proxy = false;
+            config.provider = Some(name.to_owned());
+            config.model = Some(model.to_owned());
         }
         if trust {
             for name in [".freellmapi.yml", ".freellmapi.yaml"] {
@@ -121,7 +193,36 @@ impl Settings {
         if let Ok(u) = env::var("FIXO_API_URL") {
             config.endpoint = Some(u)
         }
-        ensure!(config.max_turns != Some(0), "max_turns must be positive");
+        ensure!(
+            config.stream_resume_attempts <= 3,
+            "at most three text continuations"
+        );
+        let b = &config.tool_calls;
+        let l = &config.read_limits;
+        ensure!(
+            config.max_turns.is_none_or(|n| (1..=1000).contains(&n)),
+            "max_turns must be between 1 and 1000"
+        );
+        ensure!(
+            (1..=1000).contains(&b.hard_limit)
+                && (1..=1000).contains(&b.soft_limit)
+                && (1..=10).contains(&b.investigation_multiplier),
+            "invalid tool limits"
+        );
+        ensure!(
+            l.large_file_gate_bytes > 0
+                && l.large_file_gate_lines > 0
+                && l.predictive_budget_pct > 0.0
+                && l.predictive_budget_pct <= 1.0,
+            "invalid read limits"
+        );
+        ensure!(
+            matches!(
+                config.syntax_check.as_deref(),
+                None | Some("off" | "warn" | "block" | "sandbox-mock")
+            ),
+            "invalid syntax check setting"
+        );
         Ok(config)
     }
 }
@@ -129,6 +230,48 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_preferences_merge_with_defaults_and_preserve_isolation() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let load = || Settings::load(root, root, false);
+        let defaults = load()?;
+        assert_eq!(
+            defaults.tool_calls,
+            fixo_core::ToolBudget {
+                soft_limit: 50,
+                hard_limit: 100,
+                auto_extend: true,
+                investigation_multiplier: 3
+            }
+        );
+        fs::write(
+            root.join("config.json"),
+            r#"{"preferences":{"modelRouting":{"fast":"quick"},"safety":{"sandboxMode":"strict","toolCalls":{"softLimit":9},"largeFileGateBytes":5000,"predictiveBudgetPct":0.6,"lspPreSave":"block"}}}"#,
+        )?;
+        let old = load()?;
+        assert!(old.os_sandbox && old.profile == Profile::Strict);
+        assert_eq!(old.tool_calls.soft_limit, 9);
+        assert_eq!(old.tool_calls.hard_limit, 100);
+        assert_eq!(old.read_limits.large_file_gate_lines, 350);
+        assert_eq!(old.read_limits.large_file_gate_bytes, 5000);
+        assert_eq!(old.model_routing["fast"], "quick");
+        assert_eq!(old.syntax_check.as_deref(), Some("block"));
+        fs::create_dir(root.join("v2"))?;
+        fs::write(
+            root.join("v2/settings.json"),
+            r#"{"max_turns":5,"os_sandbox":false}"#,
+        )?;
+        let native = load()?;
+        assert!(native.os_sandbox && native.profile == Profile::Strict);
+        assert_eq!(native.max_turns, Some(5));
+        fs::write(
+            root.join("v2/settings.json"),
+            r#"{"tool_calls":{"softLimit":0}}"#,
+        )?;
+        assert!(load().is_err());
+        Ok(())
+    }
     #[test]
     fn project_cannot_drop_global_checks_or_security() -> Result<()> {
         let tmp = tempfile::tempdir()?;

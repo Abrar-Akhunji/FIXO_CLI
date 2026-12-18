@@ -78,7 +78,7 @@ fn fullscreen_switches_buffers_cancels_picker_and_restores_terminal() -> Result<
             .env("FIXO_HOME", root.join(".state"))
             .env_remove("FIXO_UI")
             .env("TERM", "xterm-256color")
-            .args(["--check", "sleep 10"])
+            .args(["--check", "sleep 10", "--save-history"])
             .stdin(slave.try_clone()?)
             .stdout(slave.try_clone()?)
             .stderr(slave.try_clone()?)
@@ -86,6 +86,16 @@ fn fullscreen_switches_buffers_cancels_picker_and_restores_terminal() -> Result<
     );
     let opening = receive(&mut master, "Alt+Enter")?;
     ensure!(opening.contains("\x1b[?1049h"), "missing alternate buffer");
+    master.write_all(b"/provi\t\r")?;
+    receive(&mut master, "openai")?;
+    master.write_all(b"\x12")?;
+    let picker = receive(&mut master, "close")?;
+    ensure!(
+        picker.contains("Prompt") && picker.contains("history"),
+        "wrong picker"
+    );
+    master.write_all(b"\x1b")?;
+    receive(&mut master, "Alt+Enter")?;
     master.write_all(b"/sessions\r")?;
     receive(&mut master, "close")?;
     master.write_all(b"\x1b")?;
@@ -109,6 +119,18 @@ fn fullscreen_switches_buffers_cancels_picker_and_restores_terminal() -> Result<
         std::thread::sleep(Duration::from_millis(10));
     }
     ensure!(child.0.wait()?.success(), "nonzero exit");
+    let db = fixo_storage::Store::open(&root.join(".state"))?;
+    let key = format!(
+        "history-{}",
+        fixo_workspace::digest(root.canonicalize()?.as_os_str().as_encoded_bytes())
+    );
+    let history = db.preference(&key)?.to_string();
+    ensure!(
+        history.contains("/providers")
+            && history.contains("/sessions")
+            && !history.contains("pty-note"),
+        "{history}"
+    );
     let after = tcgetattr(&slave)?;
     assert_eq!(before.local_modes, after.local_modes);
     assert_eq!(before.input_modes, after.input_modes);
@@ -182,5 +204,46 @@ fn fullscreen_edits_require_deliberate_local_approval() -> Result<()> {
             .join()
             .map_err(|_| anyhow::anyhow!("fixture failed"))??;
     }
+    Ok(())
+}
+
+#[test]
+fn cancelling_credential_entry_does_not_echo_or_access_the_vault() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut master = File::from(openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)?);
+    grantpt(&master)?;
+    unlockpt(&master)?;
+    let path = ptsname(&master, Vec::new())?;
+    let slave = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path.to_str()?)?;
+    tcsetwinsize(
+        &slave,
+        Winsize {
+            ws_row: 25,
+            ws_col: 100,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        },
+    )?;
+    let before = tcgetattr(&slave)?;
+    let mut child = Process(
+        Command::new(env!("CARGO_BIN_EXE_fixo-rs"))
+            .current_dir(temp.path())
+            .env("FIXO_HOME", temp.path().join(".state"))
+            .env("TERM", "xterm-256color")
+            .args(["provider", "login", "openai"])
+            .stdin(slave.try_clone()?)
+            .stdout(slave.try_clone()?)
+            .stderr(slave.try_clone()?)
+            .spawn()?,
+    );
+    receive(&mut master, "hidden")?;
+    master.write_all(b"\x1b[200~synthetic-value\n\x1b[201~\x1b")?;
+    let output = receive(&mut master, "cancelled")?;
+    assert!(!output.contains("synthetic-value"));
+    assert!(!child.0.wait()?.success());
+    assert_eq!(before.local_modes, tcgetattr(&slave)?.local_modes);
     Ok(())
 }

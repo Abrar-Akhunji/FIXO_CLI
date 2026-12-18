@@ -191,7 +191,7 @@ fn spawn(
     command: &str,
     container: Option<&Container>,
     job: &OwnedHandle,
-    handles: [HANDLE; 2],
+    handles: [HANDLE; 3],
 ) -> Result<OwnedHandle> {
     ensure!(!command.trim().is_empty(), "empty command");
     let dir = system()?;
@@ -237,7 +237,7 @@ fn spawn(
     let mut startup = STARTUPINFOEXW::default();
     let mut process = PROCESS_INFORMATION::default();
     // SAFETY: handles are owned by the caller throughout CreateProcessW. Only
-    // NUL and the write pipe are inherited. All attribute values are live until
+    // NUL and the write pipes are inherited. All attribute values are live until
     // attrs is dropped. The mutable line is separate from the executable path.
     unsafe {
         for h in handles {
@@ -257,7 +257,7 @@ fn spawn(
         startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         startup.StartupInfo.hStdInput = handles[0];
         startup.StartupInfo.hStdOutput = handles[1];
-        startup.StartupInfo.hStdError = handles[1];
+        startup.StartupInfo.hStdError = handles[2];
         ok(CreateProcessW(
             exe.as_ptr(),
             line.as_mut_ptr(),
@@ -304,28 +304,34 @@ fn execute(
     }
     let job = job()?;
     let input = File::open("NUL")?;
-    let (mut reader, writer) = io::pipe()?;
+    let (reader, writer) = io::pipe()?;
+    let (errors, error_writer) = io::pipe()?;
     let process = spawn(
         cwd,
         &result.command,
         container,
         &job,
-        [input.as_raw_handle(), writer.as_handle().as_raw_handle()],
+        [
+            input.as_raw_handle(),
+            writer.as_handle().as_raw_handle(),
+            error_writer.as_handle().as_raw_handle(),
+        ],
     )?;
-    drop(writer);
-    drop(input);
-    let capture = output.clone();
-    let read = std::thread::spawn(move || -> io::Result<()> {
-        let mut buf = [0u8; 4096];
-        loop {
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
+    drop((writer, error_writer, input));
+    let capture = |mut reader: io::PipeReader, stderr: bool| {
+        let log = output.clone();
+        std::thread::spawn(move || -> io::Result<()> {
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    return Ok(());
+                }
+                log.push(stderr, &buf[..n]);
             }
-            capture.push(&buf[..n]);
-        }
-        Ok(())
-    });
+        })
+    };
+    let readers = [capture(reader, false), capture(errors, true)];
     loop {
         if cancel.is_cancelled() {
             result.cancelled = true;
@@ -350,8 +356,10 @@ fn execute(
         }
     }
     drop(job);
-    read.join()
-        .map_err(|_| anyhow::anyhow!("output capture failed"))??;
+    for read in readers {
+        read.join()
+            .map_err(|_| anyhow::anyhow!("output capture failed"))??;
+    }
     result.output = output.read(0).0;
     Ok(())
 }

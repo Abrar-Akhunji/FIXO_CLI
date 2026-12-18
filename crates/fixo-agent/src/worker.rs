@@ -23,7 +23,7 @@ pub(super) struct Worker {
     task: String,
     pub allowance: usize,
     policy: Policy,
-    check: String,
+    check: PreSave,
 }
 impl Worker {
     pub fn create(
@@ -79,10 +79,10 @@ impl Worker {
             mode,
             background,
             policy: req.policy,
-            check: if req.grants.lsp && mode == AgentMode::Build {
-                req.syntax_check.into()
+            check: if mode == AgentMode::Build {
+                PreSave::from_request(req)
             } else {
-                "off".into()
+                PreSave::Off
             },
             provider: provider.clone().with_images(vec![]),
             system,
@@ -132,7 +132,7 @@ impl Worker {
                     "cancelled or repeated worker action"
                 );
                 let mut text = display_text(
-                    &execute_checked(tools, &call, &[], self.policy, &self.check, cancel).await?,
+                    &execute_checked(tools, &call, &[], self.policy, self.check, cancel).await?,
                 );
                 text.truncate(text.floor_char_boundary(32_000));
                 messages.push(Message::Tool { id: call.id, text });

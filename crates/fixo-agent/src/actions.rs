@@ -33,7 +33,7 @@ pub(crate) fn extend(defs: &mut Vec<Value>, mode: AgentMode) {
         defs.push(definition(
             "enter_plan_mode",
             "Switch to read-only planning for this turn.",
-            json!({}),
+            json!({"reason":{"type":"string"}}),
             &[],
         ));
     }
@@ -41,8 +41,8 @@ pub(crate) fn extend(defs: &mut Vec<Value>, mode: AgentMode) {
         defs.push(definition(
             "exit_plan_mode",
             "Submit a plan for user review. The host requires explicit approval to execute.",
-            json!({"plan":{"type":"string"}}),
-            &["plan"],
+            json!({"plan":{"type":"string"},"planSummary":{"type":"string"}}),
+            &[],
         ));
     }
     defs.push(definition(

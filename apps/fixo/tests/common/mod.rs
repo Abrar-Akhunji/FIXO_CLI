@@ -100,6 +100,18 @@ pub fn serve(responses: Vec<Value>) -> Result<(String, thread::JoinHandle<Result
                     );
                 }
             }
+            if let Some(prefix) = response["_resume"].as_str() {
+                let rows = req["messages"]
+                    .as_array()
+                    .ok_or_else(|| anyhow::anyhow!("no messages"))?;
+                ensure!(
+                    rows.len() >= 3
+                        && rows[rows.len() - 2]["role"] == "assistant"
+                        && rows[rows.len() - 2]["content"] == prefix
+                        && req.get("tools").is_none(),
+                    "invalid continuation request"
+                );
+            }
             if response["_context"] == true {
                 let sys = req["messages"][0]["content"].as_str().unwrap_or_default();
                 ensure!(
@@ -131,6 +143,27 @@ pub fn serve(responses: Vec<Value>) -> Result<(String, thread::JoinHandle<Result
                 }
                 continue;
             }
+            if let Some(names) = response["_tools"].as_array() {
+                let mut got = req["tools"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|tool| tool["function"]["name"].as_str())
+                    .collect::<Vec<_>>();
+                let mut expected = names.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+                got.sort_unstable();
+                expected.sort_unstable();
+                ensure!(
+                    got == expected,
+                    "incorrect tool list: {got:?} vs {expected:?}"
+                );
+            }
+            if let Some(unwanted) = response["_exclude_text"].as_str() {
+                ensure!(
+                    !req["messages"].to_string().contains(unwanted),
+                    "context leaked across provider switch"
+                );
+            }
             if let Some(expected) = response["_required_text"].as_str() {
                 ensure!(
                     req["messages"].to_string().contains(expected),
@@ -145,7 +178,10 @@ pub fn serve(responses: Vec<Value>) -> Result<(String, thread::JoinHandle<Result
                     .and_then(|row| row["content"].as_str())
                     .unwrap_or_default();
                 let job: Value = serde_json::from_str(last)?;
-                let id = job["jobId"].as_str().unwrap_or_default();
+                let id = job["jobId"]
+                    .as_str()
+                    .or_else(|| job.get(0)?.get("jobId")?.as_str())
+                    .unwrap_or_default();
                 ensure!(!id.is_empty(), "missing job ID");
                 data = data.replace("$PREVIOUS_JOB", id);
             }

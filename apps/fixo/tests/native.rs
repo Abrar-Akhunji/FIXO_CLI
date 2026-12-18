@@ -11,6 +11,8 @@ fn cli(root: &Path) -> Command {
         .env_remove("FIXO_API_KEY")
         .env_remove("OPENAI_API_KEY")
         .env_remove("FIXO_PROVIDER")
+        .env_remove("FIXO_MODEL")
+        .env_remove("FIXO_FALLBACK_API_KEY")
         .env("NO_PROXY", "127.0.0.1")
         .env("no_proxy", "127.0.0.1");
     c
@@ -667,12 +669,12 @@ fn plan_mode_transition_never_self_approves() -> Result<()> {
     let result = agent(
         root,
         vec![
-            reply("enter_plan_mode", json!({})),
+            reply("enter_plan_mode", json!({"reason":"audit before editing"})),
             numbered(2, "read_file", json!({"path":"a.rs"})),
             numbered(
                 3,
                 "exit_plan_mode",
-                json!({"plan":"## Phase 1\n- [ ] verify a.rs"}),
+                json!({"planSummary":"## Phase 1\n- [ ] verify a.rs"}),
             ),
         ],
         &["--allow-edit", "a.rs", "investigate"],
@@ -1507,6 +1509,8 @@ fn fallback_is_explicit_sticky_and_never_replays_ambiguous_calls() -> Result<()>
 fn diagnostics_review_in_memory_candidate_before_saving() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     for (mode, severity, pull, expected) in [
+        ("sandbox-mock", 2, true, 0),
+        ("sandbox-mock", 1, false, 1),
         ("block", 1, true, 1),
         ("warn", 1, true, 0),
         ("block", 2, true, 0),
@@ -1733,5 +1737,601 @@ fn completed_background_output_is_durable_and_dependencies_are_scoped() -> Resul
         1,
     )?;
     assert_eq!(bad["result"]["jobs"][0]["status"], "failed");
+    Ok(())
+}
+
+#[test]
+fn legacy_routing_and_budget_are_honored_on_the_wire() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let home = root.join(".state");
+    fs::create_dir(&home)?;
+    fs::write(root.join("x"), "hello")?;
+    let cfg=json!({"provider_mode":"direct","directProvider":{"name":"openai","defaultModel":"other"},"preferences":{"modelRouting":{"fast":"test","heavy":"test"},"safety":{"toolCalls":{"softLimit":1,"hardLimit":4,"autoExtend":false},"largeFileGateBytes":3}}}).to_string();
+    fs::write(home.join("config.json"), &cfg)?;
+    let (url, server) = serve(vec![
+        reply("read_file", json!({"path":"x"})),
+        numbered(2, "read_file", json!({"path":"x"})),
+    ])?;
+    let result = run(
+        cli(root)
+            .env("FIXO_API_URL", url)
+            .env_remove("FIXO_MODEL")
+            .args(["--tier", "fast", "hello"]),
+        1,
+    )?;
+    server.join().map_err(|_| anyhow::anyhow!("fixture"))??;
+    assert_eq!(result["result"]["reason"], "tool call limit reached");
+    let id = result["result"]["session_id"].as_str().context("session")?;
+    let log = inline(root, &format!("/log {id}\n/model-routing\n/exit\n"))?;
+    ensure!(
+        log.contains("Context-Budget Guard") && log.contains("heavy"),
+        "{log}"
+    );
+    let (url, server) = serve(vec![message("ok")])?;
+    run(
+        cli(root)
+            .env("FIXO_API_URL", url)
+            .env_remove("FIXO_MODEL")
+            .args(["--tier", "heavy", "hello"]),
+        0,
+    )?;
+    server.join().map_err(|_| anyhow::anyhow!("fixture"))??;
+    assert_eq!(fs::read_to_string(home.join("config.json"))?, cfg);
+    Ok(())
+}
+#[test]
+fn sandbox_profiles_cannot_be_downgraded_with_a_guard_flag() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let home = root.join(".state");
+    fs::create_dir_all(home.join("v2"))?;
+    fs::write(
+        home.join("config.json"),
+        r#"{"preferences":{"safety":{"sandboxMode":"strict"}}}"#,
+    )?;
+    fs::write(
+        home.join("v2/settings.json"),
+        r#"{"os_sandbox":false,"profile":"devbox"}"#,
+    )?;
+    for mode in ["guard", "strict", "devbox", "os-sandbox", "read-only"] {
+        run(
+            cli(root).args([
+                "verify",
+                "--sandbox-mode",
+                mode,
+                "--check",
+                "echo unexpected > marker",
+            ]),
+            1,
+        )?;
+        ensure!(
+            !root.join("marker").exists(),
+            "sandbox downgrade for {mode}"
+        );
+    }
+    run(
+        cli(root).args([
+            "verify",
+            "--sandbox-mode",
+            "strict",
+            "--sandbox-profile",
+            "devbox",
+            "--check",
+            "echo ok",
+        ]),
+        1,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn text_continuations_are_bounded_and_never_repeat_tools() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let cut = |text: &str| json!({"_stream":format!("data: {}\n\n",json!({"choices":[{"delta":{"content":text}}]}))});
+    let mut second = cut("there");
+    second["_resume"] = json!("Hi ");
+    let mut final_message = message("!");
+    final_message["_resume"] = json!("Hi there");
+    let result = agent(
+        root,
+        vec![cut("Hi "), second.clone(), final_message],
+        &["--stream-resume-attempts", "2", "hello"],
+        0,
+    )?;
+    assert_eq!(result["result"]["response"], "Hi there!");
+    assert_eq!(result["result"]["usage"]["requests"], 3);
+    assert_eq!(result["result"]["usage"]["retries"], 2);
+    let exhausted = agent(
+        root,
+        vec![cut("Hi "), second],
+        &["--stream-resume-attempts", "1", "hello"],
+        1,
+    )?;
+    ensure!(
+        exhausted["result"]["reason"]
+            .as_str()
+            .is_some_and(|s| s.contains("exhausted"))
+    );
+    let tool = json!({"choices":[{"delta":{"content":"before tool","tool_calls":[{"id":"x","index":0,"function":{"name":"write_file","arguments":"{"}}]}}]});
+    let interrupted = agent(
+        root,
+        vec![json!({"_stream":format!("data: {tool}\n\n")})],
+        &["--stream-resume-attempts", "3", "hello"],
+        1,
+    )?;
+    assert_eq!(interrupted["result"]["reason"], "interrupted stream");
+    let refused = agent(
+        root,
+        vec![
+            cut("begin"),
+            reply("write_file", json!({"path":"x","content":"unsafe"})),
+        ],
+        &[
+            "--stream-resume-attempts",
+            "2",
+            "--allow-edit",
+            "x",
+            "write",
+        ],
+        1,
+    )?;
+    assert_eq!(
+        refused["result"]["reason"],
+        "unexpected tool call on text continuation"
+    );
+    assert!(!root.join("x").exists());
+    Ok(())
+}
+
+#[test]
+fn setup_and_session_switch_keep_provider_context_separate() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    run(cli(root).arg("setup"), 1)?;
+    run(
+        cli(root).args(["setup", "--provider", "unregistered", "--model", "test"]),
+        1,
+    )?;
+    let (first, primary) = serve(vec![message("first-session"), message("using-default")])?;
+    let mut second = message("switched");
+    second["_exclude_text"] = json!("initial-private");
+    let (other, secondary) = serve(vec![second])?;
+    for (id, url) in [("local-one", first), ("local-two", other)] {
+        run(cli(root).args(["provider", "add", id, &url, "openai"]), 0)?;
+    }
+    let setup = run(
+        cli(root).args(["setup", "--provider", "local-one", "--model", "test"]),
+        0,
+    )?;
+    assert_eq!(setup["data"]["configured"], true);
+    fs::write(root.join("note"), "initial-private")?;
+    let text = inline(
+        root,
+        "/select note\ninitial-private\n/providers use local-two test\nhello\n/exit\n",
+    )?;
+    for part in ["first-session", "New conversation", "switched"] {
+        ensure!(text.contains(part), "{text}");
+    }
+    let out = run(cli(root).arg("hello"), 0)?;
+    assert_eq!(out["result"]["response"], "using-default");
+    primary.join().map_err(|_| anyhow::anyhow!("primary"))??;
+    secondary
+        .join()
+        .map_err(|_| anyhow::anyhow!("secondary"))??;
+    for args in [
+        ["provider", "login", "local-one", "never-on-cli"],
+        ["provider", "logout", "local-one", "no"],
+    ] {
+        let out = run(cli(root).args(args), 1)?;
+        assert!(!out.to_string().contains("never-on-cli"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_stream_edit_interrupt_rollback_and_resume() -> Result<()> {
+    use rustix::process::{Pid, Signal, kill_process};
+    use std::{
+        io::BufRead,
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let file = root.join("story.txt");
+    fs::write(&file, b"user work\n")?;
+    let before = fixo_workspace::tree_id(root)?;
+    let mut events = String::new();
+    for (i, fragment) in [r#"{"path":"story.txt","#, r#""content":"proposed\n"}"#]
+        .into_iter()
+        .enumerate()
+    {
+        let call = if i == 0 {
+            json!({"id":"edit","index":0,"function":{"name":"write_file","arguments":fragment}})
+        } else {
+            json!({"index":0,"function":{"arguments":fragment}})
+        };
+        events.push_str(&format!(
+            "data: {}\n\n",
+            json!({"choices":[{"delta":{"tool_calls":[call]}}]})
+        ));
+    }
+    events.push_str("data: [DONE]\n\n");
+    let mut resumed = message("checked current state");
+    resumed["_required_text"] = json!("previous task attempted rollback");
+    let (url, server) = serve(vec![
+        reply("read_file", json!({"path":"story.txt"})),
+        json!({"_stream":events}),
+        message("candidate written"),
+        resumed,
+    ])?;
+    run(
+        cli(root).args(["provider", "add", "fixture", &url, "openai"]),
+        0,
+    )?;
+    run(
+        cli(root).args(["setup", "--provider", "fixture", "--model", "test"]),
+        0,
+    )?;
+    let mut child = cli(root)
+        .args([
+            "--allow-edit",
+            "story.txt",
+            "--rollback-on-failure",
+            "--check",
+            "echo started > .checking; sleep 10",
+            "--jsonl",
+            "update the story",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !root.join(".checking").exists() {
+        if child.try_wait()?.is_some() || Instant::now() > deadline {
+            let _ = child.kill();
+            let out = child.wait_with_output()?;
+            anyhow::bail!(
+                "check did not start: {} {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let at_check = fs::read(&file)?;
+    kill_process(
+        Pid::from_raw(child.id() as i32).context("pid")?,
+        Signal::INT,
+    )?;
+    let out = child.wait_with_output()?;
+    ensure!(
+        out.status.code() == Some(130),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(at_check, b"proposed\n");
+    let line = out
+        .stdout
+        .as_slice()
+        .lines()
+        .last()
+        .context("missing event")??;
+    let event: Value = serde_json::from_str(&line)?;
+    let result = &event["event"]["result"];
+    assert_eq!(result["outcome"], "cancelled");
+    assert_eq!(result["rolled_back"], json!(["story.txt"]));
+    assert_eq!(fs::read(&file)?, b"user work\n");
+    assert_eq!(fixo_workspace::tree_id(root)?, before);
+    assert!(!root.join(".gitignore").exists());
+    let id = result["session_id"].as_str().context("session id")?;
+    let answer = run(cli(root).args(["--resume", id, "what happened"]), 0)?;
+    assert_eq!(answer["result"]["response"], "checked current state");
+    server.join().map_err(|_| anyhow::anyhow!("server"))??;
+    Ok(())
+}
+
+#[test]
+fn automatic_rollback_retains_failing_checks_and_refuses_conflicts() -> Result<()> {
+    for conflict in [false, true] {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let command = if conflict {
+            format!(
+                "echo external > draft.txt {} {}",
+                if cfg!(windows) { "&" } else { ";" },
+                fail()
+            )
+        } else {
+            fail().into()
+        };
+        let result = agent(
+            root,
+            vec![
+                reply("write_file", json!({"path":"draft.txt","content":"mine"})),
+                message("done"),
+            ],
+            &[
+                "--allow-edit",
+                "draft.txt",
+                "--rollback-on-failure",
+                "--check",
+                &command,
+                "create draft",
+            ],
+            1,
+        )?;
+        assert_eq!(result["result"]["verification"], "failed");
+        assert_eq!(result["result"]["checks"][0]["exit_code"], 1);
+        if conflict {
+            ensure!(result["result"]["rollback_error"].is_string());
+            assert_eq!(
+                fs::read_to_string(root.join("draft.txt"))?.trim(),
+                "external"
+            );
+        } else {
+            assert!(!root.join("draft.txt").exists());
+            assert_eq!(result["result"]["rolled_back"], json!(["draft.txt"]));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn plan_and_explore_workers_never_write_even_with_parent_grants() -> Result<()> {
+    for (name, args) in [
+        ("write_file", json!({"path":"x","content":"replaced"})),
+        ("delete_file", json!({"path":"x"})),
+        (
+            "str_replace",
+            json!({"path":"x","oldString":"original","newString":"edited"}),
+        ),
+        (
+            "replace_range",
+            json!({"path":"x","startLine":"1","endLine":"1","content":"replacement"}),
+        ),
+        (
+            "insert_after",
+            json!({"path":"x","anchor":"original","content":"extra"}),
+        ),
+        ("rename_file", json!({"from":"x","to":"y"})),
+        (
+            "apply_patch",
+            json!({"patch":"--- a/x\n+++ b/x\n@@ -1 +1 @@\n-original\n+changed\n"}),
+        ),
+    ] {
+        for (task, worker) in [
+            ("/plan inspect source", None),
+            ("review the code", None),
+            ("look", Some("Plan")),
+            ("look", Some("Explore")),
+        ] {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            fs::write(root.join("x"), "original\n")?;
+            let before = fixo_workspace::tree_id(root)?;
+            let mut responses = vec![];
+            if let Some(kind) = worker {
+                responses.push(reply("spawn_subagent", json!({"type":kind,"task":"look"})));
+            }
+            responses.extend([
+                numbered(2, "read_file", json!({"path":"x"})),
+                numbered(3, name, args.clone()),
+                message("done"),
+            ]);
+            let result = agent(
+                root,
+                responses,
+                &[
+                    "--workers",
+                    "1",
+                    "--allow-edit",
+                    "x",
+                    "--allow-edit",
+                    "y",
+                    "-y",
+                    task,
+                ],
+                1,
+            )?;
+            ensure!(
+                result["result"]["modified"] == json!([]),
+                "{name} in {task} {worker:?}"
+            );
+            assert_eq!(before, fixo_workspace::tree_id(root)?);
+            assert!(!root.join("y").exists());
+            assert_eq!(fs::read(root.join("x"))?, b"original\n");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn explicit_modes_expose_only_their_scoped_capabilities() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    fs::write(root.join("sample.rs"), "pub fn local_function() {}")?;
+    let mut scout = message("ready");
+    scout["_tools"] = json!(["web_fetch", "web_search"]);
+    scout["_exclude_text"] = json!("local_function");
+    let mut explore = message("ready");
+    explore["_tools"] = json!([
+        "read_file",
+        "list_dir",
+        "glob_files",
+        "search_code",
+        "extract_imports",
+        "extract_symbols",
+        "lsp_goto_definition",
+        "lsp_find_references",
+        "lsp_hover",
+        "todo_read",
+        "ask_user_question"
+    ]);
+    for (mode, response) in [("scout", scout), ("EXPLORE", explore)] {
+        agent(
+            root,
+            vec![response],
+            &[
+                "--mode",
+                mode,
+                "--workers",
+                "3",
+                "--allow-command",
+                "echo private",
+                "--allow-lsp",
+                "--allow-edit",
+                "sample.rs",
+                "--repo-map",
+                "--allow-url",
+                "https://example.invalid/foo",
+                "--allow-search",
+                "sample",
+                "--check",
+                fail(),
+                "hello",
+            ],
+            0,
+        )?;
+    }
+    let read = reply("read_file", json!({"path":"sample.rs"}));
+    let refused = agent(
+        root,
+        vec![read, message("ok")],
+        &["--mode", "scout", "inspect a file"],
+        1,
+    )?;
+    assert_eq!(refused["result"]["reason"], "tool failed");
+    let mut done = message("ready");
+    done["_required_text"] = json!("truncated");
+    agent(
+        root,
+        vec![reply("glob_files", json!({"pattern":"**/*.rs"})), done],
+        &["--mode", "explore", "inspect a file"],
+        0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn proxy_migration_and_saved_endpoints_cannot_redirect_credentials() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let state = root.join(".state");
+    fs::create_dir(&state)?;
+    for url in [
+        json!("https://another.invalid/v1"),
+        json!("https://freellm-for-fixo.vercel.app/v1/other"),
+        json!(42),
+    ] {
+        let legacy = json!({"provider_mode":"proxy","apiUrl":url,"defaultModel":"test","freellmapi_api_key":"ENC:invalid-private-fixture"});
+        fs::write(state.join("config.json"), legacy.to_string())?;
+        for action in [&["migrate", "--credentials", "proxy"][..], &["hello"]] {
+            let error = run(cli(root).args(action), 1)?.to_string();
+            ensure!(
+                error.contains("custom proxy") && !error.contains("private-fixture"),
+                "{error}"
+            );
+        }
+    }
+    let mut ok = message("confirmed");
+    ok["_auth"] = json!("authorization: bearer fixture-key");
+    let (url, server) = serve(vec![ok])?;
+    run(
+        cli(root).args(["provider", "add", "named", &url, "openai"]),
+        0,
+    )?;
+    run(
+        cli(root).args(["setup", "--provider", "named", "--model", "test"]),
+        0,
+    )?;
+    let error = run(cli(root).env("FIXO_API_KEY", "other-key").arg("hello"), 1)?.to_string();
+    ensure!(
+        error.contains("--provider") && !error.contains("other-key"),
+        "{error}"
+    );
+    run(
+        cli(root)
+            .env("FIXO_API_KEY", "fixture-key")
+            .args(["--provider", "named", "hello"]),
+        0,
+    )?;
+    server.join().map_err(|_| anyhow::anyhow!("fixture"))??;
+    Ok(())
+}
+
+#[test]
+fn background_status_and_streams_reach_the_next_turn() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let cmd = "echo normal && echo warning 1>&2";
+    let mut poll = numbered(
+        2,
+        "get_command_output",
+        json!({"task_ids":["$PREVIOUS_JOB"],"timeout_ms":5000}),
+    );
+    poll["_required_text"] = json!("Background jobs");
+    let mut inspect = numbered(
+        3,
+        "poll_command_status",
+        json!({"jobId":"$PREVIOUS_JOB","tailLines":1,"sinceBytes":1}),
+    );
+    inspect["_required_text"] = json!("totalStderrBytes");
+    let mut finish = message("finished");
+    finish["_required_text"] = json!("arning");
+    let result = agent(
+        temp.path(),
+        vec![
+            reply("run_command_async", json!({"cmd":cmd})),
+            poll,
+            inspect,
+            finish,
+        ],
+        &["--allow-command", cmd, "check both output streams"],
+        0,
+    )?;
+    let row = &result["result"]["jobs"][0];
+    assert_eq!(row["status"], "completed");
+    assert_eq!(row["stdout"].as_str().unwrap_or_default().trim(), "normal");
+    assert_eq!(row["stderr"].as_str().unwrap_or_default().trim(), "warning");
+    assert_eq!(row["stdoutTruncated"], false);
+    assert!(row["totalStderrBytes"].as_u64().is_some_and(|n| n >= 7));
+    assert!(row["exitedAtMs"].is_u64());
+    Ok(())
+}
+
+#[test]
+fn mandatory_pre_save_rejects_unavailable_servers_for_parent_and_worker() -> Result<()> {
+    for (allow, worker) in [(false, false), (true, false), (false, true), (true, true)] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        fs::create_dir(root.join(".state"))?;
+        fs::write(
+            root.join(".state/config.json"),
+            r#"{"preferences":{"safety":{"lspPreSave":"sandbox-mock"}}}"#,
+        )?;
+        let mut args = vec!["--allow-edit", "note.txt", "--check", pass()];
+        let mut sequence = vec![];
+        if allow {
+            args.push("--allow-lsp");
+        }
+        if worker {
+            args.extend(["--workers", "1"]);
+            sequence.push(reply("spawn_subagent", json!({"task":"create note"})));
+        }
+        args.push("write the note");
+        sequence.push(reply(
+            "write_file",
+            json!({"path":"note.txt","content":"not checked"}),
+        ));
+        let mut finish = message("stopped");
+        finish["_required_text"] = json!("sandbox-mock");
+        sequence.push(finish);
+        let result = agent(root, sequence, &args, 1)?;
+        assert_eq!(result["result"]["reason"], "tool failed");
+        assert!(!root.join("note.txt").exists());
+    }
     Ok(())
 }

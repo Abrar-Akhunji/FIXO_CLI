@@ -3,6 +3,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
 
+pub const PROXY_URL: &str = "https://freellm-for-fixo.vercel.app/v1";
+
+/// A v1 proxy key belongs only to the origin and path configured with it.
+pub fn uses_default_proxy(legacy: &Value) -> bool {
+    legacy.get("apiUrl").is_none_or(|value| {
+        value
+            .as_str()
+            .is_some_and(|url| url.trim_end_matches('/') == PROXY_URL)
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum AgentMode {
@@ -48,6 +59,50 @@ pub enum Profile {
     Strict,
     ReadOnly,
 }
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ToolBudget {
+    pub soft_limit: u32,
+    pub hard_limit: u32,
+    pub auto_extend: bool,
+    pub investigation_multiplier: u32,
+}
+impl Default for ToolBudget {
+    fn default() -> Self {
+        Self {
+            soft_limit: 50,
+            hard_limit: 100,
+            auto_extend: true,
+            investigation_multiplier: 3,
+        }
+    }
+}
+impl ToolBudget {
+    pub fn explicit(cap: u32) -> Self {
+        Self {
+            soft_limit: cap,
+            hard_limit: cap,
+            auto_extend: false,
+            investigation_multiplier: 1,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ReadLimits {
+    pub large_file_gate_bytes: usize,
+    pub large_file_gate_lines: usize,
+    pub predictive_budget_pct: f64,
+}
+impl Default for ReadLimits {
+    fn default() -> Self {
+        Self {
+            large_file_gate_bytes: 15 * 1024,
+            large_file_gate_lines: 350,
+            predictive_budget_pct: 0.85,
+        }
+    }
+}
 /// An interactive decision is scoped to a single request. It never enters the
 /// serialized event stream, transcripts, background tasks or stored settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +144,10 @@ pub struct RunResult {
     pub reason: Option<String>,
     pub session_id: Option<String>,
     pub modified: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rolled_back: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_error: Option<String>,
     #[serde(default)]
     pub usage: Usage,
     #[serde(default)]
@@ -111,6 +170,8 @@ impl RunResult {
             reason: None,
             session_id: None,
             modified: vec![],
+            rolled_back: vec![],
+            rollback_error: None,
             usage: Usage::default(),
             previous_checks: vec![],
             checks: vec![],

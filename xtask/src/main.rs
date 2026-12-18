@@ -51,7 +51,46 @@ fn inventory() -> Result<Value> {
     }
     Ok(result)
 }
+/// Capture the argument names and required fields from the frozen v1
+/// registry. This is a migration fixture, never part of the CLI build.
+fn contracts() -> Result<Value> {
+    let source = fs::read_to_string("src/agent/tool-definitions.ts")?;
+    let properties = Regex::new(r#"(?m)^          (\w+): \{\s*type: "(\w+)""#)?;
+    let keys = Regex::new(r"(?m)^          (\w+): \{")?;
+    let required = Regex::new(r"(?m)^        required: (\[[^\]]*\])")?;
+    let mut fixture = json!({});
+    for block in source.split("      name: \"").skip(1) {
+        let name = block.split_once('"').context("tool name")?.0;
+        let mut fields = json!({});
+        for entry in properties.captures_iter(block) {
+            fields[&entry[1]] = json!(&entry[2]);
+        }
+        ensure!(
+            fields.as_object().map(|m| m.len()) == Some(keys.find_iter(block).count()),
+            "unparsed field on {name}"
+        );
+        let list = required
+            .captures(block)
+            .with_context(|| format!("required fields for {name}"))?;
+        let required: Vec<String> = serde_json::from_str(&list[1])?;
+        ensure!(
+            required.iter().all(|k| !fields[k].is_null()),
+            "missing field on {name}"
+        );
+        fixture[name] = json!({"properties":fields,"required":required});
+    }
+    ensure!(
+        fixture.as_object().is_some_and(|o| o.len() == 33),
+        "v1 registry changed"
+    );
+    Ok(fixture)
+}
 fn audit(release: bool) -> Result<()> {
+    let frozen: Value = serde_json::from_slice(&fs::read("docs/migration/tool-contracts.json")?)?;
+    ensure!(
+        frozen == contracts()?,
+        "v1 tool schema drift, review the frozen contract"
+    );
     let matrix: Value = serde_json::from_slice(&fs::read(MANIFEST)?)?;
     let expected = inventory()?;
     let map = matrix.as_object().context("invalid parity matrix")?;
@@ -113,6 +152,7 @@ fn main() -> Result<()> {
             .context("workspace")?,
     )?;
     match env::args().nth(1).as_deref() {
+        Some("contracts") => println!("{}", serde_json::to_string_pretty(&contracts()?)?),
         Some("inventory") => println!("{}", serde_json::to_string_pretty(&inventory()?)?),
         Some("parity") => audit(false)?,
         Some("release-gate") => audit(true)?,
@@ -139,7 +179,7 @@ fn main() -> Result<()> {
             }
         }
         _ => bail!(
-            "expected inventory, parity, release-gate, package-preview, verify-preview or startup <binary>"
+            "expected inventory, contracts, parity, release-gate, package-preview, verify-preview or startup <binary>"
         ),
     }
     Ok(())

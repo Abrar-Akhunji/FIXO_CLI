@@ -27,6 +27,24 @@ pub(super) fn ceiling(hard: u32, multiplier: u32, mutated: bool, calls: &[ToolCa
         hard as usize
     }
 }
+pub(super) fn allowance(
+    policy: fixo_core::ToolBudget,
+    mutated: bool,
+    warned: bool,
+    calls: &[ToolCall],
+) -> usize {
+    let hard = ceiling(
+        policy.hard_limit,
+        policy.investigation_multiplier,
+        mutated,
+        calls,
+    );
+    if policy.auto_extend && !warned {
+        hard
+    } else {
+        policy.soft_limit.min(policy.hard_limit) as usize
+    }
+}
 #[derive(Default)]
 pub(super) struct Visits(VecDeque<PathBuf>);
 impl Visits {
@@ -41,10 +59,16 @@ impl Visits {
                 | "insert_after"
                 | "replace_range"
                 | "delete_file"
+                | "rename_file"
         ) {
             return Ok(false);
         }
-        let Some(s) = call.args["path"].as_str() else {
+        let Some(s) = call.args[if call.name == "rename_file" {
+            "to"
+        } else {
+            "path"
+        }]
+        .as_str() else {
             return Ok(false);
         };
         let path = Path::new(s)
@@ -192,6 +216,23 @@ pub fn compact(store: &Store, root: &Path, id: &str) -> Result<String> {
 mod tests {
     use super::*;
     use fixo_core::{Reply, ToolCall};
+    #[test]
+    fn budget_extension_requires_progress_and_explicit_caps_never_grow() {
+        let read = [ToolCall {
+            id: "x".into(),
+            name: "read_file".into(),
+            args: serde_json::json!({}),
+        }];
+        let mut b = fixo_core::ToolBudget::default();
+        assert_eq!(allowance(b, false, false, &read), 300);
+        assert_eq!(allowance(b, false, true, &read), 50);
+        b.auto_extend = false;
+        assert_eq!(allowance(b, false, false, &read), 50);
+        assert_eq!(
+            allowance(fixo_core::ToolBudget::explicit(7), false, false, &read),
+            7
+        );
+    }
     #[test]
     fn investigation_allowance_ends_at_mutation() {
         let call = |name: &str| ToolCall {

@@ -1,0 +1,307 @@
+{
+  "read_file": {
+    "properties": {
+      "path": "string"
+    },
+    "required": [
+      "path"
+    ]
+  },
+  "extract_symbols": {
+    "properties": {
+      "path": "string"
+    },
+    "required": [
+      "path"
+    ]
+  },
+  "extract_imports": {
+    "properties": {
+      "path": "string"
+    },
+    "required": [
+      "path"
+    ]
+  },
+  "apply_patch": {
+    "properties": {
+      "patch": "string"
+    },
+    "required": [
+      "patch"
+    ]
+  },
+  "replace_range": {
+    "properties": {
+      "path": "string",
+      "startLine": "string",
+      "endLine": "string",
+      "content": "string"
+    },
+    "required": [
+      "path",
+      "startLine",
+      "endLine",
+      "content"
+    ]
+  },
+  "insert_after": {
+    "properties": {
+      "path": "string",
+      "anchor": "string",
+      "content": "string"
+    },
+    "required": [
+      "path",
+      "anchor",
+      "content"
+    ]
+  },
+  "rename_file": {
+    "properties": {
+      "from": "string",
+      "to": "string"
+    },
+    "required": [
+      "from",
+      "to"
+    ]
+  },
+  "write_file": {
+    "properties": {
+      "path": "string",
+      "content": "string"
+    },
+    "required": [
+      "path",
+      "content"
+    ]
+  },
+  "run_command": {
+    "properties": {
+      "command": "string",
+      "cwd": "string",
+      "background": "boolean"
+    },
+    "required": [
+      "command"
+    ]
+  },
+  "run_command_async": {
+    "properties": {
+      "cmd": "string",
+      "args": "array",
+      "cwd": "string"
+    },
+    "required": [
+      "cmd"
+    ]
+  },
+  "poll_command_status": {
+    "properties": {
+      "jobId": "string",
+      "tailLines": "integer",
+      "sinceBytes": "integer"
+    },
+    "required": [
+      "jobId"
+    ]
+  },
+  "get_command_output": {
+    "properties": {
+      "task_ids": "array",
+      "timeout_ms": "number"
+    },
+    "required": [
+      "task_ids"
+    ]
+  },
+  "kill_command": {
+    "properties": {
+      "jobId": "string"
+    },
+    "required": [
+      "jobId"
+    ]
+  },
+  "search_code": {
+    "properties": {
+      "query": "string",
+      "path": "string",
+      "file_pattern": "string"
+    },
+    "required": [
+      "query"
+    ]
+  },
+  "list_dir": {
+    "properties": {
+      "path": "string"
+    },
+    "required": []
+  },
+  "delete_file": {
+    "properties": {
+      "path": "string"
+    },
+    "required": [
+      "path"
+    ]
+  },
+  "create_branch": {
+    "properties": {
+      "branchName": "string"
+    },
+    "required": [
+      "branchName"
+    ]
+  },
+  "commit_changes": {
+    "properties": {
+      "message": "string"
+    },
+    "required": [
+      "message"
+    ]
+  },
+  "push_branch": {
+    "properties": {
+      "remote": "string"
+    },
+    "required": []
+  },
+  "create_pull_request": {
+    "properties": {
+      "baseBranch": "string"
+    },
+    "required": []
+  },
+  "lsp_goto_definition": {
+    "properties": {
+      "path": "string",
+      "line": "integer",
+      "character": "integer"
+    },
+    "required": [
+      "path",
+      "line",
+      "character"
+    ]
+  },
+  "lsp_find_references": {
+    "properties": {
+      "path": "string",
+      "line": "integer",
+      "character": "integer"
+    },
+    "required": [
+      "path",
+      "line",
+      "character"
+    ]
+  },
+  "lsp_hover": {
+    "properties": {
+      "path": "string",
+      "line": "integer",
+      "character": "integer"
+    },
+    "required": [
+      "path",
+      "line",
+      "character"
+    ]
+  },
+  "web_fetch": {
+    "properties": {
+      "url": "string"
+    },
+    "required": [
+      "url"
+    ]
+  },
+  "web_search": {
+    "properties": {
+      "query": "string"
+    },
+    "required": [
+      "query"
+    ]
+  },
+  "str_replace": {
+    "properties": {
+      "path": "string",
+      "oldString": "string",
+      "newString": "string",
+      "replaceAll": "boolean",
+      "expectUnique": "boolean"
+    },
+    "required": [
+      "path",
+      "oldString",
+      "newString"
+    ]
+  },
+  "todo_read": {
+    "properties": {},
+    "required": []
+  },
+  "todo_write": {
+    "properties": {
+      "op": "string",
+      "content": "string",
+      "id": "string",
+      "status": "string",
+      "blockedBy": "string"
+    },
+    "required": [
+      "op"
+    ]
+  },
+  "glob_files": {
+    "properties": {
+      "pattern": "string",
+      "cwd": "string",
+      "ignore": "string",
+      "maxResults": "integer",
+      "includeHidden": "boolean",
+      "followSymlinks": "boolean"
+    },
+    "required": [
+      "pattern"
+    ]
+  },
+  "ask_user_question": {
+    "properties": {
+      "question": "string",
+      "options": "array"
+    },
+    "required": [
+      "question",
+      "options"
+    ]
+  },
+  "spawn_subagent": {
+    "properties": {
+      "task": "string",
+      "type": "string",
+      "contextFiles": "array",
+      "runInBackground": "boolean"
+    },
+    "required": [
+      "task"
+    ]
+  },
+  "enter_plan_mode": {
+    "properties": {
+      "reason": "string"
+    },
+    "required": []
+  },
+  "exit_plan_mode": {
+    "properties": {
+      "planSummary": "string"
+    },
+    "required": []
+  }
+}

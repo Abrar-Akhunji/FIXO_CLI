@@ -1,6 +1,33 @@
 use fixo_core::{Event, duration};
 use fixo_telemetry::display_text;
 use std::time::Duration;
+/// Keep rendering nonblocking. If the bounded UI queue drops a fragment,
+/// suppress text until the consumer has received a new stream boundary.
+/// Otherwise a credential prefix could disappear before line redaction.
+pub fn activity_channel() -> (
+    impl Fn(Event) + Send + Sync,
+    tokio::sync::mpsc::Receiver<Event>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    let missing = std::sync::Mutex::new(false);
+    let send = move |event: Event| {
+        let mut missing = missing.lock().unwrap_or_else(|e| e.into_inner());
+        let fragment = matches!(event, Event::Text { .. });
+        if fragment && *missing {
+            return;
+        }
+        let reset = matches!(event, Event::ToolStarted { .. });
+        if tx.try_send(event).is_ok() {
+            if reset {
+                *missing = false;
+            }
+        } else if fragment || reset {
+            *missing = true;
+        }
+    };
+    (send, rx)
+}
+
 /// Buffer partial lines until redaction sees the entire credential.
 #[derive(Default)]
 pub(super) struct Activity {
@@ -107,6 +134,38 @@ mod tests {
         assert!(a.status(t, false).contains("1 tools  1 errors  1 checks"));
         assert_eq!(a.status(t, true), "Cancelling…");
     }
+    #[test]
+    fn queue_overflow_never_exposes_a_credential_suffix() {
+        let (send, mut rx) = activity_channel();
+        let mut activity = Activity::default();
+        for _ in 0..64 {
+            send(Event::Text {
+                delta: "ok\n".into(),
+            });
+        }
+        send(Event::Text {
+            delta: "Bearer ".into(),
+        });
+        while let Ok(event) = rx.try_recv() {
+            activity.apply(event);
+        }
+        send(Event::Text {
+            delta: "must-stay-hidden\n".into(),
+        });
+        assert!(rx.try_recv().is_err());
+        send(Event::ToolStarted {
+            id: "1".into(),
+            name: "read_file".into(),
+        });
+        send(Event::Text {
+            delta: "next response\n".into(),
+        });
+        while let Ok(event) = rx.try_recv() {
+            activity.apply(event);
+        }
+        assert_eq!(activity.preview, "next response\n");
+    }
+
     #[test]
     fn only_complete_redacted_lines_are_visible() {
         let mut a = Activity::default();

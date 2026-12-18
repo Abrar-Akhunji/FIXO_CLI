@@ -15,20 +15,74 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::Command,
 };
+const STREAM_LIMIT: usize = 64 * 1024;
+
+#[derive(Default)]
+struct Capture {
+    bytes: std::collections::VecDeque<u8>,
+    total: usize,
+    partial_start: bool,
+}
+
+#[derive(Default)]
+pub struct Stream {
+    pub text: String,
+    pub total: usize,
+    pub start: usize,
+    pub truncated: bool,
+}
+impl Capture {
+    fn append(&mut self, bytes: &[u8]) {
+        self.total = self.total.saturating_add(bytes.len());
+        self.bytes.extend(bytes);
+        let excess = self.bytes.len().saturating_sub(STREAM_LIMIT);
+        if excess > 0 {
+            self.partial_start = self.bytes[excess - 1] != b'\n';
+            self.bytes.drain(..excess);
+        }
+    }
+    fn snapshot(&mut self, running: bool) -> Stream {
+        let mut data: &[u8] = self.bytes.make_contiguous();
+        // Never release a fragment whose prefix could contain a secret label.
+        if self.partial_start {
+            data = data
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(&[][..], |i| &data[i + 1..]);
+        }
+        let start = self.total.saturating_sub(data.len());
+        if running {
+            data = &data[..data.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1)];
+        }
+        Stream {
+            text: String::from_utf8_lossy(data).into_owned(),
+            total: self.total,
+            start,
+            truncated: self.total > STREAM_LIMIT,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
-pub struct Output(Arc<Mutex<Vec<u8>>>);
+pub struct Output(Arc<Mutex<[Capture; 2]>>);
 impl Output {
+    pub fn streams(&self, running: bool) -> [Stream; 2] {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .each_mut()
+            .map(|buf| buf.snapshot(running))
+    }
     pub fn read(&self, offset: usize) -> (String, usize) {
-        let data = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let [out, err] = self.streams(false);
+        let data = format!("{}\n{}", out.text, err.text).trim().to_owned();
         (
-            String::from_utf8_lossy(&data[offset.min(data.len())..]).into_owned(),
+            data[data.ceil_char_boundary(offset.min(data.len()))..].to_owned(),
             data.len(),
         )
     }
-    fn push(&self, bytes: &[u8]) {
-        let mut data = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let keep = bytes.len().min(65536 - data.len());
-        data.extend_from_slice(&bytes[..keep]);
+    fn push(&self, stderr: bool, bytes: &[u8]) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())[usize::from(stderr)].append(bytes);
     }
 }
 use tokio_util::sync::CancellationToken;
@@ -264,8 +318,13 @@ impl Policy {
                 drop(group);
                 status
             };
-            let wait =
-                async { tokio::join!(exit, capture(stdout, &output), capture(stderr, &output)) };
+            let wait = async {
+                tokio::join!(
+                    exit,
+                    capture(stdout, &output, false),
+                    capture(stderr, &output, true)
+                )
+            };
             tokio::select! {
             biased;
             _=cancel.cancelled()=>res.cancelled=true,
@@ -284,7 +343,7 @@ impl Policy {
         res
     }
 }
-async fn capture<R: AsyncRead + Unpin>(stream: Option<R>, output: &Output) -> String {
+async fn capture<R: AsyncRead + Unpin>(stream: Option<R>, output: &Output, stderr: bool) -> String {
     let Some(mut stream) = stream else {
         return String::new();
     };
@@ -294,8 +353,8 @@ async fn capture<R: AsyncRead + Unpin>(stream: Option<R>, output: &Output) -> St
         if n == 0 {
             break;
         }
-        output.push(&buf[..n]);
-        let keep = n.min(65536 - result.len());
+        output.push(stderr, &buf[..n]);
+        let keep = n.min(STREAM_LIMIT - result.len());
         result.extend_from_slice(&buf[..keep]);
     }
     String::from_utf8_lossy(&result).into_owned()
@@ -367,6 +426,22 @@ impl Drop for Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stream_snapshots_keep_complete_recent_lines_and_independent_counters() {
+        let log = Output::default();
+        log.push(false, b"bearer ");
+        log.push(true, b"error\n");
+        log.push(false, &vec![b'a'; STREAM_LIMIT + 172]);
+        assert!(log.streams(true)[0].text.is_empty());
+        log.push(false, "\nlatest 消息\npart".as_bytes());
+        let [out, err] = log.streams(true);
+        assert_eq!(out.text, "latest 消息\n");
+        assert!(out.truncated && out.total > STREAM_LIMIT);
+        assert_eq!(err.text, "error\n");
+        assert_eq!(err.total, 6);
+        assert!(!err.truncated);
+        assert_eq!(log.streams(false)[0].text, "latest 消息\npart");
+    }
     #[tokio::test]
     async fn cancellation_blocks_start() -> Result<()> {
         let dir = tempfile::tempdir()?;

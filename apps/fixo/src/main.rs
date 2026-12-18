@@ -21,14 +21,26 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+fn parse_mode(input: &str) -> std::result::Result<AgentMode, String> {
+    match input.to_ascii_lowercase().as_str() {
+        "build" => Ok(AgentMode::Build),
+        "plan" => Ok(AgentMode::Plan),
+        "explore" => Ok(AgentMode::Explore),
+        "scout" => Ok(AgentMode::Scout),
+        _ => Err("use PLAN, BUILD, EXPLORE or SCOUT".into()),
+    }
+}
 #[derive(Parser)]
 #[command(
     name = "fixo-rs",
     version,
     about = "FIXO native preview",
-    after_help = "Local commands: doctor, verify --check <command>, migrate [--dry-run|--status|--rollback], sessions, providers, undo <id>, worktree list|create|merge|remove|delete-branch. Use --model and FIXO_API_KEY for agent tasks."
+    after_help = "Local commands: setup --provider ID --model MODEL, provider login ID, doctor, verify --check <command>, migrate [--dry-run|--status|--rollback], sessions, providers, undo <id>, worktree list|create|merge|remove|delete-branch. Use --model and FIXO_API_KEY for agent tasks."
 )]
 struct Args {
+    /// Starting task mode. SCOUT exposes only explicitly approved web tools.
+    #[arg(long,value_parser=parse_mode,default_value="build")]
+    mode: AgentMode,
     #[arg(short, long)]
     verbose: bool,
     /// Accept low-risk actions. Does not grant file writes or project trust.
@@ -70,7 +82,7 @@ struct Args {
     diagnose: bool,
     #[arg(long,value_parser=clap::value_parser!(u32).range(1..=1000))]
     max_turns: Option<u32>,
-    #[arg(long,value_parser=["guard","os-sandbox"])]
+    #[arg(long,value_parser=["guard","os-sandbox","strict","devbox","read-only"])]
     sandbox_mode: Option<String>,
     #[arg(long,value_parser=["devbox","strict","read-only"])]
     sandbox_profile: Option<String>,
@@ -84,18 +96,24 @@ struct Args {
     /// Authorize exactly one relative filename. Repeat for other files.
     #[arg(long)]
     allow_edit: Vec<PathBuf>,
-    /// Check supported language syntax with Tree-sitter before writing.
-    #[arg(long,default_value="warn",value_parser=["off","warn","block"])]
-    syntax_check: String,
+    /// Check syntax before writes. sandbox-mock also requires --allow-lsp and valid server diagnostics.
+    #[arg(long,value_parser=["off","warn","block","sandbox-mock"])]
+    syntax_check: Option<String>,
     /// Limit estimated conversation tokens. Tool definitions and system text are separate.
     #[arg(long,default_value_t=64000,value_parser=clap::value_parser!(u32).range(1024..=1_000_000))]
     context_tokens: u32,
+    /// Resume a cut text response on the same provider. Never retries a tool call.
+    #[arg(long,value_parser=clap::value_parser!(u8).range(0..=3))]
+    stream_resume_attempts: Option<u8>,
     /// Permit up to three one-level workers using the selected model.
     #[arg(long,default_value_t=0,value_parser=clap::value_parser!(u8).range(0..=3))]
     workers: u8,
     /// Retry failed checks after bounded model-assisted repairs.
     #[arg(long,default_value_t=0,value_parser=clap::value_parser!(u8).range(0..=3))]
     repair_attempts: u8,
+    /// Restore journalled file edits on failed, unverified, or cancelled tasks.
+    #[arg(long,conflicts_with_all=["allow_commit","allow_push","allow_pr"])]
+    rollback_on_failure: bool,
     /// Allow creation of this named local Git branch in a clean repository.
     #[arg(long)]
     allow_branch: Option<String>,
@@ -141,6 +159,9 @@ struct Args {
     /// Copy one provider key to the OS credential store. Never changes v1.
     #[arg(long)]
     credentials: Option<String>,
+    /// Store recent single-line prompts for this workspace for Ctrl+R.
+    #[arg(long)]
+    save_history: bool,
     #[arg(long)]
     inline: bool,
     #[arg(value_name = "TASK")]
@@ -292,12 +313,13 @@ impl Client<'_> {
         emit: &fixo_core::Publish<'_>,
         approvals: Option<tokio::sync::mpsc::Sender<fixo_core::EditPrompt>>,
     ) -> Result<RunResult> {
-        let routes = self.store.preference("routing")?;
+        let routes = self.routes()?;
         let tier = self.args.tier.as_deref().unwrap_or("default");
         let model = self
             .args
             .model
-            .as_deref()
+            .as_ref()
+            .and(self.settings.model.as_deref())
             .or_else(|| self.args.tier.as_ref().and_then(|_| routes[tier].as_str()))
             .or(self.settings.model.as_deref())
             .or_else(|| routes["default"].as_str())
@@ -309,51 +331,65 @@ impl Client<'_> {
             provider =
                 provider.with_fallback(name, self.connection(name, fallback, None, true)?)?;
         }
-        let provider = provider.with_images(std::mem::take(&mut self.images));
+        let provider = provider
+            .with_resume(
+                self.args
+                    .stream_resume_attempts
+                    .unwrap_or(self.settings.stream_resume_attempts),
+            )
+            .with_images(if mode == AgentMode::Scout {
+                vec![]
+            } else {
+                std::mem::take(&mut self.images)
+            });
         let grants = if self.policy.isolate && self.policy.profile != Profile::Devbox {
             &[][..]
         } else {
             self.args.allow_edit.as_slice()
         };
         let rules = fixo_tools::Rules::load(self.home, self.root)?;
-        let mut context =
-            fixo_config::project_instructions(self.home, self.root, self.args.trust_project);
-        let ws = fixo_workspace::Workspace::new(self.root)?;
-        if !self.active_skills.is_empty() {
-            let skills = fixo_integrations::skills(self.home, self.root, self.args.trust_project)?;
-            ensure!(self.active_skills.len() <= 8, "select at most eight skills");
-            for id in &self.active_skills {
-                let body = skills
-                    .get(id)
-                    .with_context(|| format!("skill {id} is unavailable"))?;
+        let mut context = String::new();
+        if mode != AgentMode::Scout {
+            context =
+                fixo_config::project_instructions(self.home, self.root, self.args.trust_project);
+            let ws = fixo_workspace::Workspace::new(self.root)?;
+            if !self.active_skills.is_empty() {
+                let skills =
+                    fixo_integrations::skills(self.home, self.root, self.args.trust_project)?;
+                ensure!(self.active_skills.len() <= 8, "select at most eight skills");
+                for id in &self.active_skills {
+                    let body = skills
+                        .get(id)
+                        .with_context(|| format!("skill {id} is unavailable"))?;
+                    ensure!(
+                        context.len() + body.len() <= 256_000,
+                        "skill context exceeds 256 KB"
+                    );
+                    context.push_str(&format!(
+                        "\nUser-selected skill {id} (never grants permissions)\n{body}\n"
+                    ));
+                }
+            }
+            for path in &self.selected {
+                rules.check("read_file", &path.to_string_lossy())?;
+                let source = ws.inspect(path)?;
                 ensure!(
-                    context.len() + body.len() <= 256_000,
-                    "skill context exceeds 256 KB"
+                    context.len() + source.len() <= 256_000,
+                    "pinned content exceeds 256 KB"
                 );
-                context.push_str(&format!(
-                    "\nUser-selected skill {id} (never grants permissions)\n{body}\n"
+                context.push_str(&format!("\nFile {}\n{source}\n", path.display()));
+            }
+            if self.args.repo_map {
+                let mut index = fixo_tools::index::Index::default();
+                index.refresh_allowed(self.root, &rules)?;
+                context.push_str("\nRepository map (confirm entries by reading files)\n");
+                context.push_str(&index.ranked(
+                    input,
+                    self.args.map_depth.into(),
+                    self.args.map_files.into(),
+                    8192,
                 ));
             }
-        }
-        for path in &self.selected {
-            rules.check("read_file", &path.to_string_lossy())?;
-            let source = ws.inspect(path)?;
-            ensure!(
-                context.len() + source.len() <= 256_000,
-                "pinned content exceeds 256 KB"
-            );
-            context.push_str(&format!("\nFile {}\n{source}\n", path.display()));
-        }
-        if self.args.repo_map {
-            let mut index = fixo_tools::index::Index::default();
-            index.refresh_allowed(self.root, &rules)?;
-            context.push_str("\nRepository map (confirm entries by reading files)\n");
-            context.push_str(&index.ranked(
-                input,
-                self.args.map_depth.into(),
-                self.args.map_files.into(),
-                8192,
-            ));
         }
         let context = display_text(&context);
         let request = Request {
@@ -376,16 +412,22 @@ impl Client<'_> {
             commands: &self.args.allow_command,
             checks: &self.settings.checks,
             policy: self.policy,
-            syntax_check: &self.args.syntax_check,
+            syntax_check: self
+                .args
+                .syntax_check
+                .as_deref()
+                .or(self.settings.syntax_check.as_deref())
+                .unwrap_or("warn"),
             context_tokens: self.args.context_tokens as usize,
             workers: self.args.workers,
             repairs: self.args.repair_attempts,
-            investigation_multiplier: if self.settings.max_turns.is_some() {
-                1
-            } else {
-                3
-            },
-            max_turns: self.settings.max_turns.unwrap_or(100).min(1000),
+            rollback_on_failure: self.args.rollback_on_failure,
+            budget: self
+                .settings
+                .max_turns
+                .map(fixo_core::ToolBudget::explicit)
+                .unwrap_or(self.settings.tool_calls),
+            read_limits: self.settings.read_limits,
             cancel,
         };
         fixo_agent::run(request, &provider, &self.store, emit).await
@@ -407,18 +449,31 @@ impl Client<'_> {
             || !io::stdout().is_terminal()
             || matches!(env::var("FIXO_UI").as_deref(), Ok("inline" | "readline"));
         let mut screen = fixo_tui::Screen::open(inline)?;
+        let history_key = format!(
+            "history-{}",
+            fixo_workspace::digest(self.root.canonicalize()?.as_os_str().as_encoded_bytes())
+        );
+        if !inline && self.args.save_history {
+            let history = self.store.preference(&history_key)?;
+            if !history.is_null() {
+                screen.set_history(serde_json::from_value(history)?);
+            }
+        }
         screen.push(if inline {
             "FIXO Rust preview · /help for commands · edits require --allow-edit"
         } else {
             "FIXO Rust preview · /help for commands · review file edits before applying"
         });
+        if self.settings.model.is_none() {
+            screen.push("Choose a model with /model ID or /providers use ID MODEL. Use setup to save defaults.");
+        }
         let mut resume = self.args.resume.clone();
         if let Some(id) = &resume {
             let (id, history) = self.store.session(self.root, id)?;
             screen.push(&format!("Resumed {id} · {} messages", history.len()));
             resume = Some(id);
         }
-        let mut mode = AgentMode::Build;
+        let mut mode = self.args.mode;
         let mut index = fixo_tools::index::Index::default();
         let mut recurring = loops::Loops::default();
         loop {
@@ -427,20 +482,27 @@ impl Client<'_> {
                 self.settings.provider.as_deref().unwrap_or("openai"),
                 self.settings.model.as_deref().unwrap_or("no model")
             );
-            let (input, timer) = match screen.read(&title, recurring.deadline())? {
-                fixo_tui::Input::Line(line) => (line, false),
-                fixo_tui::Input::Closed => break,
-                fixo_tui::Input::Timeout => {
-                    let Some(task) = recurring.due(std::time::Instant::now()) else {
-                        continue;
-                    };
-                    screen.push(&format!("Scheduled read-only task   {task}"));
-                    (task, true)
-                }
-            };
+            let (input, timer) =
+                match screen.read(&title, recurring.deadline(), commands::HELP, |prefix| {
+                    self.complete_paths(prefix)
+                })? {
+                    fixo_tui::Input::Line(line) => (line, false),
+                    fixo_tui::Input::Closed => break,
+                    fixo_tui::Input::Timeout => {
+                        let Some(task) = recurring.due(std::time::Instant::now()) else {
+                            continue;
+                        };
+                        screen.push(&format!("Scheduled read-only task   {task}"));
+                        (task, true)
+                    }
+                };
             let input = input.trim();
             if input.is_empty() {
                 continue;
+            }
+            if !timer && !inline && self.args.save_history {
+                self.store
+                    .set_preference(&history_key, &json!(screen.history()))?;
             }
             let (cmd, arg) = input.split_once(' ').unwrap_or((input, ""));
             if !inline && matches!(cmd, "/sessions" | "/session" | "/resume") && arg.is_empty() {
@@ -505,10 +567,7 @@ impl Client<'_> {
             let mut repair = None;
             if matches!(cmd, "/test" | "/fix-tests") {
                 let token = CancellationToken::new();
-                let (tx, rx) = tokio::sync::mpsc::channel(32);
-                let emit = move |e| {
-                    let _ = tx.try_send(e);
-                };
+                let (emit, rx) = fixo_tui::activity_channel();
                 let work = async {
                     fixo_verification::verify(
                         self.root,
@@ -549,6 +608,12 @@ impl Client<'_> {
             let local: Result<Option<String>> = (|| {
                 Ok(Some(match cmd {
                     "/help" => commands::HELP.into(),
+                    "/history" => {
+                        ensure!(arg == "clear", "use Ctrl+R to search or /history clear");
+                        screen.set_history(Vec::new());
+                        self.store.set_preference(&history_key, &json!([]))?;
+                        "Prompt history cleared".into()
+                    }
                     "/fix-tests" => return Ok(None),
                     "/fix-ci" => {
                         "Paste CI output into a task or pin a saved log with /select PATH.".into()
@@ -663,7 +728,16 @@ impl Client<'_> {
                     }
                     "/todo" => self.todo(arg, mode)?,
                     "/skills" => self.skill(arg)?,
-                    "/providers" => providers::names(self.home)?.join(" · "),
+                    "/providers" if matches!(arg, "" | "list") => {
+                        providers::names(self.home)?.join(" · ")
+                    }
+                    "/providers" => {
+                        let message = self.switch_provider(arg)?;
+                        resume = None;
+                        recurring = loops::Loops::default();
+                        screen.clear();
+                        message
+                    }
                     "/model" => {
                         if !arg.is_empty() {
                             self.settings.model = Some(arg.to_owned())
@@ -671,12 +745,12 @@ impl Client<'_> {
                         self.settings.model.clone().unwrap_or_default()
                     }
                     "/mode" => {
-                        mode = match arg.to_ascii_lowercase().as_str() {
-                            "plan" => AgentMode::Plan,
-                            "build" => AgentMode::Build,
-                            "explore" => AgentMode::Explore,
-                            _ => bail!("use PLAN, BUILD or EXPLORE"),
-                        };
+                        let next = parse_mode(arg).map_err(anyhow::Error::msg)?;
+                        if next != mode && (mode == AgentMode::Scout || next == AgentMode::Scout) {
+                            resume = None;
+                            screen.clear();
+                        }
+                        mode = next;
                         format!("Mode {mode:?}")
                     }
                     "/view-plan" => {
@@ -707,10 +781,7 @@ impl Client<'_> {
                 break;
             }
             let token = CancellationToken::new();
-            let (tx, rx) = tokio::sync::mpsc::channel(64);
-            let emit = move |e| {
-                let _ = tx.try_send(e);
-            };
+            let (emit, rx) = fixo_tui::activity_channel();
             let saved_images = if timer {
                 std::mem::take(&mut self.images)
             } else {
@@ -770,6 +841,18 @@ async fn start(args: &Args) -> Result<u8> {
         return Ok(args.info(doctor()));
     }
     let home = state_root()?;
+    if local == "setup" {
+        return Ok(args.info(providers::setup(&home, args)?));
+    }
+    if args.task.is_empty()
+        && args.words.first().is_some_and(|s| s == "provider")
+        && args
+            .words
+            .get(1)
+            .is_some_and(|s| s == "login" || s == "logout")
+    {
+        return Ok(args.info(providers::credential(&home, args)?));
+    }
     if local == "providers" {
         return Ok(args.info(json!(providers::names(&home)?)));
     }
@@ -812,7 +895,9 @@ async fn start(args: &Args) -> Result<u8> {
         "migration flags require migrate"
     );
     root_check(&root, &home)?;
-    let mut settings = Settings::load(&home, &root, args.trust_project)?;
+    let saved = providers::saved(&home)?;
+    let preferred = saved["provider"].as_str().zip(saved["model"].as_str());
+    let mut settings = Settings::load_with_selection(&home, &root, args.trust_project, preferred)?;
     if let Some(m) = &args.model {
         settings.model = Some(m.clone())
     }
@@ -840,15 +925,31 @@ async fn start(args: &Args) -> Result<u8> {
         rules.check("run_command", cmd)?;
         rules.check("run_command_async", cmd)?;
     }
-    let profile = match args.sandbox_profile.as_deref() {
+    let mode = args.sandbox_mode.as_deref();
+    let named = mode.filter(|m| matches!(*m, "strict" | "devbox" | "read-only"));
+    ensure!(
+        named.is_none()
+            || args
+                .sandbox_profile
+                .as_deref()
+                .is_none_or(|p| Some(p) == named),
+        "conflicting sandbox profiles"
+    );
+    let profile = match named.or(args.sandbox_profile.as_deref()) {
         Some("strict") => Profile::Strict,
         Some("read-only") => Profile::ReadOnly,
         Some("devbox") => Profile::Devbox,
         _ => settings.profile,
     };
+    let profile = match (settings.os_sandbox, settings.profile, profile) {
+        (true, Profile::Strict, _) => Profile::Strict,
+        (true, Profile::ReadOnly, Profile::Devbox) => Profile::ReadOnly,
+        _ => profile,
+    };
     let policy = Policy {
         isolate: settings.os_sandbox
-            || args.sandbox_mode.as_deref() == Some("os-sandbox")
+            || mode == Some("os-sandbox")
+            || named.is_some()
             || args.sandbox_profile.is_some(),
         profile,
     };
@@ -929,7 +1030,7 @@ async fn start(args: &Args) -> Result<u8> {
     if local == "todo" || local.starts_with("todo ") {
         return Ok(args.info(json!(c.todo(
             local.strip_prefix("todo").unwrap_or_default().trim(),
-            AgentMode::Build
+            args.mode
         )?)));
     }
     if local == "/view-plan" {
@@ -947,7 +1048,7 @@ async fn start(args: &Args) -> Result<u8> {
         .task(
             &input,
             args.resume.as_deref(),
-            AgentMode::Build,
+            args.mode,
             &token,
             &emit,
             None,

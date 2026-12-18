@@ -97,6 +97,10 @@ pub fn import(home: &Path, provider: &str) -> Result<()> {
     )?;
     let doc: Value = serde_json::from_str(&input).context("invalid provider file")?;
     let value = if proxy {
+        ensure!(
+            fixo_core::uses_default_proxy(&doc),
+            "custom proxy key cannot be imported into the built-in proxy account, register the endpoint and use provider login"
+        );
         &doc["freellmapi_api_key"]
     } else {
         &doc[provider]["apiKey"]
@@ -109,25 +113,62 @@ pub fn import(home: &Path, provider: &str) -> Result<()> {
 }
 fn save_key(home: &Path, value: &Value, provider: &str) -> Result<()> {
     let secret = decode(home, value.as_str().context("provider not present")?)?;
-    if let Some(current) = get(provider)? {
-        ensure!(
-            current.as_str() == secret.as_str(),
-            "different credential already exists, refusing to overwrite"
-        );
-        return Ok(());
-    }
-    entry(provider)?
-        .set_password(&secret)
-        .context("could not save credential")?;
+    save_entry(&entry(provider)?, &secret)
+}
+fn save_entry(vault: &Entry, secret: &str) -> Result<()> {
     ensure!(
-        get(provider)?.as_deref() == Some(secret.as_str()),
-        "credential readback failed"
+        !secret.is_empty()
+            && secret.len() <= 8192
+            && !secret.chars().any(char::is_whitespace)
+            && !secret.chars().any(char::is_control),
+        "expected a single nonempty API key up to 8192 bytes"
     );
+    match vault.get_password() {
+        Ok(current) => {
+            ensure!(
+                Zeroizing::new(current).as_str() == secret,
+                "different credential already exists, refusing to overwrite"
+            );
+            return Ok(());
+        }
+        Err(keyring::Error::NoEntry) => {}
+        Err(_) => bail!("OS credential store unavailable, use FIXO_API_KEY"),
+    }
+    vault
+        .set_password(secret)
+        .context("could not save credential")?;
+    let readback = Zeroizing::new(vault.get_password().context("credential readback failed")?);
+    ensure!(readback.as_str() == secret, "credential readback failed");
     Ok(())
+}
+pub fn login(provider: &str, read: impl FnOnce(&mut String) -> Result<()>) -> Result<()> {
+    let mut secret = Zeroizing::new(String::new());
+    read(&mut secret)?;
+    save_entry(&entry(provider)?, secret.trim())
+}
+pub fn logout(provider: &str) -> Result<()> {
+    match entry(provider)?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(_) => bail!("could not delete the v2 credential"),
+    }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn credentials_are_verified_and_cannot_be_overwritten() -> Result<()> {
+        let vault = Entry::new_with_credential(Box::<keyring::mock::MockCredential>::default());
+        for invalid in ["", " first", "first\nsecond"] {
+            assert!(save_entry(&vault, invalid).is_err());
+        }
+        save_entry(&vault, "fixture")?;
+        save_entry(&vault, "fixture")?;
+        assert!(save_entry(&vault, "different").is_err());
+        assert_eq!(vault.get_password()?, "fixture");
+        vault.delete_credential()?;
+        assert!(matches!(vault.get_password(), Err(keyring::Error::NoEntry)));
+        Ok(())
+    }
     #[test]
     fn legacy_round_trip_and_wrong_key() -> Result<()> {
         let home = tempfile::tempdir()?;

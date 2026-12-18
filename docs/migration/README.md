@@ -39,11 +39,20 @@ Use the full executable path if it is outside PATH. Supply the actual revision r
 
 ## Provider configuration
 
+- Run `setup` in a terminal to choose a provider and enter a model ID, or use `setup --provider ID --model MODEL`. The selection is saved under the state root. An explicit v2 provider, model or endpoint takes precedence. Environment and CLI overrides apply to the current process.
+- Use `provider login ID` for a hidden prompt or pipe a single key on standard input. `provider logout ID confirm` removes the v2 credential. A saved custom provider requires explicit `--provider ID` or `FIXO_PROVIDER` when using the generic `FIXO_API_KEY`. A legacy custom proxy key cannot be imported into the built-in proxy account. Register that endpoint under a new ID and log in separately.
+- `/providers use ID MODEL` starts a fresh conversation, clears pinned files, queued images and selected skills, and stops scheduled loops. Restart without endpoint, generic key, tier or fallback overrides to switch. Explicitly resuming a previous conversation still shares its history with the selected provider.
 - Register a named endpoint with `provider add ID URL openai` or `provider add ID URL anthropic`. Use `--provider ID` with an explicit model. An existing ID cannot silently change endpoint or protocol.
 - Run `migrate --custom-provider ID --dry-run` to inspect a v1 definition. Omit the dry-run flag to import only the name, display label, endpoint and protocol. Use `migrate --credentials ID` separately to import the matching key. Each custom key is bound to the registered ID, URL and protocol.
 - Only set `--fallback-provider ID --fallback-model MODEL` if you want that other provider to receive your task, selected files, images, history and tool results. Use `FIXO_FALLBACK_API_KEY` or the fallback provider’s own saved credential. The primary endpoint override and generic key are never forwarded. The task switches for a connection failure, cooldown or temporary HTTP error after eligible retries. Interrupted streams, decoding errors and authentication failures do not trigger this switch. The result records any fallback used.
 
+- `--stream-resume-attempts N` allows 0 to 3 continuations on the same provider for partial text at a complete event boundary. Additional requests may incur charges. Interrupted tool calls and incomplete events are never continued. The default is zero unless the imported v1 stream preference selects automatic recovery or v2 settings enable it.
+
 ## Native workflows
+
+- Set `--mode build|plan|explore|scout` or use `/mode`. EXPLORE is read-only. SCOUT exposes only approved web tools and omits pinned files, skills, images, project instructions and the repository map. Switching into or out of SCOUT clears the active conversation. Avoid explicitly resuming confidential history for a web task.
+- In the full-screen composer, Tab completes slash commands and `@path` tokens. Ctrl+R searches recent input. `--save-history` stores up to 500 filtered single-line entries per workspace. Avoid entering secrets. `/history clear` clears composer history separately from session transcripts.
+- Use `--rollback-on-failure` to restore journalled file edits on failed, unchecked or cancelled runs. Requests awaiting input keep their changes. The original nonzero status is preserved. Inspect `rolled_back` or `rollback_error` in the result. A conflicting external change stops restoration. This does not reverse shell commands, Git commits, pushes or pull requests. Without the flag use `undo ID` manually.
 
 - Run `models` or `/model list` to query the chosen provider. A failed request can fall back to a list cached for less than 24 hours, scoped to the endpoint. The result labels the source. Set a tier with `/model-routing fast MODEL` and select it with `--tier fast`. The explicit model flag wins.
 - `/map QUERY` ranks paths and declarations by query terms and import frequency. `--repo-map` sends a map of up to 8192 bytes with each prompt. `--map-depth` and `--map-files` limit depth and files per directory. Use `/skills show ID`, `/skills use ID` and `/skills clear` to manage the selected skill context. The one-shot equivalent is `--skill ID`. Project skills require trust.
@@ -52,9 +61,10 @@ Use the full executable path if it is outside PATH. Supply the actual revision r
 - Run `/plan TASK`, review `/view-plan`, then use `/run-plan REVISION` with explicit edit grants. The host checks the revision and hashes of inspected files. Saving a new plan replaces its generated phase todos and retains manual items. `/todo help` lists local operations. `/forget confirm` clears native workspace notes and hides imported facts. Archived v1 data remains on disk.
 - `/snapshot NAME`, `/rewind TURN` and `/compact` create separate conversation histories. Rewind and compact switch to the new history. `/runs`, `/log ID`, `/show-run ID` and `/usage` expose history, results and provider-reported usage. `/context` estimates conversation tokens. `--context-tokens` defaults to 64000 and excludes the system prompt and tool definitions. Oversized history is projected without altering the original messages.
 - View tracked changes with `diff ID` or `/diff ID`. `/diff` alone shows the Git diff against HEAD. Undo checks expected contents, including the expected absence of deleted paths. It covers native file tools only. External programs, Git commits and remote operations have independent effects. An interrupted session starts with an incomplete result and keeps completed tool groups. Before publishing a file change, the host records its expected transition in SQLite. On interruption, `diff ID` and `undo ID` compare the path against the before and after hashes. A different value stops recovery. Undo skips files it already restored. This does not recover changes made by shell processes or protect against disk failure.
-- `/test` runs approved checks. `/fix-tests` offers failing output to the model with the existing edit grants. `--repair-attempts N` permits up to three rounds after failed edit verification. Prior failures are retained separately from the final checks. `--workers N` allows up to three one-level delegations. Only read-only workers can run in the background. Child edits use the parent's ledger and final checks. A worker can set `dependsOn` to as many as four earlier job IDs. Missing or unsuccessful prerequisites prevent startup. `jobs ID` and `/jobs ID` show the last saved status and redacted output tail per job. Unfinished entries are checkpoints and never restart processes.
+- `/test` runs approved checks. `/fix-tests` offers failing output to the model with the existing edit grants. `--repair-attempts N` permits up to three rounds after failed edit verification. Prior failures are retained separately from the final checks. `--workers N` allows up to three one-level delegations. Only read-only workers can run in the background. Child edits use the parent's ledger and final checks. A worker can set `dependsOn` to as many as four earlier job IDs. Missing or unsuccessful prerequisites prevent startup. `jobs ID` and `/jobs ID` show the last saved status and redacted output tail per job. Unfinished entries are checkpoints and never restart processes. The model receives running job IDs on each request and each terminal status once. Command jobs retain 64 KiB per stream. Polling reports total byte counts, overflow flags and per-stream deltas. A clipped or incomplete line can be withheld to avoid exposing a partial credential. Large tool responses and saved previews include `previewTruncated` when shortened.
 - `/loop 30s PROMPT` schedules read-only prompts for this terminal session, with a five second minimum. Use `/loop list` and `/loop stop all`. These prompts can consume provider credits. `/edit ID` loads a bracketed paste into the composer. `/telemetry on` stores up to 1000 local outcome and count samples. It never posts them to a server.
 
+- `--syntax-check sandbox-mock` requires `--allow-lsp` and valid language server diagnostics before native writes, including worker writes. Missing or malformed diagnostics and reported errors block those edits. Warnings alone are permitted. This check is independent of OS isolation.
 - With `--allow-lsp`, up to three BUILD file reads can include a list of references in other files. The optional lookup has a 1.5 second deadline per file. It uses up to four declarations and omits hidden paths, denied files and results outside the workspace. Explicit LSP tools have their own timeout. With LSP enabled, `--syntax-check warn` and `block` also send the proposed content to the language server before saving. Block rejects reported errors. When diagnostics are unavailable after two seconds the host reports that fact to the model and relies on its local syntax policy. File access and prior content are checked again before writing.
 - Use `--trust-project worktree list` to inspect local checkouts. `worktree create BRANCH [BASE [NAME]]` creates a clean sibling checkout. `worktree merge BRANCH [NAME]` only fast-forwards, `worktree remove BRANCH [NAME]` refuses even ignored files and `worktree delete-branch BRANCH` requires a merged branch. Supply `--trust-project` on every call. No model output creates, merges, or removes a checkout. These operations require a trusted repository and run outside OS isolation.
 
@@ -83,7 +93,18 @@ The first session-backed invocation imports both session formats, JSON and SQLit
 - `migrate --status` reports imported session count.
 - `migrate --rollback` removes imported rows only and prevents another automatic import. Native sessions, native notes and separately imported credentials remain. To resume using v1, run the existing npm command.
 - `migrate --credentials NAME` separately copies a built-in provider credential to the OS store. It refuses a conflicting entry. The Linux native keyring can be session-scoped. Test store availability on the target host. The automated tests use synthetic encrypted fixtures and never access personal provider keys.
-- v2 reads a subset of legacy settings when no v2 settings file exists. Configure `v2/settings.json` under the selected state root for explicit overrides. Some v1 preferences still need manual conversion.
+- v2 reads legacy model selection, routing, stream recovery, tool budgets, large-file limits and pre-save preferences when `v2/settings.json` is absent. An existing v1 isolation requirement still applies with v2 settings. `--sandbox-mode strict|read-only|devbox` enables OS isolation and cannot weaken that requirement.
+- Example `v2/settings.json` under the state root using the default tool and read limits
+
+```json
+{
+  "tool_calls": {"softLimit": 50, "hardLimit": 100, "autoExtend": true, "investigationMultiplier": 3},
+  "read_limits": {"largeFileGateBytes": 15360, "largeFileGateLines": 350, "predictiveBudgetPct": 0.85},
+  "syntax_check": "warn",
+  "stream_resume_attempts": 0,
+  "model_routing": {}
+}
+```
 
 ## Maintenance and acceptance
 
@@ -103,11 +124,13 @@ After the release build, `package-preview` produces an unsigned host directory u
 
 The native test fixture binds a loopback socket. No live provider or billing is needed. The startup utility times 20 fresh processes per command, discarding a warm-up. Keep network and model timing separate.
 
+`cargo run --locked -p xtask -- contracts` prints the legacy tool argument inventory. The parity check compares it with [the captured schemas](tool-contracts.json). The native tests also check all 33 tool names, 71 argument names and types, and required fields. These checks cover the schema separately from tool behavior.
+
 The [compatibility inventory](parity.json) tracks the v1 definitions, command entries, flags, provider names and test files. Its test-file entries represent whole suites. It does not yet track individual cases, every setting or shortcut. `parity` checks the reference inventory and requires a named native test for every partial and accepted entry. Partial rows indicate work in progress. A named test is evidence for that behavior only. `release-gate` must fail until all entries have acceptance evidence. It is a necessary condition, not certification of the other release gates.
 
 ### Work before cutover
 
 1. Close the remaining permission, crash recovery, credential migration, sandbox and native process control gaps. Run the Windows AppContainer and Job Object tests on both native architectures and exercise Linux namespace isolation.
-2. Complete the remaining behavior gaps. These include long-lived background processes, automatic worker worktree isolation, stream interruption recovery, full terminal workflows and migration of existing extensions. Reconcile all prior suites with native negative controls.
+2. Complete the remaining behavior gaps. These include long-lived background processes, automatic worker worktree isolation, broader stream recovery tests, full terminal workflows and migration of existing extensions. Reconcile all prior suites with native negative controls.
 3. Finish terminal command parity, dialogs, history management, inline accessibility and interactive acceptance. Compare full runs with the frozen reference including negative controls and real-provider tests.
 4. Run the dependency audits, cross-platform benchmarks and independent accuracy evaluation. Validate packaging, signatures, installers and rollback before switching npm aliases or retiring TypeScript. No publication or deployment is performed by the preview workflow.

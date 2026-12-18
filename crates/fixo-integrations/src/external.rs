@@ -329,6 +329,7 @@ async fn open_document(
 
 #[derive(Debug, Default)]
 pub struct Diagnostics {
+    pub malformed: bool,
     pub errors: usize,
     pub summaries: Vec<String>,
 }
@@ -339,6 +340,7 @@ fn normalize(diagnostics: &Value) -> Result<Diagnostics> {
     let mut report = Diagnostics::default();
     for item in items {
         let Some(message) = item["message"].as_str().filter(|m| !m.is_empty()) else {
+            report.malformed = true;
             continue;
         };
         let code = item["severity"].as_u64().unwrap_or(1);
@@ -347,7 +349,10 @@ fn normalize(diagnostics: &Value) -> Result<Diagnostics> {
             2 => "warning",
             3 => "information",
             4 => "hint",
-            _ => continue,
+            _ => {
+                report.malformed = true;
+                continue;
+            }
         };
         report.errors += usize::from(code == 1);
         if report.summaries.len() < 12 {
@@ -401,6 +406,12 @@ fn locations(ws: &Workspace, path: &Path, result: &Value) -> Vec<(PathBuf, u32)>
     let Ok(origin) = ws.resolve(path) else {
         return vec![];
     };
+    // A canonical Windows workspace can have a verbatim prefix that file:
+    // URLs do not preserve. Compare paths from the same URI representation.
+    let Ok(root) = reqwest::Url::from_directory_path(ws.root()).and_then(|u| u.to_file_path())
+    else {
+        return vec![];
+    };
     rows.iter()
         .take(128)
         .filter_map(|loc| {
@@ -413,7 +424,7 @@ fn locations(ws: &Workspace, path: &Path, result: &Value) -> Vec<(PathBuf, u32)>
                 return None;
             }
             let file = uri.to_file_path().ok()?;
-            let relative = file.strip_prefix(ws.root()).ok()?;
+            let relative = file.strip_prefix(&root).ok()?;
             let resolved = ws.resolve(relative).ok()?;
             if resolved == origin || !resolved.is_file() {
                 return None;
@@ -468,6 +479,7 @@ mod tests {
         let r = normalize(
             &json!([null,{},{"severity":1,"message":"wrong type","source":"rustc","code":"E001","range":{"start":{"line":2}}},{"severity":2,"message":"unused"},{"severity":4,"message":"hint"}]),
         )?;
+        assert!(r.malformed);
         assert_eq!(r.errors, 1);
         assert_eq!(r.summaries.len(), 3);
         assert!(r.summaries[0].contains("rustc line 3 error"));

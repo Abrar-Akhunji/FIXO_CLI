@@ -80,7 +80,143 @@ pub fn import_key(home: &Path, name: &str) -> Result<()> {
     credentials::import_custom(home, name, &profile, &id)?;
     db.set_preference(&id, &json!(true))
 }
+
+fn identity(home: &Path, name: &str) -> Result<String> {
+    if REGISTRY.iter().any(|r| r.0 == name) {
+        return Ok(name.to_owned());
+    }
+    let db = Store::open(home)?;
+    let profile = db.preference(&format!("provider:{name}"))?;
+    ensure!(!profile.is_null(), "provider not registered");
+    validate(name, &profile)?;
+    Ok(account(name, &profile))
+}
+fn selection(home: &Path, name: &str, model: &str) -> Result<Value> {
+    ensure!(
+        !model.trim().is_empty()
+            && model != "auto"
+            && model.len() <= 512
+            && !model.chars().any(char::is_control),
+        "select an explicit model ID"
+    );
+    let id = identity(home, name)?;
+    Ok(json!({"provider":name,"model":model,"account":id}))
+}
+pub fn saved(home: &Path) -> Result<Value> {
+    if !home.join("v2/state.db").try_exists()? {
+        return Ok(Value::Null);
+    }
+    let saved = Store::open(home)?.preference("default_provider")?;
+    if saved.is_null() {
+        return Ok(saved);
+    }
+    let name = saved["provider"]
+        .as_str()
+        .context("invalid default provider")?;
+    let model = saved["model"].as_str().context("invalid default model")?;
+    ensure!(
+        selection(home, name, model)? == saved,
+        "provider configuration changed, run setup again"
+    );
+    Ok(saved)
+}
+pub fn setup(home: &Path, args: &Args) -> Result<Value> {
+    let interactive = io::stdin().is_terminal() && io::stdout().is_terminal() && !args.machine();
+    let (name, model) = match (&args.provider, &args.model) {
+        (Some(id), Some(model)) => (id.clone(), model.clone()),
+        _ if interactive => {
+            let mut screen = fixo_tui::Screen::open(false)?;
+            let id = if let Some(name) = &args.provider {
+                name.clone()
+            } else {
+                let choices = names(home)?;
+                let at = screen
+                    .choose("Provider", &choices)?
+                    .context("setup cancelled")?;
+                choices[at].clone()
+            };
+            let model = if let Some(model) = &args.model {
+                model.clone()
+            } else {
+                screen
+                    .push("Enter the model ID. Use provider login to save an API key separately.");
+                let fixo_tui::Input::Line(line) =
+                    screen.read(&format!("Provider   {id}"), None, "", |_| vec![])?
+                else {
+                    bail!("setup cancelled")
+                };
+                line.trim().to_owned()
+            };
+            (id, model)
+        }
+        _ => bail!("use setup --provider ID --model MODEL"),
+    };
+    let saved = selection(home, &name, &model)?;
+    Store::open(home)?.set_preference("default_provider", &saved)?;
+    Ok(
+        json!({"provider":name,"model":model,"configured":true,"credential":"Use provider login ID or set an environment key"}),
+    )
+}
+pub fn credential(home: &Path, args: &Args) -> Result<Value> {
+    let [_, action, name, rest @ ..] = args.words.as_slice() else {
+        bail!("provider login ID | provider logout ID confirm")
+    };
+    let id = identity(home, name)?;
+    match action.as_str() {
+        "login" => {
+            ensure!(rest.is_empty(), "never include a key in the command line");
+            credentials::login(&id, |secret| {
+                if io::stdin().is_terminal() {
+                    ensure!(
+                        io::stdout().is_terminal() && !args.machine(),
+                        "pipe a single API key on stdin for noninteractive use"
+                    );
+                    fixo_tui::Screen::open(false)?.secret(name, secret)
+                } else {
+                    use std::io::Read;
+                    io::stdin()
+                        .lock()
+                        .take(8194)
+                        .read_to_string(secret)
+                        .context("reading API key")?;
+                    ensure!(secret.len() < 8194, "credential too long");
+                    Ok(())
+                }
+            })?;
+        }
+        "logout" if rest == ["confirm"] => credentials::logout(&id)?,
+        _ => bail!("use provider login ID or provider logout ID confirm"),
+    }
+    let stored = action == "login";
+    if id != *name {
+        Store::open(home)?.set_preference(&id, &json!(stored))?
+    }
+    Ok(json!({"provider":name,"stored":stored}))
+}
 impl Client<'_> {
+    pub(super) fn switch_provider(&mut self, arg: &str) -> Result<String> {
+        let (name, model) = arg
+            .strip_prefix("use ")
+            .and_then(|s| s.split_once(' '))
+            .context("use /providers use ID MODEL")?;
+        ensure!(
+            self.settings.endpoint.is_none() && env::var_os("FIXO_API_KEY").is_none(),
+            "remove endpoint and generic API key overrides before switching providers"
+        );
+        ensure!(
+            self.args.tier.is_none() && self.args.fallback_provider.is_none(),
+            "restart without routing or fallback flags to switch providers"
+        );
+        selection(self.home, name, model)?;
+        self.settings.legacy_custom_proxy = false;
+        self.settings.provider = Some(name.into());
+        self.settings.model = Some(model.into());
+        self.selected.clear();
+        self.images.clear();
+        self.active_skills.clear();
+        Ok(format!("New conversation   {name} / {model}"))
+    }
+
     pub(super) fn connection(
         &self,
         name: &str,
@@ -95,7 +231,18 @@ impl Client<'_> {
         })
         .ok();
         let custom = !REGISTRY.iter().any(|r| r.0 == name);
+        let explicit = fallback
+            || self.args.provider.as_deref() == Some(name)
+            || env::var("FIXO_PROVIDER").as_deref() == Ok(name);
+        ensure!(
+            name != "proxy" || !self.settings.legacy_custom_proxy || endpoint.is_some() || explicit,
+            "legacy custom proxy detected, register that endpoint or select a provider explicitly"
+        );
         if custom && endpoint.is_none() {
+            ensure!(
+                env_key.is_none() || explicit,
+                "select the custom provider explicitly with --provider before using FIXO_API_KEY"
+            );
             let profile = self.store.preference(&format!("provider:{name}"))?;
             ensure!(
                 !profile.is_null(),
