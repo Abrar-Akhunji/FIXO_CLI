@@ -823,9 +823,9 @@
   },
   "test:src/__tests__/credential-vault.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "replaced",
     "test": "crates/fixo-storage/src/credentials.rs",
-    "case": "legacy_round_trip_and_wrong_key"
+    "case": "scoped_vault_reads_isolate_concurrent_consumers_and_propagate_errors"
   },
   "test:src/__tests__/dashboard.test.ts": {
     "owner": "parity",
@@ -1039,9 +1039,9 @@
   },
   "test:src/__tests__/project-memory.test.ts": {
     "owner": "parity",
-    "state": "partial",
-    "test": "crates/fixo-storage/src/memory.rs",
-    "case": "markdown_facts_are_imported_once_ranked_locally_and_never_renamed"
+    "state": "replaced",
+    "test": "apps/fixo/tests/native.rs",
+    "case": "native_memory_lists_scoped_completed_runs_and_forget_preserves_sessions"
   },
   "test:src/__tests__/project-rules.test.ts": {
     "owner": "parity",

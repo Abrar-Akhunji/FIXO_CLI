@@ -157,7 +157,7 @@ pub fn setup(home: &Path, args: &Args) -> Result<Value> {
         json!({"provider":name,"model":model,"configured":true,"credential":"Use provider login ID or set an environment key"}),
     )
 }
-pub fn search_key(source: &str) -> Option<String> {
+pub fn search_key(source: &str) -> Option<credentials::Secret> {
     let (env_name, account) = match source {
         "brave" => ("BRAVE_API_KEY", "search-brave"),
         "tavily" => ("TAVILY_API_KEY", "search-tavily"),
@@ -165,7 +165,12 @@ pub fn search_key(source: &str) -> Option<String> {
     };
     env::var(env_name)
         .ok()
-        .or_else(|| credentials::get(account).ok().flatten())
+        .map(credentials::Secret::new)
+        .or_else(|| {
+            credentials::with_key(account, |key| Ok(credentials::Secret::new(key.to_owned())))
+                .ok()
+                .flatten()
+        })
 }
 pub fn credential(home: &Path, args: &Args) -> Result<Value> {
     let [_, action, name, rest @ ..] = args.words.as_slice() else {
@@ -177,6 +182,10 @@ pub fn credential(home: &Path, args: &Args) -> Result<Value> {
         identity(home, name)?
     };
     match action.as_str() {
+        "status" if rest.is_empty() => {
+            let stored = credentials::with_key(&id, |_| Ok(()))?.is_some();
+            return Ok(json!({"provider":name,"stored":stored}));
+        }
         "login" => {
             ensure!(rest.is_empty(), "never include a key in the command line");
             credentials::login(&id, |secret| {
@@ -199,7 +208,7 @@ pub fn credential(home: &Path, args: &Args) -> Result<Value> {
             })?;
         }
         "logout" if rest == ["confirm"] => credentials::logout(&id)?,
-        _ => bail!("use provider login ID or provider logout ID confirm"),
+        _ => bail!("use provider status ID, provider login ID or provider logout ID confirm"),
     }
     let stored = action == "login";
     if id != *name {
@@ -243,7 +252,8 @@ impl Client<'_> {
         } else {
             "FIXO_API_KEY"
         })
-        .ok();
+        .ok()
+        .map(credentials::Secret::new);
         let custom = !REGISTRY.iter().any(|r| r.0 == name);
         let explicit = fallback
             || self.args.provider.as_deref() == Some(name)
@@ -267,9 +277,10 @@ impl Client<'_> {
             let key = match env_key {
                 Some(k) => k,
                 None if self.store.preference(&id)? == true => {
-                    credentials::get(&id)?.context("custom key unavailable")?
+                    credentials::with_key(&id, |key| Ok(credentials::Secret::new(key.to_owned())))?
+                        .context("custom key unavailable")?
                 }
-                None => String::new(),
+                None => credentials::Secret::default(),
             };
             let protocol = if profile["openAICompat"] == true {
                 "openai"
@@ -277,20 +288,21 @@ impl Client<'_> {
                 "anthropic"
             };
             return Ok(
-                Provider::new(protocol, profile["baseUrl"].as_str(), model, key)?
+                Provider::with_key(protocol, profile["baseUrl"].as_str(), model, key)?
                     .with_profile(name),
             );
         }
         let key = if let Some(key) = env_key {
             key
         } else if endpoint.is_some() {
-            String::new()
+            credentials::Secret::default()
         } else if let Ok(key) = env::var(format!("{}_API_KEY", name.to_ascii_uppercase())) {
-            key
+            credentials::Secret::new(key)
         } else {
-            credentials::get(name)?.unwrap_or_default()
+            credentials::with_key(name, |key| Ok(credentials::Secret::new(key.to_owned())))?
+                .unwrap_or_default()
         };
-        Provider::new(name, endpoint, model, key)
+        Provider::with_key(name, endpoint, model, key)
     }
 }
 #[cfg(test)]

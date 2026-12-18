@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 #[derive(Clone)]
 pub struct SearchPlan {
     sources: Vec<String>,
-    key: fn(&str) -> Option<String>,
+    key: fn(&str) -> Option<Zeroizing<String>>,
 }
 impl Default for SearchPlan {
     fn default() -> Self {
@@ -23,7 +23,7 @@ impl Default for SearchPlan {
     }
 }
 impl SearchPlan {
-    pub fn new(sources: &[String], key: fn(&str) -> Option<String>) -> Result<Self> {
+    pub fn new(sources: &[String], key: fn(&str) -> Option<Zeroizing<String>>) -> Result<Self> {
         if sources.is_empty() {
             return Ok(Self::default());
         }
@@ -63,7 +63,7 @@ impl SearchPlan {
             } else {
                 let lookup = self.key;
                 let id = name.clone();
-                let value = tokio::task::spawn_blocking(move || lookup(&id).map(Zeroizing::new))
+                let value = tokio::task::spawn_blocking(move || lookup(&id))
                     .await
                     .ok()
                     .flatten();
@@ -160,10 +160,10 @@ fn api_results(name: &str, body: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn configured(name: &str) -> Option<String> {
+    fn configured(name: &str) -> Option<Zeroizing<String>> {
         match name {
-            "brave" => Some("brave-fixture".into()),
-            "tavily" => Some("tavily-fixture".into()),
+            "brave" => Some(Zeroizing::new("brave-fixture".into())),
+            "tavily" => Some(Zeroizing::new("tavily-fixture".into())),
             _ => None,
         }
     }

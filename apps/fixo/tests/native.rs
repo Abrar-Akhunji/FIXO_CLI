@@ -4722,3 +4722,96 @@ fn streamed_single_agent_edits_are_verified_and_accounted_for_once() -> Result<(
     assert_eq!(fs::read_to_string(root.join("note"))?, "loop successful");
     Ok(())
 }
+
+#[test]
+fn native_memory_lists_scoped_completed_runs_and_forget_preserves_sessions() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let a = agent(
+        root,
+        vec![message("private response body")],
+        &["explain widgets"],
+        0,
+    )?;
+    let id = a["result"]["session_id"].as_str().context("id")?;
+    agent(
+        root,
+        vec![json!({"_http":401})],
+        &["explain auth sk-abcdefghijklmnopqrstuvwxyz123456"],
+        1,
+    )?;
+    let history = || -> Result<String> {
+        Ok(run(cli(root).arg("/memory history"), 0)?["data"]
+            .as_str()
+            .context("history")?
+            .to_owned())
+    };
+    let text = history()?;
+    ensure!(
+        text.starts_with("[failed] explain auth")
+            && text.contains("[answered] explain widgets")
+            && !text.contains("private response")
+            && !text.contains("abcdefghijk"),
+        "{text}"
+    );
+    let other = root.join("other");
+    fs::create_dir(&other)?;
+    assert_eq!(
+        run(
+            cli(&other)
+                .env("FIXO_HOME", root.join(".state"))
+                .arg("/memory history"),
+            0
+        )?["data"],
+        ""
+    );
+    let store = fixo_storage::Store::open(&root.join(".state"))?;
+    assert!(store.relevant_facts(root, "widgets", 5)?.is_empty());
+    run(cli(root).arg("/forget confirm"), 0)?;
+    assert_eq!(history()?, "");
+    assert_eq!(store.report(root, id)?.response, "private response body");
+    let b = agent(root, vec![message("ok")], &["explain newest"], 0)?;
+    let new_id = b["result"]["session_id"].as_str().context("id")?;
+    let text = history()?;
+    assert!(text.contains("newest") && !text.contains("widgets"));
+    store.delete_session(root, new_id)?;
+    assert!(history()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn migration_reports_legacy_plugins_only_on_request_without_importing_or_running_them() -> Result<()>
+{
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::write(
+        root.join(".freellmapi.yml"),
+        "plugins: [tools/local.mjs, other.js, ../private.js]\ntrustedPlugins: [tools/local.mjs]\n",
+    )?;
+    fs::create_dir(root.join("tools"))?;
+    fs::write(
+        root.join("tools/local.mjs"),
+        "import fs from 'node:fs'; fs.writeFileSync('ran','unexpected');",
+    )?;
+    let preview = run(cli(root).args(["migrate", "--dry-run"]), 0)?;
+    assert!(preview["data"].get("legacy_plugins").is_none());
+    let trusted = run(
+        cli(root).args(["migrate", "--dry-run", "--trust-project"]),
+        0,
+    )?;
+    let entries = &trusted["data"]["legacy_plugins"];
+    assert_eq!(entries[0]["script"], "tools/local.mjs");
+    assert_eq!(entries[0]["project_allowlisted"], true);
+    assert_eq!(entries[1]["project_allowlisted"], false);
+    assert!(entries[2]["script"].is_null());
+    assert!(
+        entries.as_array().is_some_and(
+            |items| items.len() == 3 && items.iter().all(|item| item["enabled"] == false)
+        )
+    );
+    assert!(!root.join(".state").exists());
+    let list = run(cli(root).args(["--trust-project", "/mcp list"]), 0)?;
+    assert!(!list.to_string().contains("local.mjs"));
+    assert!(!root.join("ran").exists());
+    Ok(())
+}

@@ -61,6 +61,47 @@ struct Project {
     check_command: Option<String>,
 }
 
+/// Read only the v1 plugin declarations. Never resolve, open, import or execute a plugin.
+pub fn legacy_plugins(cwd: &Path) -> Result<Vec<(String, bool)>> {
+    #[derive(Default, Deserialize)]
+    #[serde(default, rename_all = "camelCase")]
+    struct Declarations {
+        plugins: Vec<String>,
+        trusted_plugins: Vec<String>,
+    }
+    for name in [".freellmapi.yml", ".freellmapi.yaml"] {
+        let file = cwd.join(name);
+        if !file.try_exists()? {
+            continue;
+        }
+        let info = file.symlink_metadata()?;
+        ensure!(
+            info.is_file() && info.len() <= 1024 * 1024,
+            "invalid project plugin manifest"
+        );
+        let entries: Declarations = serde_yaml_ng::from_slice(&fs::read(file)?)
+            .map_err(|_| anyhow::anyhow!("invalid project plugin manifest"))?;
+        ensure!(
+            entries.plugins.len() <= 256 && entries.trusted_plugins.len() <= 256,
+            "too many legacy plugin entries"
+        );
+        let trusted: std::collections::BTreeSet<_> = entries.trusted_plugins.into_iter().collect();
+        return Ok(entries
+            .plugins
+            .into_iter()
+            .map(|path| {
+                let listed = trusted.contains(&path)
+                    || cwd
+                        .join(&path)
+                        .to_str()
+                        .is_some_and(|s| trusted.contains(s));
+                (path, listed)
+            })
+            .collect());
+    }
+    Ok(vec![])
+}
+
 impl Settings {
     pub fn load(home: &Path, cwd: &Path, trust: bool) -> Result<Self> {
         Self::load_with_selection(home, cwd, trust, None)

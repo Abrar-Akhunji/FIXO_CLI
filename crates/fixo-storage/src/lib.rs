@@ -66,6 +66,8 @@ impl Store {
  CREATE TABLE IF NOT EXISTS changes(id TEXT PRIMARY KEY,workspace TEXT NOT NULL,body TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS todos(workspace TEXT PRIMARY KEY,body TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS forgotten(workspace TEXT PRIMARY KEY);
+ CREATE TABLE IF NOT EXISTS memory_runs(session TEXT PRIMARY KEY);
+ CREATE TRIGGER IF NOT EXISTS clear_run_memory AFTER DELETE ON sessions BEGIN DELETE FROM memory_runs WHERE session=OLD.id; END;
  CREATE TABLE IF NOT EXISTS labels(id TEXT PRIMARY KEY,label TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS preferences(name TEXT PRIMARY KEY, value TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS workspace_servers(workspace TEXT NOT NULL,name TEXT NOT NULL,config TEXT NOT NULL,PRIMARY KEY(workspace,name));
@@ -216,6 +218,13 @@ impl Store {
         let tx = self.db.unchecked_transaction()?;
         let changed=tx.execute("UPDATE sessions SET history=?,outcome=?,updated=unixepoch() WHERE workspace=? AND id=? AND original IS NULL AND json_extract(outcome,'$.reason')='unfinished run'",params![serde_json::to_string(history)?,serde_json::to_string(result)?,workspace(cwd)?,id])?;
         ensure!(changed == 1, "run journal already closed");
+        if result
+            .run
+            .as_ref()
+            .is_some_and(|info| info.ended_ms.is_some())
+        {
+            tx.execute("INSERT INTO memory_runs(session) VALUES(?)", [id])?;
+        }
         tx.commit()?;
         // Diagnostic writes are optional. A full metrics table must not turn
         // a completed session into an unfinished one.

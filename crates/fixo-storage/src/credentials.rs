@@ -8,8 +8,9 @@ use anyhow::{Context, Result, bail, ensure};
 use keyring::Entry;
 use serde_json::Value;
 use std::{fs, path::Path};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
+pub type Secret = Zeroizing<String>;
 type V1Cipher = AesGcm<Aes256, U16>;
 
 fn read(home: &Path, name: &str) -> Result<Zeroizing<String>> {
@@ -56,13 +57,48 @@ fn entry(provider: &str) -> Result<Entry> {
     );
     Ok(Entry::new("fixo-cli-v2", provider)?)
 }
-pub fn get(provider: &str) -> Result<Option<String>> {
-    match entry(provider)?.get_password() {
-        Ok(key) => Ok(Some(key)),
+/// Keep OS readbacks in a temporary zeroizing buffer. The borrowed key cannot
+/// outlive the callback. Each request looks up just one account.
+fn with_entry<T>(vault: &Entry, consume: impl FnOnce(&str) -> Result<T>) -> Result<Option<T>> {
+    match vault.get_password() {
+        Ok(key) => {
+            let key = Zeroizing::new(key);
+            validate_secret(&key)?;
+            consume(&key).map(Some)
+        }
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(_) => bail!("OS credential store unavailable, use FIXO_API_KEY"),
     }
 }
+pub fn with_key<T>(provider: &str, consume: impl FnOnce(&str) -> Result<T>) -> Result<Option<T>> {
+    with_entry(&entry(provider)?, consume)
+}
+
+/// v1 JSON can contain several unrelated plaintext credentials. Clear parsed
+/// strings as well as the original bytes, including on validation failures.
+struct LegacyDocument(Value);
+impl LegacyDocument {
+    fn load(home: &Path, name: &str) -> Result<Self> {
+        let input = read(home, name)?;
+        Ok(Self(
+            serde_json::from_str(&input).map_err(|_| anyhow::anyhow!("invalid provider file"))?,
+        ))
+    }
+    fn clear(value: &mut Value) {
+        match value {
+            Value::String(text) => text.zeroize(),
+            Value::Array(items) => items.iter_mut().for_each(Self::clear),
+            Value::Object(items) => items.values_mut().for_each(Self::clear),
+            _ => {}
+        }
+    }
+}
+impl Drop for LegacyDocument {
+    fn drop(&mut self) {
+        Self::clear(&mut self.0)
+    }
+}
+
 fn metadata(entry: &Value) -> Result<Value> {
     let p = entry
         .get("custom")
@@ -72,13 +108,12 @@ fn metadata(entry: &Value) -> Result<Value> {
     )
 }
 pub fn legacy_profile(home: &Path, provider: &str) -> Result<Value> {
-    let doc: Value =
-        serde_json::from_str(&read(home, "providers.json")?).context("invalid provider file")?;
-    metadata(&doc[provider])
+    let legacy = LegacyDocument::load(home, "providers.json")?;
+    metadata(&legacy.0[provider])
 }
 pub fn import_custom(home: &Path, provider: &str, profile: &Value, account: &str) -> Result<()> {
-    let doc: Value =
-        serde_json::from_str(&read(home, "providers.json")?).context("invalid provider file")?;
+    let legacy = LegacyDocument::load(home, "providers.json")?;
+    let doc = &legacy.0;
     ensure!(
         metadata(&doc[provider])? == *profile,
         "provider definition differs from legacy settings"
@@ -87,7 +122,7 @@ pub fn import_custom(home: &Path, provider: &str, profile: &Value, account: &str
 }
 pub fn import(home: &Path, provider: &str) -> Result<()> {
     let proxy = provider == "proxy";
-    let input = read(
+    let legacy = LegacyDocument::load(
         home,
         if proxy {
             "config.json"
@@ -95,10 +130,10 @@ pub fn import(home: &Path, provider: &str) -> Result<()> {
             "providers.json"
         },
     )?;
-    let doc: Value = serde_json::from_str(&input).context("invalid provider file")?;
+    let doc = &legacy.0;
     let value = if proxy {
         ensure!(
-            fixo_core::uses_default_proxy(&doc),
+            fixo_core::uses_default_proxy(doc),
             "custom proxy key cannot be imported into the built-in proxy account, register the endpoint and use provider login"
         );
         &doc["freellmapi_api_key"]
@@ -115,7 +150,7 @@ fn save_key(home: &Path, value: &Value, provider: &str) -> Result<()> {
     let secret = decode(home, value.as_str().context("provider not present")?)?;
     save_entry(&entry(provider)?, &secret)
 }
-fn save_entry(vault: &Entry, secret: &str) -> Result<()> {
+fn validate_secret(secret: &str) -> Result<()> {
     ensure!(
         !secret.is_empty()
             && secret.len() <= 8192
@@ -123,6 +158,10 @@ fn save_entry(vault: &Entry, secret: &str) -> Result<()> {
             && !secret.chars().any(char::is_control),
         "expected a single nonempty API key up to 8192 bytes"
     );
+    Ok(())
+}
+fn save_entry(vault: &Entry, secret: &str) -> Result<()> {
+    validate_secret(secret)?;
     match vault.get_password() {
         Ok(current) => {
             ensure!(
@@ -167,6 +206,45 @@ mod tests {
         assert_eq!(vault.get_password()?, "fixture");
         vault.delete_credential()?;
         assert!(matches!(vault.get_password(), Err(keyring::Error::NoEntry)));
+        Ok(())
+    }
+    #[test]
+    fn scoped_vault_reads_isolate_concurrent_consumers_and_propagate_errors() -> Result<()> {
+        let first = Entry::new_with_credential(Box::<keyring::mock::MockCredential>::default());
+        let second = Entry::new_with_credential(Box::<keyring::mock::MockCredential>::default());
+        assert_eq!(with_entry(&first, |_| Ok(1))?, None);
+        save_entry(&first, "first-fixture")?;
+        save_entry(&second, "second-fixture")?;
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|s| -> Result<()> {
+            let values = [(&first, "first-fixture"), (&second, "second-fixture")].map(
+                |(entry, expected)| {
+                    let barrier = &barrier;
+                    s.spawn(move || {
+                        with_entry(entry, |key| {
+                            barrier.wait();
+                            Ok(key == expected)
+                        })
+                    })
+                },
+            );
+            for value in values {
+                assert_eq!(
+                    value
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("thread failed"))??,
+                    Some(true)
+                )
+            }
+            Ok(())
+        })?;
+        let error = with_entry::<()>(&first, |_| bail!("consumer failed"))
+            .err()
+            .context("missing callback failure")?;
+        assert_eq!(error.to_string(), "consumer failed");
+        first.delete_credential()?;
+        assert!(with_entry(&first, |_| Ok(()))?.is_none());
+        assert_eq!(with_entry(&second, |k| Ok(k.len()))?, Some(14));
         Ok(())
     }
     #[test]

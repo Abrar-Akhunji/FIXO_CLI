@@ -686,7 +686,7 @@ impl Client<'_> {
             }
             "/memory" => match arg.trim() {
                 "" => self.store.memory(self.root)?.join("\n"),
-                "history" => self.store.imported_summaries(self.root)?.join("\n"),
+                "history" => self.store.memory_history(self.root)?.join("\n"),
                 query => self.store.relevant_facts(self.root, query, 10)?.join("\n"),
             },
             "/remember" => {

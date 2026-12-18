@@ -108,7 +108,14 @@ pub struct Provider {
 }
 impl Provider {
     pub fn new(name: &str, endpoint: Option<&str>, model: &str, key: String) -> Result<Self> {
-        let key = zeroize::Zeroizing::new(key);
+        Self::with_key(name, endpoint, model, zeroize::Zeroizing::new(key))
+    }
+    pub fn with_key(
+        name: &str,
+        endpoint: Option<&str>,
+        model: &str,
+        key: zeroize::Zeroizing<String>,
+    ) -> Result<Self> {
         let anthropic = name == "anthropic";
         let base = endpoint
             .or_else(|| REGISTRY.iter().find(|e| e.0 == name).map(|e| e.1))

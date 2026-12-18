@@ -39,7 +39,7 @@ fn parse_mode(input: &str) -> std::result::Result<AgentMode, String> {
     name = "fixo-rs",
     version,
     about = "FIXO native preview",
-    after_help = "Local commands: setup --provider ID --model MODEL, provider login ID, provider ping, doctor, verify --check <command>, migrate [--dry-run|--status|--rollback], sessions, providers, undo <id>, worktree list|create|merge|remove|delete-branch. Use --model and FIXO_API_KEY for agent tasks."
+    after_help = "Local commands: setup --provider ID --model MODEL, provider login ID, provider status ID, provider ping, doctor, verify --check <command>, migrate [--dry-run|--status|--rollback], sessions, providers, undo <id>, worktree list|create|merge|remove|delete-branch. Use --model and FIXO_API_KEY for agent tasks."
 )]
 struct Args {
     /// Starting task mode. SCOUT exposes only explicitly approved web tools.
@@ -978,7 +978,7 @@ async fn start(args: &Args) -> Result<u8> {
         && args
             .words
             .get(1)
-            .is_some_and(|s| s == "login" || s == "logout")
+            .is_some_and(|s| matches!(s.as_str(), "login" | "logout" | "status"))
     {
         return Ok(args.info(providers::credential(&home, args)?));
     }
@@ -1008,7 +1008,40 @@ async fn start(args: &Args) -> Result<u8> {
             "choose a single migration action"
         );
         if args.dry_run {
-            return Ok(args.info(fixo_storage::preview(&home)?));
+            let mut report = fixo_storage::preview(&home)?;
+            if args.trust_project {
+                let mut plugins = vec![];
+                for (index, (path, listed)) in
+                    fixo_config::legacy_plugins(&root)?.into_iter().enumerate()
+                {
+                    // A relative script name is a migration hint, never an executable registration.
+                    let path = Path::new(&path);
+                    let local = path.is_relative()
+                        && path.components().all(|part| {
+                            matches!(
+                                part,
+                                std::path::Component::Normal(_) | std::path::Component::CurDir
+                            )
+                        })
+                        && path.extension().is_some_and(|ext| {
+                            matches!(ext.to_str(), Some("js" | "cjs" | "mjs" | "ts"))
+                        });
+                    let label = if local {
+                        let safe = display_text(&path.to_string_lossy());
+                        Some(safe.chars().take(256).collect::<String>())
+                    } else {
+                        None
+                    };
+                    plugins.push(json!({"entry":index+1,"script":label,"project_allowlisted":listed,"enabled":false}));
+                }
+                report["legacy_plugins"] = json!(plugins);
+                if !plugins.is_empty() {
+                    report["plugin_migration"] = json!(
+                        "Port each reviewed tool to a stdio MCP server. Register with /mcp add NAME COMMAND, then select --trust-project --allow-mcp NAME:TOOL. Legacy permissions are not imported."
+                    );
+                }
+            }
+            return Ok(args.info(report));
         }
         let mut db = Store::open(&home)?;
         return Ok(args.info(if args.status {

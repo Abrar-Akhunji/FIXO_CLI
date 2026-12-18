@@ -168,6 +168,31 @@ impl Store {
             .map(|(_, fact)| fact.clone())
             .collect())
     }
+    /// Link completed runs by ID so forgetting memory never rewrites a saved conversation.
+    /// Exclude tool results and response bodies from this local overview and from recall.
+    pub fn memory_history(&self, cwd: &Path) -> Result<Vec<String>> {
+        let mut query=self.db.prepare("SELECT json_extract(s.outcome,'$.run.task'), json_extract(s.outcome,'$.outcome'),
+        json_array_length(s.outcome,'$.modified'), json_array_length(s.outcome,'$.checks')
+        FROM sessions s JOIN memory_runs m ON s.id=m.session WHERE s.workspace=? AND s.original IS NULL
+        ORDER BY json_extract(s.outcome,'$.run.ended_ms') DESC,s.rowid DESC LIMIT 50")?;
+        let mut items = query
+            .query_map([workspace(cwd)?], |row| {
+                let task = row
+                    .get::<_, String>(0)?
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let outcome = row.get::<_, String>(1)?;
+                let files = row.get::<_, i64>(2)?;
+                let checks = row.get::<_, i64>(3)?;
+                Ok(format!(
+                    "[{outcome}] {task} · {files} files · {checks} checks"
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        items.extend(self.imported_summaries(cwd)?);
+        Ok(items)
+    }
     pub fn imported_summaries(&self, cwd: &Path) -> Result<Vec<String>> {
         let mut stmt=self.db.prepare("SELECT body FROM legacy_data WHERE workspace=? AND kind IN ('facts','file') AND workspace NOT IN (SELECT workspace FROM forgotten) ORDER BY kind")?;
         let mut items = Vec::new();
@@ -200,6 +225,10 @@ impl Store {
         let id = legacy_id(cwd)?;
         let tx = self.db.unchecked_transaction()?;
         tx.execute("DELETE FROM notes WHERE workspace=?", [&id])?;
+        tx.execute(
+            "DELETE FROM memory_runs WHERE session IN (SELECT id FROM sessions WHERE workspace=?)",
+            [workspace(cwd)?],
+        )?;
         tx.execute("INSERT OR IGNORE INTO forgotten VALUES(?)", [&id])?;
         tx.commit()?;
         Ok(())
