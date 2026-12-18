@@ -1574,6 +1574,7 @@ fn fallback_is_explicit_sticky_and_never_replays_ambiguous_calls() -> Result<()>
 fn diagnostics_review_in_memory_candidate_before_saving() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     for (mode, severity, pull, expected) in [
+        ("sandbox-mock", 0, true, 0),
         ("sandbox-mock", 2, true, 0),
         ("sandbox-mock", 1, false, 1),
         ("block", 1, true, 1),
@@ -1609,7 +1610,7 @@ test ! -e new.rs
 if [ 'PULL' = 'yes' ]; then
  read_msg
  case "$value" in *'textDocument/diagnostic'*);; *) exit 1;; esac
- respond '{"jsonrpc":"2.0","id":2,"result":{"kind":"full","items":[{"severity":SEVERITY,"message":"fixture-diagnostic"}]}}'
+ respond '{"jsonrpc":"2.0","id":2,"result":{"kind":"full","items":ITEMS}}'
 else
  respond "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file://$(pwd -P)/new.rs\",\"version\":1,\"diagnostics\":[{\"severity\":SEVERITY,\"message\":\"fixture-diagnostic\"}]}}"
 fi
@@ -1617,6 +1618,14 @@ fi
         fs::write(
             &bin,
             script
+                .replace(
+                    "ITEMS",
+                    if severity == 0 {
+                        "[]"
+                    } else {
+                        r#"[{"severity":SEVERITY,"message":"fixture-diagnostic"}]"#
+                    },
+                )
                 .replace("SEVERITY", &severity.to_string())
                 .replace("PULL", if pull { "yes" } else { "no" }),
         )?;
@@ -1651,7 +1660,7 @@ fi
         let id = out["result"]["session_id"].as_str().context("missing id")?;
         let log = inline(root, &format!("/log {id}\n/exit\n"))?;
         ensure!(
-            log.contains("fixture-diagnostic") == (mode != "off"),
+            log.contains("fixture-diagnostic") == (mode != "off" && severity != 0),
             "{log}"
         );
         ensure!(root.join("new.rs").exists() == (expected == 0));
@@ -1961,6 +1970,20 @@ async fn text_continuations_publish_each_suffix_once_and_reject_stalled_replies(
             format!("中🍐{suffix}")
         );
     }
+    Ok(())
+}
+
+#[test]
+fn pre_stream_errors_keep_their_status_when_continuations_are_enabled() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let result = agent(
+        temp.path(),
+        vec![json!({"_http":413})],
+        &["--stream-resume-attempts", "3", "hello"],
+        1,
+    )?;
+    assert_eq!(result["result"]["reason"], "provider returned HTTP 413");
+    assert_eq!(result["result"]["usage"]["retries"], 0);
     Ok(())
 }
 
@@ -2471,7 +2494,7 @@ fn mandatory_pre_save_rejects_unavailable_servers_for_parent_and_worker() -> Res
             sequence.push(message("staged"));
         }
         let mut finish = message("stopped");
-        finish["_required_text"] = json!("sandbox-mock");
+        finish["_required_text"] = json!("--syntax-check block");
         sequence.push(finish);
         let result = agent(root, sequence, &args, 1)?;
         assert_eq!(result["result"]["reason"], "tool failed");

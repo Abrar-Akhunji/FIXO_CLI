@@ -132,6 +132,10 @@ fn audit_cases(key: &str, row: &Value) -> Result<usize> {
     if !matches!(
         path,
         "src/__tests__/runtime.test.ts"
+            | "src/__tests__/background-awareness.test.ts"
+            | "src/__tests__/background-jobs.test.ts"
+            | "src/__tests__/integration-stream-recovery.test.ts"
+            | "src/__tests__/sandbox-mode.test.ts"
             | "src/__tests__/os-sandbox.test.ts"
             | "src/__tests__/sandbox-profiles.test.ts"
     ) && row.get("cases").is_none()
@@ -141,7 +145,8 @@ fn audit_cases(key: &str, row: &Value) -> Result<usize> {
     let cases = row["cases"]
         .as_object()
         .with_context(|| format!("missing case evidence for {key}"))?;
-    let titles = collect(path, r#"(?m)^test\(\s*"([^"]+)""#)?;
+    let mut titles = collect(path, r#"(?m)^test\(\s*"([^"]+)""#)?;
+    titles.extend(collect(path, r"(?m)^test\(\s*'([^']+)'")?);
     ensure!(
         !titles.is_empty() && titles.len() == cases.len(),
         "case inventory changed for {key}"

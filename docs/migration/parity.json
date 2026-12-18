@@ -747,7 +747,33 @@
     "owner": "parity",
     "state": "corrected",
     "test": "crates/fixo-agent/src/jobs.rs",
-    "case": "job_notices_are_bounded_repeat_running_and_never_lose_completions"
+    "case": "job_notices_are_bounded_repeat_running_and_never_lose_completions",
+    "cases": {
+      "snapshot is empty + directive is null when no registry exists": {
+        "test": "crates/fixo-agent/src/jobs.rs",
+        "case": "job_notices_are_bounded_repeat_running_and_never_lose_completions"
+      },
+      "a single running job appears under \"Still running\"": {
+        "test": "crates/fixo-agent/src/jobs.rs",
+        "case": "job_notices_are_bounded_repeat_running_and_never_lose_completions"
+      },
+      "a newly-finished job is announced exactly once": {
+        "test": "crates/fixo-agent/src/jobs.rs",
+        "case": "job_notices_are_bounded_repeat_running_and_never_lose_completions"
+      },
+      "failed jobs include a truncated stderr tail (≤200 chars)": {
+        "test": "crates/fixo-agent/src/jobs.rs",
+        "case": "job_notices_are_bounded_repeat_running_and_never_lose_completions"
+      },
+      "the directive is hard-capped at the documented size": {
+        "test": "crates/fixo-agent/src/jobs.rs",
+        "case": "job_notices_are_bounded_repeat_running_and_never_lose_completions"
+      },
+      "snapshot returns empty for a cwd with no registry (no crash)": {
+        "test": "crates/fixo-agent/src/jobs.rs",
+        "case": "job_notices_are_bounded_repeat_running_and_never_lose_completions"
+      }
+    }
   },
   "test:src/__tests__/background-jobs-enhancements.test.ts": {
     "owner": "parity",
@@ -759,7 +785,57 @@
     "owner": "parity",
     "state": "replaced",
     "test": "crates/fixo-agent/src/jobs.rs",
-    "case": "background_lifecycle_and_grants"
+    "case": "background_lifecycle_and_grants",
+    "cases": {
+      "register spawns a short command and reports success on exit": {
+        "test": "crates/fixo-agent/src/jobs.rs",
+        "case": "background_lifecycle_and_grants"
+      },
+      "register rejects an empty cmd": {
+        "test": "crates/fixo-agent/src/jobs.rs",
+        "case": "no_shell_syntax_can_extend_an_exact_grant"
+      },
+      "register rejects a workspace-escape command": {
+        "test": "crates/fixo-agent/src/jobs.rs",
+        "case": "no_shell_syntax_can_extend_an_exact_grant"
+      },
+      "register rejects a cwd that escapes the workspace": {
+        "test": "crates/fixo-agent/src/jobs.rs",
+        "case": "no_shell_syntax_can_extend_an_exact_grant"
+      },
+      "poll honours tailLines": {
+        "test": "crates/fixo-agent/src/jobs.rs",
+        "case": "foreground_handoff_keeps_one_process_and_one_grant"
+      },
+      "stream buffer caps at 64 KiB and reports truncation": {
+        "test": "crates/fixo-sandbox/src/lib.rs",
+        "case": "stream_snapshots_keep_complete_recent_lines_and_independent_counters"
+      },
+      "kill terminates a running job": {
+        "test": "crates/fixo-agent/src/jobs.rs",
+        "case": "job_cancellation"
+      },
+      "kill returns error for an unknown jobId": {
+        "test": "crates/fixo-agent/src/jobs.rs",
+        "case": "foreground_handoff_keeps_one_process_and_one_grant"
+      },
+      "list returns jobs newest-first": {
+        "test": "crates/fixo-agent/src/jobs.rs",
+        "case": "shutdown_joins_live_jobs_and_lists_newest_first"
+      },
+      "snapshot file is fsynced to the external workspace state directory": {
+        "test": "apps/fixo/tests/native.rs",
+        "case": "completed_background_output_is_durable_and_dependencies_are_scoped"
+      },
+      "shutdown kills running children and clears timers": {
+        "test": "crates/fixo-agent/src/jobs.rs",
+        "case": "shutdown_joins_live_jobs_and_lists_newest_first"
+      },
+      "failed spawn (binary does not exist) is reported as failed": {
+        "test": "crates/fixo-agent/src/jobs.rs",
+        "case": "background_lifecycle_and_grants"
+      }
+    }
   },
   "test:src/__tests__/command-parser.test.ts": {
     "owner": "parity",
@@ -903,7 +979,29 @@
     "owner": "parity",
     "state": "replaced",
     "test": "apps/fixo/tests/native.rs",
-    "case": "text_continuations_are_bounded_and_never_repeat_tools"
+    "case": "text_continuations_are_bounded_and_never_repeat_tools",
+    "cases": {
+      "chatStreamWithResume transparently re-issues the request after a mid-stream cut": {
+        "test": "apps/fixo/tests/native.rs",
+        "case": "text_continuations_publish_each_suffix_once_and_reject_stalled_replies"
+      },
+      "chatStreamWithResume stops after maxResumeAttempts and throws StreamResumeExhaustedError": {
+        "test": "apps/fixo/tests/native.rs",
+        "case": "text_continuations_are_bounded_and_never_repeat_tools"
+      },
+      "chatStreamWithResume propagates a non-resumable error without retrying": {
+        "test": "apps/fixo/tests/native.rs",
+        "case": "pre_stream_errors_keep_their_status_when_continuations_are_enabled"
+      },
+      "chatStreamWithResume throws StreamResumeExhaustedError when the cut happens inside a tool call": {
+        "test": "apps/fixo/tests/native.rs",
+        "case": "text_continuations_are_bounded_and_never_repeat_tools"
+      },
+      "chatStreamWithResume propagates pre-stream errors (no chunks yielded) unchanged": {
+        "test": "apps/fixo/tests/native.rs",
+        "case": "pre_stream_errors_keep_their_status_when_continuations_are_enabled"
+      }
+    }
   },
   "test:src/__tests__/investigation-budget.test.ts": {
     "owner": "parity",
@@ -997,7 +1095,7 @@
   },
   "test:src/__tests__/os-sandbox.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "replaced",
     "test": "apps/fixo/tests/native.rs",
     "case": "explicit_sandbox_probe_measures_all_profiles_without_touching_the_checkout",
     "cases": {
@@ -1207,11 +1305,29 @@
     "owner": "parity",
     "state": "corrected",
     "test": "apps/fixo/tests/native.rs",
-    "case": "mandatory_pre_save_rejects_unavailable_servers_for_parent_and_worker"
+    "case": "mandatory_pre_save_rejects_unavailable_servers_for_parent_and_worker",
+    "cases": {
+      "sandbox-mock mode blocks when no language server is available": {
+        "test": "apps/fixo/tests/native.rs",
+        "case": "mandatory_pre_save_rejects_unavailable_servers_for_parent_and_worker"
+      },
+      "sandbox-mock mode allows the write when a real LSP returns no diagnostics": {
+        "test": "apps/fixo/tests/native.rs",
+        "case": "diagnostics_review_in_memory_candidate_before_saving"
+      },
+      "sandbox-mock mode allows warnings (does not block on warnings)": {
+        "test": "apps/fixo/tests/native.rs",
+        "case": "diagnostics_review_in_memory_candidate_before_saving"
+      },
+      "sandbox-mock blocked error message tells the user how to install an LSP or opt out": {
+        "test": "apps/fixo/tests/native.rs",
+        "case": "mandatory_pre_save_rejects_unavailable_servers_for_parent_and_worker"
+      }
+    }
   },
   "test:src/__tests__/sandbox-profiles.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "replaced",
     "test": "apps/fixo/tests/native.rs",
     "case": "explicit_sandbox_probe_measures_all_profiles_without_touching_the_checkout",
     "cases": {

@@ -1,9 +1,17 @@
 # ⚡ Fixo CLI
 > **Autonomous, Free, Multi-Provider LLM Coding Agent CLI**
 
-**Rust preview** · [Build, test and migrate locally](docs/migration/README.md) with `cargo build --locked --release -p fixo`. The native binary is `target/release/fixo-rs`. The npm installation and the guide below still describe v1. See the [compatibility inventory](docs/migration/parity.json) for the remaining platform checks.
+**Rust preview** · [Build, test and migrate locally](docs/migration/README.md) or download an unsigned host package from a [successful six-platform CI run](https://github.com/Abrar-Akhunji/FIXO_CLI/actions/workflows/rust-preview.yml?query=branch%3Acodex%2Frust-rewrite). The native CLI runs without Node.js.
 
-[![Language](https://img.shields.io/badge/Language-TypeScript-blue.svg)](https://www.typescriptlang.org/)
+```sh
+cargo build --locked --release -p fixo
+target/release/fixo-rs --version
+target/release/fixo-rs doctor
+```
+
+The [compatibility inventory](docs/migration/parity.json) records preserved, corrected and replaced behavior. The npm package and the guide below describe the v1 reference.
+
+[![Language](https://img.shields.io/badge/Language-Rust-orange.svg)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![Engine](https://img.shields.io/badge/Engine-Tree--Sitter-orange.svg)](https://tree-sitter.github.io/tree-sitter/)
 [![Status](https://img.shields.io/badge/Status-Beta-yellow.svg)]()

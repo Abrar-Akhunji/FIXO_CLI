@@ -29,6 +29,9 @@ pub struct Stream {
     pub text: String,
     pub total: usize,
     pub start: usize,
+    /// Raw offset of the first byte not yet safe to publish. While a job
+    /// runs this can be less than total because the last line is incomplete.
+    pub end: usize,
     pub truncated: bool,
 }
 impl Capture {
@@ -58,6 +61,7 @@ impl Capture {
             text: String::from_utf8_lossy(data).into_owned(),
             total: self.total,
             start,
+            end: start + data.len(),
             truncated: self.total > STREAM_LIMIT,
         }
     }
@@ -457,10 +461,16 @@ mod tests {
         let [out, err] = log.streams(true);
         assert_eq!(out.text, "latest 消息\n");
         assert!(out.truncated && out.total > STREAM_LIMIT);
+        assert_eq!(out.end, out.total - 4);
+        assert_eq!(err.end, err.total);
+        log.push(false, b"ial\n");
+        let next = &log.streams(true)[0];
+        assert_eq!(&next.text[out.end - next.start..], "partial\n");
+        assert_eq!(next.end, next.total);
         assert_eq!(err.text, "error\n");
         assert_eq!(err.total, 6);
         assert!(!err.truncated);
-        assert_eq!(log.streams(false)[0].text, "latest 消息\npart");
+        assert_eq!(log.streams(false)[0].text, "latest 消息\npartial\n");
     }
     #[tokio::test]
     async fn cancellation_blocks_start() -> Result<()> {

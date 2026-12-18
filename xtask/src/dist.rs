@@ -146,6 +146,45 @@ fn tar() -> Command {
     cmd
 }
 
+/// Exercise the installed binary from an empty project, with no toolchain,
+/// provider settings or Node executable on PATH. A second process must be
+/// able to read the local database created by the first.
+fn check_offline_commands(exe: &Path) -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let project = fixture.path().join("project");
+    let home = fixture.path().join("profile");
+    fs::create_dir(&project)?;
+    fs::create_dir(&home)?;
+    let note = "fixo-native-archive-check";
+    for (action, expected) in [("/remember", "Note saved locally"), ("/memory", note)] {
+        let mut cmd = Command::new(exe);
+        cmd.current_dir(&project)
+            .env_clear()
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("FIXO_HOME", home.join(".fixo"))
+            .env("PATH", &project)
+            .env("TEMP", fixture.path())
+            .env("TMP", fixture.path())
+            .env("TMPDIR", fixture.path());
+        if let Some(system) = env::var_os("SystemRoot") {
+            cmd.env("SystemRoot", system);
+        }
+        let output = cmd.args(["--json", action, note]).output()?;
+        ensure!(
+            output.status.success(),
+            "extracted preview failed offline command {action}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let row: Value = serde_json::from_slice(&output.stdout)?;
+        ensure!(
+            row["schema"] == 1 && row["type"] == "info" && row["data"] == expected,
+            "unexpected offline result for {action}"
+        );
+    }
+    Ok(())
+}
+
 /// Only unpack archives produced here, never a user-supplied archive.
 pub fn archive() -> Result<()> {
     use std::io::Write;
@@ -201,7 +240,8 @@ pub fn archive() -> Result<()> {
         hash_file(&exe)? == hash_file(&source)?,
         "release binary mismatch"
     );
-    let version = Command::new(exe.canonicalize()?)
+    let exe = exe.canonicalize()?;
+    let version = Command::new(&exe)
         .current_dir(&extracted)
         .arg("--version")
         .output()?;
@@ -211,6 +251,7 @@ pub fn archive() -> Result<()> {
                 == concat!("fixo-rs ", env!("CARGO_PKG_VERSION")),
         "extracted preview failed version check"
     );
+    check_offline_commands(&exe)?;
     let mut manifest = tempfile::NamedTempFile::new_in(output)?;
     writeln!(manifest, "{}  {name}", hash_file(archive.path())?)?;
     manifest.flush()?;

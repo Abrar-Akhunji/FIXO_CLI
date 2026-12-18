@@ -101,3 +101,5 @@ jobs:
           path: target/reports
       - name: Check the six native reports for this commit
         run: cargo run --locked -p xtask -- verify-sandboxes target/reports
+      - name: Require native evidence for all compatibility entries
+        run: cargo run --locked --offline -p xtask -- release-gate

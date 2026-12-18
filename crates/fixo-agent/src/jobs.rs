@@ -73,6 +73,7 @@ impl Job {
         {
             stdout.text = r.output.clone();
             stdout.total = stdout.text.len();
+            stdout.end = stdout.total;
         }
         let offset = args["sinceBytes"].as_u64().unwrap_or_default() as usize;
         let tail = |text: &str| -> String {
@@ -135,6 +136,7 @@ impl Job {
             "startedAtMs":start, "exitedAtMs":duration.map(|d|start.saturating_add(d)),
             "bytes":stdout.total.saturating_add(stderr.total),
             "totalStdoutBytes":stdout.total, "totalStderrBytes":stderr.total,
+            "stdoutCursor":stdout.end, "stderrCursor":stderr.end,
             "stdout":out,"stderr":err,"stdoutTruncated":stdout.truncated,"stderrTruncated":stderr.truncated,
             "exitCode":self.result.as_ref().and_then(|r|r.exit_code),"error":self.result.as_ref().and_then(|r|r.error.as_deref()).map(display_text)});
         if offset > 0 {
@@ -194,7 +196,7 @@ impl Jobs {
             defs.push(definition("run_command_async","Start a preapproved command as a background job. Use file tools for edits, never shell redirection.",json!({"cmd":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"}}),&["cmd"]));
         }
         if !self.jobs.is_empty() {
-            defs.push(definition("poll_command_status","Read a background job's status and bounded output.",json!({"jobId":{"type":"string"},"tailLines":{"type":"integer"},"sinceBytes":{"type":"integer"}}),&["jobId"]));
+            defs.push(definition("poll_command_status","Read a background job's status and bounded output. Use stdoutCursor or stderrCursor for sinceBytes on the stream being followed. Byte totals can include an unfinished line.",json!({"jobId":{"type":"string"},"tailLines":{"type":"integer"},"sinceBytes":{"type":"integer"}}),&["jobId"]));
             defs.push(definition(
                 "kill_command",
                 "Cancel a background job.",
@@ -954,9 +956,71 @@ mod tests {
             "lo"
         );
         assert!(status["totalStdoutBytes"].as_u64().is_some_and(|v| v >= 5));
+        assert_eq!(status["stdoutCursor"], status["totalStdoutBytes"]);
         assert!(jobs.awareness().await?.contains("completed"));
         assert!(jobs.awareness().await?.is_empty());
         assert!(jobs.finish().await);
+        let missing = "fixo_nonexistent_command_7bc2d916";
+        let mut failing = Jobs::new(&[missing.to_owned()]);
+        let job: Value = serde_json::from_str(
+            &failing
+                .execute(&req, &call("run_command_async", json!({"cmd":missing})))
+                .await?,
+        )?;
+        let failed: Value = serde_json::from_str(
+            &failing
+                .execute(
+                    &req,
+                    &call(
+                        "get_command_output",
+                        json!({"task_ids":[job["jobId"]],"timeout_ms":5000}),
+                    ),
+                )
+                .await?,
+        )?;
+        assert_eq!(failed[0]["status"], "failed");
+        assert!(!failing.finish().await);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn shutdown_joins_live_jobs_and_lists_newest_first() -> Result<()> {
+        let mut jobs = Jobs::default();
+        for (index, id) in ["older", "newer"].into_iter().enumerate() {
+            let cancel = CancellationToken::new();
+            let token = cancel.clone();
+            let worker = tokio::spawn(async move {
+                token.cancelled().await;
+                CheckResult {
+                    command: "fixture".into(),
+                    exit_code: None,
+                    timed_out: false,
+                    cancelled: true,
+                    duration_ms: 1,
+                    error: None,
+                    output: String::new(),
+                }
+            });
+            jobs.jobs.insert(
+                id.into(),
+                Job {
+                    started: std::time::UNIX_EPOCH + Duration::from_secs(index as u64),
+                    cancel,
+                    output: Output::default(),
+                    worker: Some(worker),
+                    result: None,
+                },
+            );
+        }
+        let pending = jobs.snapshots(true);
+        assert_eq!(pending[0]["id"], "newer");
+        assert_eq!(pending[1]["id"], "older");
+        assert!(pending.iter().all(|row| row["status"] == "unfinished"));
+        assert!(!jobs.finish().await);
+        assert!(
+            jobs.jobs
+                .values()
+                .all(|job| job.worker.is_none() && job.state() == "cancelled")
+        );
         Ok(())
     }
     #[cfg(unix)]
