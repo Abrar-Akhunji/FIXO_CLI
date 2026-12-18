@@ -12,7 +12,15 @@ pub enum Access {
 }
 #[must_use = "hold the guard until the workspace operation completes"]
 pub struct WorkspaceLock {
-    _file: fs::File,
+    file: fs::File,
+}
+impl Drop for WorkspaceLock {
+    fn drop(&mut self) {
+        // Closing a descriptor alone can leave a Unix lock alive while an
+        // unrelated child is between fork and exec. Release it at the end of
+        // this guard's lifetime. File close remains the fallback on error.
+        let _ = self.file.unlock();
+    }
 }
 impl WorkspaceLock {
     pub fn acquire(home: &Path, root: &Path, access: Access) -> Result<Self> {
@@ -43,7 +51,7 @@ impl WorkspaceLock {
             Access::Exclusive => file.try_lock(),
         };
         match result {
-            Ok(()) => Ok(Some(Self { _file: file })),
+            Ok(()) => Ok(Some(Self { file })),
             Err(fs::TryLockError::WouldBlock) => Ok(None),
             Err(fs::TryLockError::Error(err)) => Err(err).context("locking workspace"),
         }
@@ -53,6 +61,22 @@ impl WorkspaceLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn dropping_guard_releases_lock_while_a_duplicate_handle_is_open() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path().join("state");
+        for mode in [Access::Shared, Access::Exclusive] {
+            let guard = WorkspaceLock::acquire(&home, root.path(), mode)?;
+            // Model the descriptor copied between fork and exec by a concurrent spawn.
+            let duplicate = guard.file.try_clone()?;
+            assert!(WorkspaceLock::try_acquire(&home, root.path(), Access::Exclusive)?.is_none());
+            drop(guard);
+            let _next = WorkspaceLock::acquire(&home, root.path(), Access::Exclusive)?;
+            drop(duplicate);
+        }
+        Ok(())
+    }
     #[test]
     fn shared_readers_exclude_writers_and_different_roots_remain_independent() -> Result<()> {
         let t = tempfile::tempdir()?;
