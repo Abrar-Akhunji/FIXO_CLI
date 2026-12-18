@@ -715,9 +715,9 @@
   },
   "test:src/__tests__/activity-line.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "replaced",
     "test": "crates/fixo-tui/src/activity.rs",
-    "case": "animation_tracks_state_and_stops_on_cancel"
+    "case": "stale_completions_cannot_replace_the_active_tool_and_new_runs_reset_counts"
   },
   "test:src/__tests__/agent-client.test.ts": {
     "owner": "parity",
@@ -793,7 +793,7 @@
   },
   "test:src/__tests__/composer-input.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "replaced",
     "test": "crates/fixo-tui/src/completion.rs",
     "case": "completion_preserves_exact_commands_and_unicode_suffixes"
   },
@@ -967,9 +967,9 @@
   },
   "test:src/__tests__/markdown-stream.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "replaced",
     "test": "crates/fixo-tui/src/markdown.rs",
-    "case": "markdown_keeps_code_literal_and_shows_link_destinations"
+    "case": "tables_wrap_wide_cells_preserve_breaks_and_flush_before_text"
   },
   "test:src/__tests__/mcp-registry.test.ts": {
     "owner": "parity",
@@ -1141,9 +1141,9 @@
   },
   "test:src/__tests__/session-dialog.test.ts": {
     "owner": "parity",
-    "state": "partial",
-    "test": "crates/fixo-tui/src/dialog.rs",
-    "case": "picker_search_and_scroll_always_map_to_original_rows"
+    "state": "corrected",
+    "test": "crates/fixo-tui/src/secret.rs",
+    "case": "masked_paste_never_submits_and_cursor_edits_change_only_the_credential"
   },
   "test:src/__tests__/session-resume.test.ts": {
     "owner": "parity",
@@ -1153,9 +1153,9 @@
   },
   "test:src/__tests__/session-screen.test.ts": {
     "owner": "parity",
-    "state": "partial",
-    "test": "apps/fixo/tests/terminal.rs",
-    "case": "fullscreen_switches_buffers_cancels_picker_and_restores_terminal"
+    "state": "replaced",
+    "test": "crates/fixo-tui/src/scroll.rs",
+    "case": "wheel_accelerates_and_drag_maps_to_both_ends_of_the_transcript"
   },
   "test:src/__tests__/session-snapshots.test.ts": {
     "owner": "parity",

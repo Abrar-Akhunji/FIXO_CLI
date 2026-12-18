@@ -55,6 +55,7 @@ Use the full executable path if it is outside PATH. Supply the actual revision r
 ## Native workflows
 
 - Set `--mode build|plan|explore|scout` or use `/mode`. EXPLORE is read-only. SCOUT exposes only approved web tools and omits pinned files, skills, images, project instructions and the repository map. Switching into or out of SCOUT clears the active conversation. Avoid explicitly resuming confidential history for a web task.
+- Scroll the transcript with Page Up, Page Down, the wheel or the right-hand scrollbar, including while a task runs. Full-screen Markdown wraps fenced code and tables to the available columns. Very narrow or oversized tables fall back to plain text. Credential prompts support cursor keys, Home, End and deletion. Pasting a credential still requires Enter. Escape cancels.
 - In the full-screen composer, Tab completes slash commands and `@path` tokens. Ctrl+R searches recent input. `--save-history` stores up to 500 filtered single-line entries per workspace. Avoid entering secrets. `/history clear` clears composer history separately from session transcripts.
 - Use `--rollback-on-failure` to restore journalled file edits on failed, unchecked or cancelled runs. Requests awaiting input keep their changes. The original nonzero status is preserved. Inspect `rolled_back` or `rollback_error` in the result. A conflicting external change stops restoration. This does not reverse shell commands, Git commits, pushes or pull requests. Without the flag use `undo ID` manually.
 

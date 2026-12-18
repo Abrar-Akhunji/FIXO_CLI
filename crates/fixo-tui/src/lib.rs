@@ -4,6 +4,8 @@ pub use activity::activity_channel;
 mod completion;
 mod dialog;
 mod markdown;
+mod scroll;
+mod secret;
 use anyhow::Result;
 use crossterm::{
     event::{
@@ -113,16 +115,54 @@ fn contrast(frame: &mut ratatui::Frame<'_>, inverted: bool) {
         cell.modifier.remove(ratatui::style::Modifier::DIM);
     }
 }
+fn screen_areas(area: ratatui::layout::Rect) -> [ratatui::layout::Rect; 4] {
+    use ratatui::layout::Rect;
+    let head = u16::from(area.height >= 4);
+    let footer = u16::from(area.height >= 3);
+    let prompt = if area.height >= 6 {
+        3
+    } else {
+        area.height.min(1)
+    };
+    let body = area.height - head - footer - prompt;
+    let row = |offset, height| Rect::new(area.x, area.y + offset, area.width, height);
+    [
+        row(0, head),
+        row(head, body),
+        row(head + body, footer),
+        row(head + body + footer, prompt),
+    ]
+}
+fn composer_view(editor: &Editor, width: usize, height: usize) -> String {
+    if height == 0 || width == 0 {
+        return String::new();
+    }
+    let line = editor.display();
+    let rows = wrap(&line, width);
+    // A literal cursor glyph can occur inside pasted text. Locate our own
+    // marker by its byte offset in the formatted line instead of its value.
+    let marker = line.as_ptr() as usize + "› ".len() + editor.at;
+    let cursor = rows
+        .iter()
+        .position(|row| {
+            let start = row.as_ptr() as usize;
+            (start..start + row.len()).contains(&marker)
+        })
+        .unwrap_or_default();
+    let start = (cursor + 1).saturating_sub(height);
+    rows[start..(start + height).min(rows.len())].join("\n")
+}
 pub struct Screen {
     prompts: Option<tokio::sync::mpsc::Receiver<fixo_core::LocalPrompt>>,
     terminal: Option<Terminal<CrosstermBackend<Stdout>>>,
     _guard: Option<Guard>,
     log: String,
+    transcript: markdown::Transcript,
     input: Editor,
     inverted: bool,
     pastes: Vec<String>,
     lines: Option<std::sync::mpsc::Receiver<io::Result<String>>>,
-    scroll: usize,
+    scroll: scroll::Scroll,
     history: Vec<String>,
     at: usize,
 }
@@ -133,11 +173,12 @@ impl Screen {
             terminal: None,
             _guard: None,
             log: String::new(),
+            transcript: Default::default(),
             input: Editor::default(),
             inverted: false,
             pastes: vec![],
             lines: None,
-            scroll: 0,
+            scroll: Default::default(),
             history: vec![],
             at: 0,
         };
@@ -232,8 +273,9 @@ impl Screen {
     }
     pub fn clear(&mut self) {
         self.clear_pastes();
+        self.transcript.clear();
         self.log.clear();
-        self.scroll = 0;
+        self.scroll.reset();
     }
     pub fn push(&mut self, text: &str) {
         let safe: String = text
@@ -244,9 +286,10 @@ impl Screen {
             println!("{safe}");
             return;
         }
+        self.transcript.clear();
         self.log.push_str(&safe);
         self.log.push('\n');
-        self.scroll = 0;
+        self.scroll.reset();
         if self.log.len() > 160_000 {
             self.log
                 .drain(..self.log.ceil_char_boundary(self.log.len() - 120_000));
@@ -257,13 +300,7 @@ impl Screen {
             return Ok(());
         };
         t.draw(|f| {
-            let [head, body, footer, prompt] = Layout::vertical([
-                Constraint::Length(1),
-                Constraint::Min(1),
-                Constraint::Length(1),
-                Constraint::Length(3),
-            ])
-            .areas(f.area());
+            let [head, body, footer, prompt] = screen_areas(f.area());
             let accent = if self.inverted {
                 Style::default().bg(Color::White).fg(Color::Black)
             } else {
@@ -273,33 +310,26 @@ impl Screen {
                 Paragraph::new(format!(" FIXO   {title}")).style(accent),
                 head,
             );
-            let mut rows = wrap(&self.log, body.width.saturating_sub(2) as usize);
-            rows.extend(wrap(preview, body.width.saturating_sub(2) as usize));
-            self.scroll = self
-                .scroll
-                .min(rows.len().saturating_sub(body.height as usize));
-            let end = rows.len().saturating_sub(
-                self.scroll
-                    .min(rows.len().saturating_sub(body.height as usize)),
-            );
-            let start = end.saturating_sub(body.height as usize);
-            let code = rows[..start]
-                .iter()
-                .filter(|r| r.trim_start().starts_with("```"))
-                .count()
-                % 2
-                == 1;
-            f.render_widget(
-                Paragraph::new(markdown::render(
-                    &rows[start..end],
-                    code,
-                    body.width as usize,
-                )),
-                body,
-            );
-            if rows.len() > body.height as usize && body.width > 1 {
+            let width = usize::from(body.width.saturating_sub(1).max(1));
+            let rows = self.transcript.lines(&self.log, width);
+            let live = markdown::layout(preview, width);
+            let total = rows.len() + live.len();
+            let range = self.scroll.viewport(body, total);
+            let start = range.start;
+            let visible = range
+                .filter_map(|i| {
+                    if i < rows.len() {
+                        rows.get(i)
+                    } else {
+                        live.get(i - rows.len())
+                    }
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            f.render_widget(Paragraph::new(visible), body);
+            if total > body.height as usize && body.width > 1 {
                 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
-                let mut rail = ScrollbarState::new(rows.len())
+                let mut rail = ScrollbarState::new(total.saturating_sub(body.height as usize) + 1)
                     .position(start)
                     .viewport_content_length(body.height as usize);
                 f.render_stateful_widget(
@@ -309,46 +339,17 @@ impl Screen {
                 )
             }
             f.render_widget(Paragraph::new(format!(" {status}")).style(accent), footer);
-            let line = self.input.display();
-            let input = wrap(&line, prompt.width as usize);
-            let cursor = input
-                .iter()
-                .position(|row| row.contains('▏'))
-                .unwrap_or_default();
-            let start = (cursor + 1).saturating_sub(prompt.height as usize);
-            f.render_widget(Paragraph::new(input[start..].join("\n")), prompt);
+            f.render_widget(
+                Paragraph::new(composer_view(
+                    &self.input,
+                    prompt.width.into(),
+                    prompt.height.into(),
+                )),
+                prompt,
+            );
             contrast(f, self.inverted);
         })?;
         Ok(())
-    }
-    /// Read a credential without ever putting it in the editor, the log, or
-    /// command history. Bracketed paste cannot inject an Enter key.
-    pub fn secret(&mut self, provider: &str, value: &mut String) -> Result<()> {
-        anyhow::ensure!(self.terminal.is_some(), "secret input requires a terminal");
-        self.draw(
-            &format!("Save a key for {provider}"),
-            "Input hidden    Enter save    Esc cancel",
-            "",
-        )?;
-        loop {
-            match event::read()? {
-                event::Event::Key(k) if k.kind != KeyEventKind::Release => match k.code {
-                    KeyCode::Esc => anyhow::bail!("login cancelled"),
-                    KeyCode::Char('c' | 'd') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                        anyhow::bail!("login cancelled")
-                    }
-                    KeyCode::Enter => return Ok(()),
-                    KeyCode::Backspace => {
-                        value.pop();
-                    }
-                    KeyCode::Char(c) if !c.is_control() => value.push(c),
-                    _ => {}
-                },
-                event::Event::Paste(paste) => value.push_str(paste.trim_end_matches(['\n', '\r'])),
-                _ => {}
-            }
-            anyhow::ensure!(value.len() <= 8192, "credential too long");
-        }
     }
     pub fn read(
         &mut self,
@@ -427,17 +428,13 @@ impl Screen {
                             self.input
                                 .set(self.history.get(self.at).cloned().unwrap_or_default())
                         }
-                        KeyCode::PageUp => self.scroll = self.scroll.saturating_add(10),
-                        KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(10),
+                        KeyCode::PageUp => self.scroll.page(true),
+                        KeyCode::PageDown => self.scroll.page(false),
                         _ => {}
                     }
                 }
                 event::Event::Paste(s) => self.paste(&s),
-                event::Event::Mouse(m) => match m.kind {
-                    MouseEventKind::ScrollUp => self.scroll = self.scroll.saturating_add(3),
-                    MouseEventKind::ScrollDown => self.scroll = self.scroll.saturating_sub(3),
-                    _ => {}
-                },
+                event::Event::Mouse(m) => self.scroll.mouse(m, std::time::Instant::now()),
                 _ => {}
             }
         }
@@ -479,8 +476,21 @@ impl Screen {
             }
             }
             if self.terminal.is_some(){
-            if event::poll(Duration::ZERO)?&&let event::Event::Key(k)=event::read()?&&(k.code==KeyCode::Esc||(k.code==KeyCode::Char('c')&&k.modifiers.contains(KeyModifiers::CONTROL))){cancel.cancel();}
-            self.draw(title,&activity.status(started.elapsed(),cancel.is_cancelled()),&activity.preview)?;
+            if event::poll(Duration::ZERO)? {
+                match event::read()?{
+                    event::Event::Key(k) if k.kind!=KeyEventKind::Release => match k.code{
+                        KeyCode::Esc=>cancel.cancel(),
+                        KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL)=>cancel.cancel(),
+                        KeyCode::PageUp=>self.scroll.page(true),
+                        KeyCode::PageDown=>self.scroll.page(false),
+                        _=>{}
+                    },
+                    event::Event::Mouse(m)=>self.scroll.mouse(m,std::time::Instant::now()),
+                    _=>{}
+                }
+            }
+            let width=self.terminal.as_ref().and_then(|t|t.size().ok()).map_or(80,|s|s.width as usize);
+            self.draw(title,&activity.status_for_width(started.elapsed(),cancel.is_cancelled(),width),&activity.preview)?;
             }
             }
             }
@@ -504,6 +514,20 @@ fn wrap(text: &str, width: usize) -> Vec<&str> {
         lines.push(&line[start..]);
     }
     lines
+}
+#[test]
+fn compact_screens_keep_the_real_cursor_and_never_overlap_the_transcript() {
+    let mut editor = Editor::default();
+    editor.set("▏\nold\nline\nfinal😀".into());
+    for height in 1..40 {
+        let areas = screen_areas(ratatui::layout::Rect::new(0, 0, 20, height));
+        assert!(areas[3].height > 0);
+        assert_eq!(areas[3].bottom(), height);
+        assert!(areas.windows(2).all(|pair| pair[0].bottom() == pair[1].y));
+        assert!(composer_view(&editor, 20, areas[3].height.into()).ends_with("final😀▏"));
+    }
+    editor.at = 0;
+    assert_eq!(composer_view(&editor, 20, 1), "› ▏▏");
 }
 #[test]
 fn wraps_wide_input() {
