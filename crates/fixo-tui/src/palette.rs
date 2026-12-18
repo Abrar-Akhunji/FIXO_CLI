@@ -138,6 +138,13 @@ fn description(cmd: &str) -> &'static str {
         "/edit" => "Edit a paste",
         "/telemetry" => "Inspect or configure telemetry",
         "/doctor" | "/status" => "Check your environment",
+        "/editor" => "Edit the prompt in VISUAL or EDITOR",
+        "/drafts" => "Restore a saved prompt",
+        "/btw" => "Ask a separate question without tools",
+        "/copy" => "Copy the last answer",
+        "/export" => "Save the conversation as Markdown",
+        "/timeline" => "Inspect a turn or branch the conversation",
+        "/terminal-setup" => "Check screen, color, keyboard and clipboard",
         "/start" => "Choose a task or set up FIXO",
         "/style" => "Choose how detailed answers should be",
         "/overview" => "See project files and README locally",
@@ -153,6 +160,19 @@ fn description(cmd: &str) -> &'static str {
 }
 
 impl Screen {
+    pub fn line_command(&mut self, help: &'static str) -> Result<Option<&'static str>> {
+        let names = help
+            .split_whitespace()
+            .filter(|s| s.starts_with('/'))
+            .collect::<Vec<_>>();
+        let rows = names
+            .iter()
+            .map(|c| format!("{c}   {}", description(c)))
+            .collect::<Vec<_>>();
+        Ok(self
+            .choose("Commands · choose by name or description", &rows)?
+            .map(|i| names[i]))
+    }
     pub(super) fn palette(&mut self, help: &str) -> Result<Option<Input>> {
         let mut cmds = help
             .split_whitespace()
@@ -188,6 +208,12 @@ impl Screen {
             if matches!(
                 cmd,
                 "/models"
+                    | "/terminal-setup"
+                    | "/timeline"
+                    | "/btw"
+                    | "/drafts"
+                    | "/editor"
+                    | "/copy"
                     | "/start"
                     | "/overview"
                     | "/style"

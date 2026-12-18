@@ -678,6 +678,180 @@ fn search_models_and_use_selection_for_a_real_turn() -> Result<()> {
 }
 
 #[test]
+fn accessible_edits_require_the_current_confirmation_and_preserve_terminal() -> Result<()> {
+    use common::{message, reply, serve};
+    use serde_json::json;
+    for approve in [false, true] {
+        let tmp = tempfile::tempdir()?;
+        let (url, worker) = serve(vec![
+            reply(
+                "write_file",
+                json!({"path":"note.txt","content":"new-note"}),
+            ),
+            message("finished"),
+        ])?;
+        let (mut m, mut child) = isolated_terminal(
+            tmp.path(),
+            &[
+                "--accessible",
+                "--check",
+                "true",
+                "--model",
+                "test",
+                "--provider",
+                "openai",
+            ],
+            Some(&url),
+        )?;
+        receive(&mut m, "/help")?;
+        m.write_all(b"create a file\r")?;
+        let prompt = receive(&mut m, "Press Enter to deny.")?;
+        ensure!(
+            !prompt.contains('\x1b') && prompt.contains("note.txt") && prompt.contains("new-note")
+        );
+        let phrase = prompt
+            .rsplit_once("Type approve ")
+            .and_then(|(_, s)| s.split_whitespace().next())
+            .ok_or_else(|| anyhow::anyhow!("missing prompt"))?;
+        ensure!(!tmp.path().join("note.txt").exists());
+        if approve {
+            m.write_all(format!("approve {phrase}\r").as_bytes())?;
+        } else {
+            m.write_all(b"yes\r")?;
+        }
+        receive(&mut m, if approve { "finished" } else { "tool failed" })?;
+        ensure!(tmp.path().join("note.txt").exists() == approve);
+        m.write_all(b"/exit\r")?;
+        ensure!(child.0.wait()?.success());
+        worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("server failed"))??;
+    }
+    Ok(())
+}
+
+#[test]
+fn side_question_never_joins_context_and_exports_follow_the_timeline() -> Result<()> {
+    use common::{message, serve};
+    use serde_json::json;
+    let tmp = tempfile::tempdir()?;
+    let mut aside = message("side-only-result");
+    aside["_tools"] = json!([]);
+    aside["_exclude_text"] = json!("only-in-main");
+    aside["_required_text"] = json!("short side question");
+    let mut next = message("second-answer");
+    next["_exclude_text"] = json!("side-only-result");
+    next["_required_text"] = json!("only-in-main");
+    let (url, worker) = serve(vec![message("first-answer"), aside, next])?;
+    let (mut m, mut child) = isolated_terminal(
+        tmp.path(),
+        &["--accessible", "--provider", "groq", "--model", "test"],
+        Some(&url),
+    )?;
+    receive(&mut m, "/help")?;
+    m.write_all(b"only-in-main\r")?;
+    receive(&mut m, "first-answer")?;
+    m.write_all(b"/btw short side question\r")?;
+    receive(&mut m, "side-only-result")?;
+    m.write_all(b"explain more\r")?;
+    receive(&mut m, "second-answer")?;
+    m.write_all(b"/export example.md\r")?;
+    receive(&mut m, "Saved example.md")?;
+    let exported = std::fs::read_to_string(tmp.path().join("example.md"))?;
+    ensure!(
+        exported.contains("first-answer")
+            && exported.contains("second-answer")
+            && !exported.contains("side")
+    );
+    m.write_all(b"/timeline\r")?;
+    receive(&mut m, "blank cancels")?;
+    m.write_all(b"2\r")?;
+    receive(&mut m, "Branch after")?;
+    m.write_all(b"2\r")?;
+    receive(&mut m, "Branched conversation")?;
+    m.write_all(b"/export example.md\r")?;
+    receive(&mut m, "Cannot export")?;
+    ensure!(std::fs::read_to_string(tmp.path().join("example.md"))? == exported);
+    m.write_all(b"/export branch.md\r")?;
+    receive(&mut m, "Saved branch.md")?;
+    let branch = std::fs::read_to_string(tmp.path().join("branch.md"))?;
+    ensure!(branch.contains("first-answer") && !branch.contains("second-answer"));
+    m.write_all(b"/commands\r")?;
+    receive(&mut m, "blank cancels")?;
+    m.write_all(b"terminal-setup\r1\r")?;
+    receive(&mut m, "Clipboard")?;
+    m.write_all(b"/exit\r")?;
+    ensure!(child.0.wait()?.success());
+    worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("side question fixture"))??;
+    Ok(())
+}
+
+#[test]
+fn side_question_picker_returns_to_the_unsent_draft() -> Result<()> {
+    use common::{message, serve};
+    let tmp = tempfile::tempdir()?;
+    let mut reply = message("separate-answer");
+    reply["_exclude_text"] = serde_json::json!("unfinished");
+    reply["_required_text"] = serde_json::json!("short question");
+    let (url, worker) = serve(vec![reply])?;
+    let (mut m, mut child) = isolated_terminal(
+        tmp.path(),
+        &["--provider", "groq", "--model", "test"],
+        Some(&url),
+    )?;
+    receive(&mut m, "Alt+Enter")?;
+    m.write_all(b"unfinished\x10")?;
+    receive(&mut m, "close")?;
+    m.write_all(b"/btw\r")?;
+    receive(&mut m, "Side question")?;
+    m.write_all(b"short question\r")?;
+    receive(&mut m, "separate-answer")?;
+    m.write_all(b"\x18s")?;
+    receive(&mut m, "Draft saved")?;
+    m.write_all(b"\x18r")?;
+    receive(&mut m, "unfinished")?;
+    m.write_all(b"\r")?;
+    receive(&mut m, "Alt+Enter")?;
+    m.write_all(b"\x11")?;
+    receive(&mut m, "\x1b[?1049l")?;
+    ensure!(child.0.wait()?.success());
+    worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("side question fixture"))??;
+    Ok(())
+}
+
+#[test]
+fn stash_restore_and_edit_history_preserve_the_draft_without_submitting() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut m, mut child) = isolated_terminal(tmp.path(), &[], None)?;
+    receive(&mut m, "Alt+Enter")?;
+    m.write_all(b"waiting-draft\x18s")?;
+    receive(&mut m, "Draft saved")?;
+    m.write_all(b"\x18r")?;
+    receive(&mut m, "restore to composer")?;
+    m.write_all(b"\r")?;
+    receive(&mut m, "waiting-draft")?;
+    m.write_all(b"\x1b[200~ added-text\x1b[201~")?;
+    receive(&mut m, "added-text")?;
+    m.write_all(b"\x1a\x19")?;
+    receive(&mut m, "added-text")?;
+    m.write_all(b"\x03/terminal-setup\r")?;
+    receive(&mut m, "Clipboard")?;
+    m.write_all(b"\x11")?;
+    receive(&mut m, "\x1b[?1049l")?;
+    ensure!(child.0.wait()?.success());
+    ensure!(
+        fixo_storage::Store::open(&tmp.path().join(".state"))?
+            .list(tmp.path())?
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
 fn fullscreen_edits_require_deliberate_local_approval() -> Result<()> {
     use common::{message, reply, serve};
     use serde_json::json;

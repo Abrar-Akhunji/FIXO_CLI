@@ -305,11 +305,34 @@ impl Screen {
                     KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                         picker = Picker::default()
                     }
+                    KeyCode::Char('n' | 'p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        picker.step(
+                            if key.code == KeyCode::Char('n') {
+                                1
+                            } else {
+                                -1
+                            },
+                            found.len(),
+                        )
+                    }
+                    KeyCode::Tab => picker.step(1, found.len()),
+                    KeyCode::BackTab => picker.step(-1, found.len()),
                     KeyCode::Home => picker.at = 0,
                     KeyCode::End => picker.at = found.len().saturating_sub(1),
-                    KeyCode::Char(c) => picker.append(&c.to_string()),
+                    KeyCode::Char(c)
+                        if !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        picker.append(&c.to_string())
+                    }
                     KeyCode::Backspace => {
-                        picker.query.pop();
+                        let len = picker
+                            .query
+                            .grapheme_indices(true)
+                            .next_back()
+                            .map_or(0, |(i, _)| i);
+                        picker.query.truncate(len);
                         picker.at = 0;
                     }
                     KeyCode::Up => picker.step(-1, found.len()),
@@ -346,9 +369,7 @@ impl Screen {
         cancel: &CancellationToken,
     ) -> Result<fixo_core::EditChoice> {
         use fixo_core::EditChoice;
-        let Some(t) = &mut self.terminal else {
-            return Ok(EditChoice::Deny);
-        };
+
         // Path's Debug representation already escapes control characters and
         // preserves non-UTF8 bytes. Do not escape the surrounding quotes twice.
         let paths = request
@@ -361,6 +382,29 @@ impl Screen {
             "Review edit   {}   {paths}",
             request.operation.escape_default()
         );
+        let Some(t) = &mut self.terminal else {
+            if !self.plain_review || cancel.is_cancelled() {
+                return Ok(EditChoice::Deny);
+            }
+            // User input may already be queued. An unpredictable code ties a decision
+            // to this exact displayed edit. Blank, EOF and every other input deny it.
+            let code = uuid::Uuid::new_v4().simple().to_string();
+            let code = &code[..6];
+            println!(
+                "{}\n{}\nEnd of proposed edit.",
+                heading,
+                fixo_telemetry::display_text(&request.preview)
+            );
+            println!("Type approve {code} to allow once. Press Enter to deny.");
+            let answer = self.line_answer()?;
+            return Ok(
+                if !cancel.is_cancelled() && answer == Some(format!("approve {code}")) {
+                    EditChoice::Once
+                } else {
+                    EditChoice::Deny
+                },
+            );
+        };
         let mut scroll = 0usize;
         let mut at = 0usize;
         let actions = [

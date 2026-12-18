@@ -142,12 +142,10 @@ impl Client<'_> {
                 "Encrypted key locked · /unlock"
             } else if id != provider && self.store.preference(&id)? != true {
                 "No saved key"
+            } else if self.os_keys.contains(&id) {
+                "OS key unlocked for this session · /lock to clear"
             } else {
-                match fixo_storage::credentials::with_key(&id, |_| Ok(())) {
-                    Ok(Some(())) => "OS credential store",
-                    Ok(None) => "No saved key",
-                    Err(_) => "OS store unavailable · use /connect",
-                }
+                "OS key not loaded"
             }
         };
         let saved = self.store.preference("default_provider")?;
@@ -360,8 +358,9 @@ impl Client<'_> {
             let token = CancellationToken::new();
             let rx = fixo_tui::Dashboard::operation("Fetching models");
             let fetch = async {
-                let provider =
-                    self.connection_with(name, "discovery", None, false, key.as_ref())?;
+                let provider = self
+                    .connection_with(name, "discovery", None, false, key.as_ref(), &token)
+                    .await?;
                 self.catalog(provider, &token).await
             };
             let result = screen.wait(&Header::setup(name), fetch, &token, rx).await?;
@@ -428,8 +427,9 @@ impl Client<'_> {
                 Some(2) => {
                     let token = CancellationToken::new();
                     let check = async {
-                        let provider =
-                            self.connection_with(name, &model, None, false, key.as_ref())?;
+                        let provider = self
+                            .connection_with(name, &model, None, false, key.as_ref(), &token)
+                            .await?;
                         check_access(provider, &token).await
                     };
                     let result = screen

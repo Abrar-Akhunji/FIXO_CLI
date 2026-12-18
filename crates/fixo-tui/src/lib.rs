@@ -4,6 +4,7 @@ pub use activity::{Dashboard, DashboardSnapshot, activity_channel};
 mod completion;
 mod dialog;
 mod diff;
+mod drafts;
 use markdown::Role;
 mod header;
 mod home;
@@ -12,6 +13,7 @@ pub use header::Header;
 mod markdown;
 mod scroll;
 mod secret;
+mod terminal_info;
 use anyhow::Result;
 use crossterm::{
     event::{
@@ -58,7 +60,7 @@ pub enum Input {
     Timeout,
     Closed,
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Editor {
     pasted: bool,
     files: Vec<String>,
@@ -264,8 +266,11 @@ pub struct Screen {
     ui: home::Ui,
     turn_files: Vec<String>,
     workspace: String,
+    last_answer: String,
+    plain_review: bool,
     transcript: markdown::Transcript,
     input: Editor,
+    drafts: drafts::Drafts,
     inverted: bool,
     pastes: Vec<String>,
     lines: Option<std::sync::mpsc::Receiver<io::Result<String>>>,
@@ -285,8 +290,11 @@ impl Screen {
             ui: home::Ui::default(),
             turn_files: vec![],
             workspace: String::new(),
+            last_answer: String::new(),
+            plain_review: false,
             transcript: Default::default(),
             input: Editor::default(),
+            drafts: Default::default(),
             inverted: false,
             pastes: vec![],
             lines: None,
@@ -391,6 +399,12 @@ impl Screen {
     // A restored draft may have originated from a multi-line paste. Never
     // automatically persist it when the user resubmits after setup.
     pub fn restore_draft(&mut self, input: &str) {
+        if !self.input.value.trim().is_empty() {
+            self.stash();
+            if !self.input.value.trim().is_empty() {
+                return;
+            }
+        }
         self.prefill(input.to_owned());
         self.input.pasted = true;
         self.input.files = std::mem::take(&mut self.turn_files);
@@ -399,11 +413,13 @@ impl Screen {
         std::mem::take(&mut self.turn_files)
     }
     pub fn prefill(&mut self, input: String) {
+        self.drafts.reset();
         self.input.set(completion::paste_text(&input));
     }
     pub fn clear(&mut self) {
         self.clear_pastes();
         self.transcript.clear();
+        self.last_answer.clear();
         self.ui.changes.clear();
         self.ui.summary.clear();
         self.scroll.reset();
@@ -415,6 +431,7 @@ impl Screen {
         self.append(Role::User, text);
     }
     pub fn assistant(&mut self, text: &str) {
+        self.last_answer = fixo_telemetry::display_text(text);
         self.append(Role::Assistant, text);
     }
     pub fn report(&mut self, result: &fixo_core::RunResult) {
@@ -430,6 +447,21 @@ impl Screen {
             .map(|p| fixo_telemetry::display_text(&p.to_string_lossy()))
             .collect();
         let mut details = vec![];
+        if let Some(stats) = &result.stats
+            && stats.duration_ms > 0
+        {
+            details.push(fixo_core::duration(stats.duration_ms));
+        }
+        let usage = result.usage;
+        if usage.requests > 0
+            && usage.input_reports == usage.requests
+            && usage.output_reports == usage.requests
+        {
+            details.push(format!(
+                "{} tokens",
+                usage.input_tokens.saturating_add(usage.output_tokens)
+            ));
+        }
         if !result.modified.is_empty() {
             let count = result.modified.len();
             details.push(format!(
@@ -590,6 +622,11 @@ impl Screen {
             "Ctrl+B           Session details",
             "Ctrl+R           Search history",
             "Shift+Tab        Cycle modes",
+            "Ctrl+Z / Y       Undo / redo prompt edits",
+            "Ctrl+X S / R     Save / restore draft",
+            "Ctrl+X E or F7   Open external editor",
+            "Ctrl+X Y         Copy latest answer",
+            "Ctrl+X H         Conversation timeline",
             "Ctrl+X then M    Switch model",
             "Ctrl+X then L    Open sessions",
             "Ctrl+X then N    New session",
@@ -603,6 +640,7 @@ impl Screen {
             "Ctrl+← / →       Move by word",
             "↑ / ↓            Move between lines or recall history",
             "PgUp / PgDn      Scroll transcript",
+            "Ctrl+Home / End  First / latest message",
             "Esc              Dismiss or cancel",
             "Ctrl+C           Clear draft, quit if empty",
             "Ctrl+D / Q       Quit",
@@ -637,8 +675,21 @@ impl Screen {
                     self.pastes.len(),
                 );
             }
-            let start =
-                self.transcript.is_empty() && progress.is_none() && !self.workspace.is_empty();
+            let width = area.width.min(108).saturating_sub(4).max(1) as usize;
+            let expand = if self.input.value.len() < width.saturating_sub(3)
+                && !self.input.value.contains('\n')
+            {
+                0
+            } else {
+                wrap(&self.input.display(), width)
+                    .len()
+                    .saturating_sub(3)
+                    .min(8) as u16
+            };
+            let start = expand == 0
+                && self.transcript.is_empty()
+                && progress.is_none()
+                && !self.workspace.is_empty();
             if start {
                 let panel = home::home_panel(area);
                 let hint = if self.input.value.is_empty() {
@@ -665,7 +716,7 @@ impl Screen {
                 let dock_height = if progress.is_none() && area.height < 13 {
                     area.height.saturating_sub(5).clamp(1, 5)
                 } else {
-                    7
+                    (7 + expand).min(area.height.saturating_sub(5).max(7))
                 };
                 let dock = home::band(area, area.height.saturating_sub(dock_height), dock_height);
                 let body = if progress.is_none() {
@@ -812,6 +863,17 @@ impl Screen {
                     if self.ui.leader {
                         self.ui.leader = false;
                         let command = match k.code {
+                            KeyCode::Char('s') => {
+                                self.stash();
+                                continue;
+                            }
+                            KeyCode::Char('r') => {
+                                self.pick_draft()?;
+                                continue;
+                            }
+                            KeyCode::Char('e') => "/editor",
+                            KeyCode::Char('y') => "/copy",
+                            KeyCode::Char('h') => "/timeline",
                             KeyCode::Char('m') => "/models",
                             KeyCode::Char('l') => "/sessions",
                             KeyCode::Char('b') => "/sidebar",
@@ -824,7 +886,29 @@ impl Screen {
                         return Ok(Input::Line(command.into()));
                     }
                     match k.code {
+                        KeyCode::Char('z' | 'y') if ctrl => {
+                            self.drafts
+                                .undo(&mut self.input, k.code == KeyCode::Char('y'));
+                            continue;
+                        }
+                        KeyCode::Char(c) if !ctrl => {
+                            self.drafts.checkpoint(&self.input, !c.is_whitespace())
+                        }
+                        KeyCode::Char('w' | 'k' | 'u' | 'j')
+                        | KeyCode::Delete
+                        | KeyCode::Backspace
+                        | KeyCode::Tab => self.drafts.checkpoint(&self.input, false),
+                        KeyCode::Enter if !k.modifiers.is_empty() || self.ui.menu.open() => {
+                            self.drafts.checkpoint(&self.input, false)
+                        }
+                        _ => self.drafts.boundary(),
+                    }
+                    match k.code {
+                        KeyCode::F(7) if !help.is_empty() => {
+                            return Ok(Input::Line("/editor".into()));
+                        }
                         KeyCode::Char('c') if ctrl && !self.input.value.is_empty() => {
+                            self.drafts.reset();
                             self.input = Editor::default();
                             self.at = self.history.len();
                             self.draft = None;
@@ -909,6 +993,8 @@ impl Screen {
                         }
                         KeyCode::Left => self.input.left(),
                         KeyCode::Right => self.input.right(),
+                        KeyCode::Home if ctrl => self.scroll.jump(0),
+                        KeyCode::End if ctrl => self.scroll.reset(),
                         KeyCode::Home => self.input.at = 0,
                         KeyCode::End => self.input.at = self.input.value.len(),
                         KeyCode::Delete => self.input.delete(),
@@ -926,6 +1012,7 @@ impl Screen {
                             self.input = Editor::default();
                         }
                         KeyCode::Enter => {
+                            self.drafts.reset();
                             let submitted = std::mem::take(&mut self.input);
                             let s = submitted.value;
                             let mut words = s.split_whitespace();
@@ -973,6 +1060,7 @@ impl Screen {
                             return Ok(Input::Line(s));
                         }
                         KeyCode::Esc => {
+                            self.drafts.checkpoint(&self.input, false);
                             self.input = self.draft.take().unwrap_or_default();
                             self.at = self.history.len();
                         }
@@ -985,7 +1073,10 @@ impl Screen {
                         _ => {}
                     }
                 }
-                event::Event::Paste(s) => self.paste(&s),
+                event::Event::Paste(s) => {
+                    self.drafts.checkpoint(&self.input, false);
+                    self.paste(&s)
+                }
                 event::Event::Mouse(m) if !self.ui.mouse_off => {
                     let hit = |r: &ratatui::layout::Rect| r.contains((m.column, m.row).into());
                     if m.kind == MouseEventKind::Down(event::MouseButton::Left) {
@@ -1021,8 +1112,14 @@ impl Screen {
             }
         }
     }
+    pub fn enable_plain_review(&mut self) {
+        self.plain_review =
+            self.lines.is_some() && io::stdin().is_terminal() && io::stdout().is_terminal();
+    }
     pub fn approvals(&mut self) -> Option<tokio::sync::mpsc::Sender<fixo_core::LocalPrompt>> {
-        self.terminal.as_ref()?;
+        if self.terminal.is_none() && !self.plain_review {
+            return None;
+        }
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         self.prompts = Some(rx);
         Some(tx)

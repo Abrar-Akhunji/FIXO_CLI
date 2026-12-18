@@ -205,7 +205,7 @@ fn history_safe(s: &str) -> bool {
         && !s.starts_with(' ')
         && !matches!(
             s.split_whitespace().next(),
-            Some("/remember" | "/history" | "/forget" | "/exit" | "/quit" | "/mcp")
+            Some("/btw" | "/remember" | "/history" | "/forget" | "/exit" | "/quit" | "/mcp")
         )
         && fixo_telemetry::display_text(s) == s
 }

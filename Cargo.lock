@@ -876,11 +876,13 @@ dependencies = [
  "fixo-core",
  "fixo-telemetry",
  "ratatui",
+ "shlex",
  "tempfile",
  "tokio",
  "tokio-util",
  "unicode-segmentation",
  "unicode-width",
+ "uuid",
  "zeroize",
 ]
 

@@ -24,5 +24,6 @@ ratatui.workspace = true
 crossterm.workspace = true
 tokio.workspace = true
 
-[dev-dependencies]
 tempfile.workspace = true
+shlex = "2"
+uuid.workspace = true

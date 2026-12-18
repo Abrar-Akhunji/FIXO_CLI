@@ -50,7 +50,9 @@ fixo-rs setup
 
 For guided setup, run `fixo-rs` and type `/connect` or `/connect openrouter`. Choose where to keep the API key, enter it at the hidden prompt, then pick a model. If the OS credential store is unavailable, choose **Encrypt a key locally with a passphrase** or **Use a key for this session only**. Use **Test access before saving** to catch rejected credentials. Saving the provider and model as defaults is a separate choice.
 
-Use `/connect status` to see the active selection, `/connect test` to check access without sending a chat, and `/model save` to keep the current model. OpenRouter checks the key directly. Other providers may expose public catalogs, so a successful check alone cannot guarantee model access. For [custom endpoints and local inference](docs/migration/README.md#provider-configuration), use `/connect add`.
+On macOS, Keychain may ask for access the first time you use a provider. Choose **Allow** to use the saved key for this CLI session. FIXO reuses that key in memory for follow-up requests. `/lock` clears the in-memory key without deleting the saved login. A new process or a provider switch can require approval again.
+
+Use `/connect status` to see the active selection without opening Keychain, `/connect test` to check access without sending a chat, and `/model save` to keep the current model. OpenRouter checks the key directly. Other providers may expose public catalogs, so a successful check alone cannot guarantee model access. For [custom endpoints and local inference](docs/migration/README.md#provider-configuration), use `/connect add`.
 
 Model requests can include source files and tool output. Start in a disposable project without secrets. Use a separate `FIXO_HOME` to try a fresh profile. Existing v1 users should [preview the import](docs/migration/README.md#migration-and-rollback) with `fixo-rs migrate --dry-run` before starting a session.
 
@@ -96,7 +98,7 @@ Press **F6** or enter `/setup` to choose a provider, configure access and select
 
 Type `/` to see commands in place. Use ↑ and ↓ to move through matches, then Tab to insert. Type `@` and select a file with Tab to include its contents in your next message. FIXO checks file permissions before reading it. Remove the reference to detach the file.
 
-Use `/settings` for high contrast, reduced motion, monochrome output or terminal mouse selection. Run `fixo-rs --accessible` for plain, scrolling lines with numbered provider and model choices and hidden key entry.
+Use `/settings` for high contrast, reduced motion, monochrome output or terminal mouse selection. Run `fixo-rs --accessible` for plain, scrolling lines with numbered choices, hidden key entry and text-based edit review. Type `/commands` to search actions or `/terminal-setup` to check your terminal.
 
 Use Shift+Tab to cycle Build, Plan and Explore. During an edit request, use `[` and `]` to jump between changes. Esc denies the edit. The [terminal guide](docs/migration/README.md#open-the-interactive-terminal) covers credential storage and keyboard controls.
 
@@ -104,7 +106,11 @@ Run `fixo-rs -i "Explain the test failures"` to edit a draft before submitting i
 
 | Goal | Commands |
 | --- | --- |
-| Get started | `/start`, `/overview` |
+| Get started | `/start`, `/overview`, `/commands` |
+| Work on a draft in full screen | Ctrl+Z / Ctrl+Y to undo or redo typing, Ctrl+X then S to save in memory, `/drafts` to restore, F7 for your editor |
+| Ask a separate question | `/btw QUESTION` sends one independent request without tools or chat history |
+| Revisit a turn or branch the conversation | `/timeline` keeps project files unchanged |
+| Copy an answer or save a conversation | `/copy`, `/export notes.md` |
 | Choose answer length | `/style brief`, `/style balanced`, `/style detailed` |
 | Edit a failed prompt before resending | `/retry` in full screen, then review and press Enter |
 | Understand the project | `/index`, `/find SYMBOL`, `/explain PATH` |

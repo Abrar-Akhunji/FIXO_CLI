@@ -1,5 +1,6 @@
 //! Native preview. Keep the public fixo binary on v1 until the parity gates pass.
 mod commands;
+mod conversation;
 mod install;
 mod loops;
 mod mcp;
@@ -350,6 +351,7 @@ struct Client<'a> {
     settings: Settings,
     model_override: Option<String>,
     session_key: Option<(String, fixo_storage::credentials::Secret)>,
+    os_keys: providers::OsKeys,
     policy: Policy,
     active_skills: Vec<String>,
     selected: Vec<PathBuf>,
@@ -372,14 +374,22 @@ impl Client<'_> {
             )?,
         })
     }
-    fn provider(&self, model: &str) -> Result<Provider> {
+    async fn ready_provider(&self, model: &str, cancel: &CancellationToken) -> Result<Provider> {
         let name = self
             .settings
             .provider
             .as_deref()
             .or(self.settings.endpoint.as_ref().map(|_| "openai"))
             .context("select a provider with --provider ID or setup before sending requests")?;
-        self.connection(name, model, self.settings.endpoint.as_deref(), false)
+        self.connection_with(
+            name,
+            model,
+            self.settings.endpoint.as_deref(),
+            false,
+            self.session_key.as_ref(),
+            cancel,
+        )
+        .await
     }
     async fn models(&self, cancel: &CancellationToken) -> Result<Value> {
         self.catalog(self.ready_provider("discovery", cancel).await?, cancel)
@@ -461,8 +471,11 @@ impl Client<'_> {
         if let (Some(name), Some(fallback)) =
             (&self.args.fallback_provider, &self.args.fallback_model)
         {
-            provider =
-                provider.with_fallback(name, self.connection(name, fallback, None, true)?)?;
+            provider = provider.with_fallback(
+                name,
+                self.connection_with(name, fallback, None, true, None, cancel)
+                    .await?,
+            )?;
         }
         let provider = provider
             .with_resume(
@@ -641,6 +654,12 @@ impl Client<'_> {
                 ));
         let terminal_input = io::stdin().is_terminal() && io::stdout().is_terminal();
         let mut screen = fixo_tui::Screen::open(inline)?;
+        let accessible = terminal_input
+            && inline
+            && (self.args.accessible || env::var("FIXO_UI").as_deref() == Ok("accessible"));
+        if accessible {
+            screen.enable_plain_review();
+        }
         if !inline {
             let saved = self.store.preference("terminal-appearance")?;
             let [light, mono, reduced, no_mouse] =
@@ -667,7 +686,11 @@ impl Client<'_> {
             screen.prefill(draft.join(" "));
         }
         if inline {
-            screen.push("FIXO Rust preview · /help for commands · edits require --allow-edit");
+            screen.push(if accessible {
+                "FIXO · /help for commands · /start guide · unapproved edits require review"
+            } else {
+                "FIXO Rust preview · /help for commands · edits require --allow-edit"
+            });
             if self.settings.provider.is_none() && self.settings.endpoint.is_none() {
                 screen.push(
                     "Use /connect to choose a provider and model or /providers use ID MODEL.",
@@ -766,6 +789,81 @@ impl Client<'_> {
             }
             let (cmd, mut arg) = input.split_once(' ').unwrap_or((input, ""));
             let mut cmd = commands::canonical(cmd);
+            if !timer && terminal_input && inline && cmd == "/commands" {
+                let Some(action) = screen.line_command(commands::HELP)? else {
+                    continue;
+                };
+                cmd = commands::canonical(action);
+                arg = "";
+                if !matches!(
+                    cmd,
+                    "/start"
+                        | "/overview"
+                        | "/mode"
+                        | "/models"
+                        | "/model"
+                        | "/sessions"
+                        | "/session"
+                        | "/setup"
+                        | "/timeline"
+                        | "/btw"
+                        | "/style"
+                        | "/shortcuts"
+                        | "/help"
+                        | "/terminal-setup"
+                        | "/usage"
+                        | "/stats"
+                        | "/log"
+                        | "/context"
+                        | "/diff"
+                        | "/review"
+                        | "/providers"
+                        | "/status"
+                        | "/doctor"
+                        | "/jobs"
+                        | "/runs"
+                        | "/index"
+                ) {
+                    screen.push(&format!(
+                        "Type {action} with any required arguments. See /help for syntax."
+                    ));
+                    continue;
+                }
+            }
+            if !timer
+                && matches!(
+                    cmd,
+                    "/timeline" | "/drafts" | "/editor" | "/export" | "/copy" | "/terminal-setup"
+                )
+            {
+                let action = (|| -> Result<()> {
+                    if cmd == "/terminal-setup" {
+                        screen.push(&screen.terminal_setup());
+                        return Ok(());
+                    }
+                    ensure!(terminal_input, "This command requires a terminal.");
+                    match cmd {
+                        "/timeline" => self.timeline(&mut screen, &mut resume, inline)?,
+                        "/drafts" => {
+                            ensure!(!inline, "Draft storage uses the full-screen composer.");
+                            screen.pick_draft()?
+                        }
+                        "/editor" => screen.external_editor()?,
+                        "/copy" => {
+                            screen.copy_answer()?;
+                            screen.push("Copied last answer")
+                        }
+                        "/export" => screen
+                            .push(&display_text(&self.export_session(resume.as_deref(), arg)?)),
+                        _ => {}
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = action {
+                    screen.push(&display_text(&e.to_string()))
+                }
+                continue;
+            }
             if matches!(
                 cmd,
                 "/new" | "/setup" | "/providers" | "/clear" | "/resume" | "/session" | "/sessions"
@@ -906,7 +1004,8 @@ impl Client<'_> {
             let needs_provider =
                 self.settings.provider.is_none() && self.settings.endpoint.is_none();
             if !timer && cmd == "/lock" {
-                screen.push(if self.session_key.take().is_some() {
+                let cleared = self.os_keys.clear();
+                screen.push(if self.session_key.take().is_some() || cleared {
                     "Session key cleared. OS and environment keys are unchanged."
                 } else {
                     "No session key in memory."
@@ -919,7 +1018,33 @@ impl Client<'_> {
                 continue;
             }
             let test = cmd == "/setup" && arg == "test";
-            let interactive_use = !cmd.starts_with('/')
+            let side_question;
+            if !timer
+                && terminal_input
+                && cmd == "/btw"
+                && arg.trim().is_empty()
+                && !needs_provider
+                && model != "no model"
+            {
+                let Some(question) = screen.setup_field(
+                    "Side question",
+                    "Question",
+                    "Enter sends to the provider without files, tools or chat history.",
+                )?
+                else {
+                    continue;
+                };
+                side_question = question;
+                arg = &side_question;
+            }
+            if cmd == "/btw" && (arg.trim().is_empty() || needs_provider || model == "no model") {
+                screen.push(
+                    "Choose a model with /connect, then use /btw QUESTION for a separate answer.",
+                );
+                continue;
+            }
+            let interactive_use = cmd == "/btw"
+                || !cmd.starts_with('/')
                 || matches!(cmd, "/plan" | "/run-plan" | "/fix-tests" | "/fix-ci")
                 || (cmd == "/model" && matches!(arg, "" | "list"))
                 || test;
@@ -968,6 +1093,22 @@ impl Client<'_> {
                         continue;
                     }
                 }
+            }
+            if !timer && cmd == "/btw" {
+                let token = CancellationToken::new();
+                let result = screen
+                    .wait(
+                        &title,
+                        self.aside(arg, model, &token),
+                        &token,
+                        fixo_tui::Dashboard::operation("Answering side question"),
+                    )
+                    .await?;
+                match result {
+                    Ok(text) => screen.assistant(&text),
+                    Err(e) => screen.push(&display_text(&e.to_string())),
+                }
+                continue;
             }
             if !timer && test {
                 let token = CancellationToken::new();
@@ -1050,6 +1191,13 @@ impl Client<'_> {
                         }
                         Ok(message)
                     });
+                // A cancelled provider preview must not retain access to another account.
+                let active = self
+                    .settings
+                    .provider
+                    .as_deref()
+                    .and_then(|name| providers::identity(self.home, name).ok());
+                self.os_keys.retain(active.as_deref());
                 screen.push(&display_text(&result.unwrap_or_else(|e| e.to_string())));
                 if draft {
                     screen.restore_draft(input);
@@ -1069,21 +1217,24 @@ impl Client<'_> {
                 continue;
             }
             let modes;
-            if !inline && cmd == "/mode" && arg == "next" {
+            if terminal_input && cmd == "/mode" && arg == "next" {
                 arg = match mode {
                     AgentMode::Build => "plan",
                     AgentMode::Plan => "explore",
                     AgentMode::Explore | AgentMode::Scout => "build",
                 };
             }
-            if !inline && cmd == "/mode" && arg.is_empty() {
+            if terminal_input && cmd == "/mode" && arg.is_empty() {
                 modes = ["Build", "Plan", "Explore", "Scout"].map(String::from);
                 let Some(i) = screen.choose("Mode", &modes)? else {
                     continue;
                 };
                 arg = &modes[i];
             }
-            if !inline && matches!(cmd, "/sessions" | "/session" | "/resume") && arg.is_empty() {
+            if terminal_input
+                && matches!(cmd, "/sessions" | "/session" | "/resume")
+                && arg.is_empty()
+            {
                 let mut deleting = false;
                 if cmd == "/session" {
                     let actions = [
@@ -1101,7 +1252,9 @@ impl Client<'_> {
                             continue;
                         }
                         Some(2) => {
-                            if resume.is_some() {
+                            if inline && resume.is_some() {
+                                screen.push("Type /rename followed by a session title.")
+                            } else if resume.is_some() {
                                 screen.prefill("/rename ".into())
                             } else {
                                 screen.push("Resume a conversation first")
@@ -1114,6 +1267,15 @@ impl Client<'_> {
                 }
                 let items = self.store.sessions(self.root)?;
                 let rows = items.iter().map(Self::display_session).collect::<Vec<_>>();
+                if rows.is_empty() {
+                    let hint = "No sessions here yet. Send a message to start one.";
+                    if inline {
+                        screen.push(hint);
+                    } else {
+                        screen.choose(hint, &["Back to prompt".into()])?;
+                    }
+                    continue;
+                }
                 let label = if deleting {
                     "Delete saved session"
                 } else {
@@ -1272,8 +1434,8 @@ impl Client<'_> {
                     | "/jobs" | "/log" | "/usage" | "/stats" | "/snapshot" | "/rewind"
                     | "/rename" | "/diff" | "/undo" | "/context" | "/context-window" => {
                         let response = self.session_command(cmd, arg, &mut resume)?;
-                        if !inline
-                            && (matches!(cmd, "/resume" | "/continue")
+                        if (!inline || accessible)
+                            && (matches!(cmd, "/resume" | "/continue" | "/rewind")
                                 || cmd == "/session" && arg.starts_with("load "))
                             && let Some(id) = &resume
                         {
@@ -1727,6 +1889,7 @@ async fn start(args: &Args, draft: &[String]) -> Result<u8> {
         settings,
         model_override: None,
         session_key: None,
+        os_keys: Default::default(),
         policy,
         store,
         active_skills: args.skill.clone(),
@@ -1794,7 +1957,10 @@ async fn start(args: &Args, draft: &[String]) -> Result<u8> {
         );
     }
     if local == "provider ping" {
-        c.provider("discovery")?.ping(&token).await?;
+        c.ready_provider("discovery", &token)
+            .await?
+            .ping(&token)
+            .await?;
         return Ok(args.info(json!({"reachable":true})));
     }
     if local.starts_with("provider ping ") {

@@ -207,7 +207,7 @@ impl Ui {
         let mut x = area.x;
         if self.leader || self.menu.open() || !empty {
             let label = if self.leader {
-                "Ctrl+X   M models   L sessions   N new   B panel   ? shortcuts   Esc cancel"
+                "Ctrl+X   S save   R restore   E edit   Y copy   H timeline   ? help   Esc"
             } else if self.menu.open() {
                 "↑↓ select   Tab insert   Esc dismiss   Enter confirm"
             } else {
@@ -263,7 +263,7 @@ impl Ui {
         let height = region
             .height
             .saturating_sub(u16::from(region.height >= 3))
-            .min(6);
+            .min(14);
         let panel = band(region, 0, height);
         if panel.is_empty() {
             return;
@@ -387,8 +387,14 @@ impl Ui {
                 "files"
             }
         );
+        let multiline = format!(
+            "{} lines   ·   F7 editor   Ctrl+Z undo   Ctrl+X S save   Enter send",
+            editor.value.split('\n').count()
+        );
         let hint = if !editor.files.is_empty() {
             &attachment_hint
+        } else if editor.value.contains('\n') {
+            &multiline
         } else if editor.value.starts_with("/providers use ") {
             "Enter model ID   Enter switch   Esc cancel"
         } else {

@@ -2,6 +2,65 @@
 //! An endpoint override must never borrow a provider's saved credential.
 use super::*;
 use fixo_storage::credentials;
+/// Owned by one CLI client. Only approved OS reads enter this map. The key
+/// for a custom profile already covers its endpoint and wire protocol.
+#[derive(Default)]
+pub(super) struct OsKeys(
+    tokio::sync::Mutex<std::collections::BTreeMap<String, credentials::Secret>>,
+);
+impl OsKeys {
+    pub fn clear(&mut self) -> bool {
+        let keys = self.0.get_mut();
+        let any = !keys.is_empty();
+        keys.clear();
+        any
+    }
+    pub fn retain(&mut self, selected: Option<&str>) {
+        self.0
+            .get_mut()
+            .retain(|id, _| Some(id.as_str()) == selected)
+    }
+    pub fn contains(&self, account: &str) -> bool {
+        self.0.try_lock().is_ok_and(|map| map.contains_key(account))
+    }
+    async fn read(
+        &self,
+        id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<credentials::Secret>> {
+        self.load(id, cancel, |id| {
+            credentials::with_key(id, |key| Ok(credentials::Secret::new(key.to_owned())))
+        })
+        .await
+    }
+    async fn load(
+        &self,
+        id: &str,
+        cancel: &CancellationToken,
+        lookup: impl FnOnce(&str) -> Result<Option<credentials::Secret>> + Send + 'static,
+    ) -> Result<Option<credentials::Secret>> {
+        // Serialize the first read so concurrent consumers share one OS dialog.
+        let mut keys = tokio::select! {biased;_=cancel.cancelled()=>bail!("cancelled"),keys=self.0.lock()=>keys};
+        if let Some(key) = keys.get(id) {
+            return Ok(Some(key.clone()));
+        }
+        let account = id.to_owned();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("provider-access".into())
+            .spawn(move || {
+                let _ = send.send(lookup(&account));
+            })?;
+        let value = tokio::select! {biased;_=cancel.cancelled()=>bail!("cancelled"),result=receive=>result.context("Credential lookup stopped")??};
+        if let Some(key) = &value {
+            credentials::validate_secret(key)?;
+            ensure!(!cancel.is_cancelled(), "cancelled");
+            keys.insert(id.to_owned(), key.clone());
+        }
+        Ok(value)
+    }
+}
+
 fn validate(name: &str, profile: &Value) -> Result<()> {
     ensure!(
         !REGISTRY.iter().any(|r| r.0 == name) && !matches!(name, "search-brave" | "search-tavily"),
@@ -274,7 +333,8 @@ impl Client<'_> {
             .and_then(|s| s.split_once(' '))
             .context("use /providers use ID MODEL")?;
         self.check_provider_switch()?;
-        selection(self.home, name, model)?;
+        let selected = selection(self.home, name, model)?;
+        self.os_keys.retain(selected["account"].as_str());
         self.session_key = None;
         self.settings.legacy_custom_proxy = false;
         self.settings.provider = Some(name.into());
@@ -285,63 +345,16 @@ impl Client<'_> {
         Ok(format!("New conversation   {name} / {model}"))
     }
 
-    /// A native credential prompt can block for a long time. Keep it off the
-    /// terminal thread and discard the read if the user cancels the request.
-    pub(super) async fn ready_provider(
-        &self,
-        model: &str,
-        cancel: &CancellationToken,
-    ) -> Result<Provider> {
-        let Some(name) = self.settings.provider.as_deref() else {
-            return self.provider(model);
-        };
-        if self.settings.endpoint.is_some()
-            || env::var_os("FIXO_API_KEY").is_some()
-            || self.session_key.is_some()
-            || !REGISTRY.iter().any(|r| r.0 == name)
-            || env::var_os(format!("{}_API_KEY", name.to_ascii_uppercase())).is_some()
-            || self.store.has_protected(name)?
-            || (name == "proxy" && self.settings.legacy_custom_proxy)
-        {
-            return self.provider(model);
-        }
-        ensure!(!cancel.is_cancelled(), "cancelled");
-        let id = name.to_owned();
-        let (send, receive) = tokio::sync::oneshot::channel();
-        std::thread::Builder::new()
-            .name("provider-access".into())
-            .spawn(move || {
-                let value =
-                    credentials::with_key(&id, |key| Ok(credentials::Secret::new(key.to_owned())));
-                let _ = send.send(value);
-            })?;
-        let value = tokio::select! {biased;_=cancel.cancelled()=>bail!("cancelled"),result=receive=>result.context("Credential lookup stopped")??};
-        self.connection_with(
-            name,
-            model,
-            None,
-            false,
-            Some(&(name.to_owned(), value.unwrap_or_default())),
-        )
-    }
-
-    pub(super) fn connection(
-        &self,
-        name: &str,
-        model: &str,
-        endpoint: Option<&str>,
-        fallback: bool,
-    ) -> Result<Provider> {
-        self.connection_with(name, model, endpoint, fallback, self.session_key.as_ref())
-    }
-    pub(super) fn connection_with(
+    pub(super) async fn connection_with(
         &self,
         name: &str,
         model: &str,
         endpoint: Option<&str>,
         fallback: bool,
         active: Option<&(String, credentials::Secret)>,
+        cancel: &CancellationToken,
     ) -> Result<Provider> {
+        ensure!(!cancel.is_cancelled(), "cancelled");
         let session = |id: &str| {
             active
                 .filter(|(account, _)| !fallback && endpoint.is_none() && account == id)
@@ -379,10 +392,11 @@ impl Client<'_> {
                     bail!("Encrypted key locked. Use /unlock in fixo-rs -i.")
                 }
                 Some(k) => k,
-                None if self.store.preference(&id)? == true => {
-                    credentials::with_key(&id, |key| Ok(credentials::Secret::new(key.to_owned())))?
-                        .context("custom key unavailable")?
-                }
+                None if self.store.preference(&id)? == true => self
+                    .os_keys
+                    .read(&id, cancel)
+                    .await?
+                    .context("custom key unavailable")?,
                 None => credentials::Secret::default(),
             };
             let protocol = if profile["openAICompat"] == true {
@@ -408,8 +422,7 @@ impl Client<'_> {
                 !self.store.has_protected(name)?,
                 "Encrypted key locked. Use /unlock in fixo-rs -i."
             );
-            credentials::with_key(name, |key| Ok(credentials::Secret::new(key.to_owned())))?
-                .unwrap_or_default()
+            self.os_keys.read(name, cancel).await?.unwrap_or_default()
         };
         Provider::with_key(name, endpoint, model, key)
     }
@@ -417,6 +430,58 @@ impl Client<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn repeated_provider_actions_prompt_once_until_lock_or_switch() -> Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let lookup = || {
+            let n = calls.clone();
+            move |_: &str| {
+                n.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(credentials::Secret::new("test-only".into())))
+            }
+        };
+        let mut keys = OsKeys::default();
+        let cancel = CancellationToken::new();
+        let (one, two) = tokio::join!(
+            keys.load("groq", &cancel, lookup()),
+            keys.load("groq", &cancel, lookup())
+        );
+        assert!(one?.is_some() && two?.is_some());
+        for _ in 0..5 {
+            assert!(keys.load("groq", &cancel, lookup()).await?.is_some());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(keys.clear());
+        keys.load("groq", &cancel, lookup()).await?;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        keys.retain(Some("other"));
+        assert!(!keys.contains("groq"));
+        keys.load("other", &cancel, lookup()).await?;
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn denied_missing_and_cancelled_reads_are_never_cached() -> Result<()> {
+        let keys = OsKeys::default();
+        let c = CancellationToken::new();
+        assert!(keys.load("a", &c, |_| bail!("denied")).await.is_err());
+        assert!(keys.load("a", &c, |_| Ok(None)).await?.is_none());
+        let token = c.clone();
+        assert!(
+            keys.load("a", &c, move |_| {
+                token.cancel();
+                Ok(Some(credentials::Secret::new("late".into())))
+            })
+            .await
+            .is_err()
+        );
+        assert!(!keys.contains("a"));
+        Ok(())
+    }
     #[test]
     fn custom_key_is_bound_to_endpoint_and_protocol() {
         let mut p = json!({"baseUrl":"https://one.invalid","openAICompat":true});
