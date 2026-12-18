@@ -5275,3 +5275,94 @@ fn verification_times_out_slow_commands_and_still_reports_following_checks() -> 
     assert_eq!(report["result"]["verification"], "failed");
     Ok(())
 }
+
+#[test]
+fn migration_flags_are_checked_before_dispatch_and_status_does_not_create_state() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let status = run(cli(root).args(["migrate", "--status"]), 0)?;
+    assert_eq!(status["data"]["imported"], 0);
+    for words in [
+        &["setup", "--provider", "openai", "--model", "x", "--dry-run"][..],
+        &[
+            "provider",
+            "add",
+            "custom",
+            "https://example.invalid",
+            "openai",
+            "--dry-run",
+        ],
+        &[
+            "provider",
+            "add",
+            "custom",
+            "https://example.invalid",
+            "openai",
+            "--credentials",
+            "openai",
+        ],
+        &[
+            "setup",
+            "--provider",
+            "openai",
+            "--model",
+            "x",
+            "--rollback",
+        ],
+        &["migrate", "--credentials", "openai", "--rollback"],
+    ] {
+        run(cli(root).args(words), 1)?;
+    }
+    assert!(!root.join(".state").exists());
+    Ok(())
+}
+
+#[test]
+fn credential_preview_validates_the_source_and_custom_endpoint_without_creating_state() -> Result<()>
+{
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let home = root.join(".state");
+    fs::create_dir(&home)?;
+    let config = home.join("providers.json");
+    let mut doc = json!({
+        "openai":{"apiKey":"sample-private-value"},
+        "local":{"apiKey":"local-private-value","custom":{
+            "displayName":"Example","baseUrl":"https://example.invalid/v1","openAICompat":true
+        }}
+    });
+    fs::write(&config, doc.to_string())?;
+    let preview = |name: &str, code| {
+        run(
+            cli(root).args(["migrate", "--dry-run", "--credentials", name]),
+            code,
+        )
+    };
+    let success = preview("openai", 0)?;
+    assert_eq!(
+        success["data"],
+        json!({"provider":"openai","validSource":true,"stored":false,"vaultChecked":false})
+    );
+    assert!(!success.to_string().contains("private-value"));
+    preview("local", 1)?;
+    assert!(!home.join("v2").exists());
+    run(cli(root).args(["migrate", "--custom-provider", "local"]), 0)?;
+    let db = home.join("v2/state.db");
+    let before = fs::read(&db)?;
+    assert!(!preview("local", 0)?.to_string().contains("private-value"));
+    assert_eq!(fs::read_to_string(&config)?, doc.to_string());
+    doc["local"]["custom"]["baseUrl"] = json!("https://different.invalid");
+    doc["openai"]["apiKey"] = json!("ENC:broken-private-value");
+    fs::write(&config, doc.to_string())?;
+    for name in ["openai", "local"] {
+        assert!(!preview(name, 1)?.to_string().contains("private-value"));
+    }
+    run(
+        cli(root).args(["migrate", "--custom-provider", "local", "--dry-run"]),
+        1,
+    )?;
+    run(cli(root).args(["migrate", "--status"]), 0)?;
+    assert_eq!(fs::read(db)?, before);
+    assert_eq!(fs::read_to_string(config)?, doc.to_string());
+    Ok(())
+}

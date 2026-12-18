@@ -132,9 +132,10 @@ The first session-backed invocation imports both session formats, Markdown, JSON
 
 - `migrate --dry-run` validates available import records without initializing v2 storage.
 - `migrate` explicitly imports missing records in a transaction. Conflicting IDs block the import.
-- `migrate --status` reports imported session count.
+- `migrate --status` reports the imported session count without creating or updating the database.
 - `migrate --rollback` removes imported rows only and prevents another automatic import. Native sessions, native notes and separately imported credentials remain. To resume using v1, run the existing npm command.
-- `migrate --credentials NAME` separately copies a built-in provider credential to the OS store. It refuses a conflicting entry. The Linux native keyring can be session-scoped. Test store availability on the target host. The automated tests use synthetic encrypted fixtures and never access personal provider keys.
+- `migrate --credentials NAME --dry-run` validates the source key, including decryption when needed. It checks registered custom endpoints against legacy metadata. It never opens the OS credential store, so vault availability and conflicts are checked only during import. Migration flags on setup and provider commands are rejected before any changes.
+- `migrate --credentials NAME` separately copies a built-in or registered custom provider credential to the OS store. It refuses a conflicting entry. The Linux native keyring can be session-scoped. Test store availability on the target host. The automated tests use synthetic encrypted fixtures and never access personal provider keys.
 - v2 reads legacy model selection, routing, stream recovery, tool budgets, large-file limits and pre-save preferences when `v2/settings.json` is absent. An existing v1 isolation requirement still applies with v2 settings. `--sandbox-mode strict|read-only|devbox` enables OS isolation and cannot weaken that requirement.
 - For optional USD estimates, map each exact `provider/model` to nonnegative input and output prices per million tokens under `usd_per_million` in `v2/settings.json`. For example, a fictional profile could use `{"example/model":{"input":2,"output":8}}`. Missing prices or incomplete usage reports leave the affected route unpriced.
 - Example `v2/settings.json` under the state root using the default tool and read limits

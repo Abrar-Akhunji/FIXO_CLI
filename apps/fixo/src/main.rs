@@ -203,7 +203,7 @@ struct Args {
     /// Copy non-secret custom provider metadata. Supports --dry-run.
     #[arg(long,conflicts_with_all=["credentials","rollback","status"])]
     custom_provider: Option<String>,
-    /// Copy one provider key to the OS credential store. Never changes v1.
+    /// Copy one provider key to the OS store. With --dry-run only validate the source.
     #[arg(long)]
     credentials: Option<String>,
     /// Store recent single-line prompts for this workspace for Ctrl+R.
@@ -1092,6 +1092,15 @@ async fn start(args: &Args) -> Result<u8> {
     } else {
         ""
     };
+    ensure!(
+        local == "migrate"
+            || !(args.dry_run
+                || args.status
+                || args.rollback
+                || args.credentials.is_some()
+                || args.custom_provider.is_some()),
+        "migration flags require migrate"
+    );
     if local == "doctor sandbox" {
         let result = probe::sandbox().await?;
         let success = result["ok"] == true;
@@ -1118,7 +1127,6 @@ async fn start(args: &Args) -> Result<u8> {
         return Ok(args.info(json!(providers::names(&home)?)));
     }
     if let Some(name) = &args.custom_provider {
-        ensure!(local == "migrate", "use migrate --custom-provider NAME");
         return Ok(args.info(providers::migrate(&home, name, args.dry_run)?));
     }
     if args.task.is_empty() && args.words.starts_with(&["provider".into(), "add".into()]) {
@@ -1128,9 +1136,12 @@ async fn start(args: &Args) -> Result<u8> {
     let root = env::current_dir()?;
     if let Some(name) = &args.credentials {
         ensure!(
-            local == "migrate" && !args.dry_run && !args.status && !args.rollback,
+            !args.status && !args.rollback,
             "use migrate --credentials <name> separately"
         );
+        if args.dry_run {
+            return Ok(args.info(providers::preview_key(&home, name)?));
+        }
         providers::import_key(&home, name)?;
         return Ok(args.info(json!({"provider":name,"stored":true})));
     }
@@ -1175,19 +1186,20 @@ async fn start(args: &Args) -> Result<u8> {
             }
             return Ok(args.info(report));
         }
+        if args.status {
+            let count = Store::open_read_only(&home)?
+                .map(|db| db.imported())
+                .transpose()?
+                .unwrap_or_default();
+            return Ok(args.info(json!({"imported":count})));
+        }
         let mut db = Store::open(&home)?;
-        return Ok(args.info(if args.status {
-            json!({"imported":db.imported()?})
-        } else if args.rollback {
+        return Ok(args.info(if args.rollback {
             json!({"removed_imports":db.rollback()?})
         } else {
             db.import(&home)?
         }));
     }
-    ensure!(
-        !args.dry_run && !args.status && !args.rollback,
-        "migration flags require migrate"
-    );
     root_check(&root, &home)?;
     let saved = providers::saved(&home)?;
     let preferred = saved["provider"].as_str().zip(saved["model"].as_str());

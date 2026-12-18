@@ -27,15 +27,24 @@ fn decode(home: &Path, value: &str) -> Result<Zeroizing<String>> {
     let Some(body) = value.strip_prefix("ENC:") else {
         return Ok(Zeroizing::new(value.into()));
     };
-    let parts: Vec<_> = body.split(':').collect();
+    let parts: Vec<_> = body.splitn(4, ':').collect();
     ensure!(
-        parts.len() == 3 && parts[0].len() == 32 && parts[1].len() == 32,
+        parts.len() == 3
+            && parts[0].len() == 32
+            && parts[1].len() == 32
+            && parts[2].len() <= 2 * 8192
+            && parts
+                .iter()
+                .all(|s| s.bytes().all(|c| c.is_ascii_hexdigit())),
         "invalid legacy credential"
     );
     let nonce = hex::decode(parts[0])?;
     let mut ciphertext = hex::decode(parts[2])?;
     ciphertext.extend(hex::decode(parts[1])?);
-    let key = Zeroizing::new(hex::decode(read(home, ".machine_key")?.trim())?);
+    let key = Zeroizing::new(
+        hex::decode(read(home, ".machine_key")?.trim())
+            .map_err(|_| anyhow::anyhow!("invalid machine key"))?,
+    );
     let cipher =
         V1Cipher::new_from_slice(&key).map_err(|_| anyhow::anyhow!("invalid machine key"))?;
     let plain = Zeroizing::new(
@@ -111,17 +120,10 @@ pub fn legacy_profile(home: &Path, provider: &str) -> Result<Value> {
     let legacy = LegacyDocument::load(home, "providers.json")?;
     metadata(&legacy.0[provider])
 }
-pub fn import_custom(home: &Path, provider: &str, profile: &Value, account: &str) -> Result<()> {
-    let legacy = LegacyDocument::load(home, "providers.json")?;
-    let doc = &legacy.0;
-    ensure!(
-        metadata(&doc[provider])? == *profile,
-        "provider definition differs from legacy settings"
-    );
-    save_key(home, &doc[provider]["apiKey"], account)
-}
-pub fn import(home: &Path, provider: &str) -> Result<()> {
-    let proxy = provider == "proxy";
+// Preview and import perform identical decoding and endpoint checks. Opening
+// the OS vault is strictly a second step, never needed by preview.
+fn legacy_key(home: &Path, provider: &str, custom: Option<&Value>) -> Result<Secret> {
+    let proxy = provider == "proxy" && custom.is_none();
     let legacy = LegacyDocument::load(
         home,
         if proxy {
@@ -133,21 +135,41 @@ pub fn import(home: &Path, provider: &str) -> Result<()> {
     let doc = &legacy.0;
     let value = if proxy {
         ensure!(
+            doc[provider].get("custom").is_none(),
+            "custom provider needs explicit configuration"
+        );
+        ensure!(
             fixo_core::uses_default_proxy(doc),
             "custom proxy key cannot be imported into the built-in proxy account, register the endpoint and use provider login"
         );
         &doc["freellmapi_api_key"]
     } else {
+        if let Some(profile) = custom {
+            ensure!(
+                metadata(&doc[provider])? == *profile,
+                "provider definition differs from legacy settings"
+            );
+        } else {
+            ensure!(
+                doc[provider].get("custom").is_none(),
+                "custom provider needs explicit configuration"
+            );
+        }
         &doc[provider]["apiKey"]
     };
-    ensure!(
-        doc[provider].get("custom").is_none(),
-        "custom provider needs explicit configuration"
-    );
-    save_key(home, value, provider)
-}
-fn save_key(home: &Path, value: &Value, provider: &str) -> Result<()> {
     let secret = decode(home, value.as_str().context("provider not present")?)?;
+    validate_secret(&secret)?;
+    Ok(secret)
+}
+pub fn validate_import(home: &Path, provider: &str, custom: Option<&Value>) -> Result<()> {
+    legacy_key(home, provider, custom).map(drop)
+}
+pub fn import_custom(home: &Path, provider: &str, profile: &Value, account: &str) -> Result<()> {
+    let secret = legacy_key(home, provider, Some(profile))?;
+    save_entry(&entry(account)?, &secret)
+}
+pub fn import(home: &Path, provider: &str) -> Result<()> {
+    let secret = legacy_key(home, provider, None)?;
     save_entry(&entry(provider)?, &secret)
 }
 fn validate_secret(secret: &str) -> Result<()> {
@@ -265,8 +287,17 @@ mod tests {
             hex::encode(body)
         );
         assert_eq!(decode(home.path(), &enc)?.as_str(), "test-value");
+        fs::write(
+            home.path().join("providers.json"),
+            serde_json::json!({"openai":{"apiKey":enc}}).to_string(),
+        )?;
+        validate_import(home.path(), "openai", None)?;
+        let vault = Entry::new_with_credential(Box::<keyring::mock::MockCredential>::default());
+        save_entry(&vault, &legacy_key(home.path(), "openai", None)?)?;
+        assert_eq!(vault.get_password()?, "test-value");
         fs::write(&path, hex::encode([9; 32]))?;
         assert!(decode(home.path(), &enc).is_err());
+        assert!(validate_import(home.path(), "openai", None).is_err());
         assert_eq!(fs::read_to_string(path)?, hex::encode([9; 32]));
         Ok(())
     }

@@ -1,6 +1,8 @@
 # ⚡ Fixo CLI
 > **Autonomous, Free, Multi-Provider LLM Coding Agent CLI**
 
+**Rust preview** · [Build, test and migrate locally](docs/migration/README.md) with `cargo build --locked --release -p fixo`. The native binary is `target/release/fixo-rs`. The npm installation and the guide below still describe v1. See the [compatibility inventory](docs/migration/parity.json) for the remaining platform checks.
+
 [![Language](https://img.shields.io/badge/Language-TypeScript-blue.svg)](https://www.typescriptlang.org/)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![Engine](https://img.shields.io/badge/Engine-Tree--Sitter-orange.svg)](https://tree-sitter.github.io/tree-sitter/)

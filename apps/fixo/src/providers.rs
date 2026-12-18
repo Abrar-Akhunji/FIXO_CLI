@@ -50,7 +50,15 @@ pub fn names(home: &Path) -> Result<Vec<String>> {
 pub fn migrate(home: &Path, name: &str, dry_run: bool) -> Result<Value> {
     let profile = credentials::legacy_profile(home, name)?;
     validate(name, &profile)?;
-    if !dry_run {
+    if dry_run {
+        if let Some(db) = Store::open_read_only(home)? {
+            let current = db.preference(&format!("provider:{name}"))?;
+            ensure!(
+                current.is_null() || current == profile,
+                "a different provider is already registered with this ID"
+            );
+        }
+    } else {
         Store::open(home)?.add_profile(name, &profile)?;
     }
     Ok(json!({"provider":name,"profile":profile,"stored":!dry_run,"includesKey":false}))
@@ -67,6 +75,19 @@ pub fn register(home: &Path, args: &[String]) -> Result<Value> {
     validate(name, &profile)?;
     Store::open(home)?.add_profile(name, &profile)?;
     Ok(json!({"provider":name,"profile":profile}))
+}
+pub fn preview_key(home: &Path, name: &str) -> Result<Value> {
+    let custom = if REGISTRY.iter().any(|r| r.0 == name) {
+        None
+    } else {
+        let db = Store::open_read_only(home)?.context("migrate --custom-provider NAME first")?;
+        let profile = db.preference(&format!("provider:{name}"))?;
+        ensure!(!profile.is_null(), "migrate --custom-provider NAME first");
+        validate(name, &profile)?;
+        Some(profile)
+    };
+    credentials::validate_import(home, name, custom.as_ref())?;
+    Ok(json!({"provider":name,"validSource":true,"stored":false,"vaultChecked":false}))
 }
 pub fn import_key(home: &Path, name: &str) -> Result<()> {
     if REGISTRY.iter().any(|r| r.0 == name) {

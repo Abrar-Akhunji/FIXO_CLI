@@ -39,6 +39,26 @@ fn workspace(root: &Path) -> Result<String> {
 }
 
 impl Store {
+    /// Inspect existing state without running migrations, changing permissions,
+    /// expiring stored output or creating a database.
+    pub fn open_read_only(home: &Path) -> Result<Option<Self>> {
+        let dir = home.join("v2");
+        ensure!(!dir.is_symlink(), "v2 directory must not be a symlink");
+        let path = dir.join("state.db");
+        ensure!(!path.is_symlink(), "unexpected database link");
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        ensure!(path.is_file(), "invalid database file");
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Self::check_version(&db)?;
+        Ok(Some(Self { db }))
+    }
+    fn check_version(db: &Connection) -> Result<()> {
+        let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        ensure!(version <= 3, "state schema newer than this binary");
+        Ok(())
+    }
     pub fn open(home: &Path) -> Result<Self> {
         let dir = home.join("v2");
         ensure!(!dir.is_symlink(), "v2 directory must not be a symlink");
@@ -51,8 +71,7 @@ impl Store {
         let dbpath = dir.join("state.db");
         ensure!(!dbpath.is_symlink(), "unexpected database link");
         let db = Connection::open(dbpath)?;
-        let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        ensure!(version <= 3, "state schema newer than this binary");
+        Self::check_version(&db)?;
         db.execute_batch("BEGIN IMMEDIATE;
  CREATE TABLE IF NOT EXISTS migrations(name TEXT PRIMARY KEY, state TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS legacy_data(workspace TEXT,kind TEXT,body TEXT NOT NULL,PRIMARY KEY(workspace,kind));
