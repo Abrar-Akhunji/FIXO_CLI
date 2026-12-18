@@ -14,6 +14,7 @@ use fixo_core::{AgentMode, Event, Profile, RunResult, TaskOutcome};
 use fixo_providers::{Provider, REGISTRY};
 use fixo_sandbox::Policy;
 use fixo_storage::Store;
+use fixo_storage::lock::{Access, WorkspaceLock};
 use fixo_telemetry::display_text;
 use serde_json::{Value, json};
 use std::{
@@ -378,6 +379,15 @@ impl Client<'_> {
                 (repair_text.as_str(), checks)
             }
         };
+        let effective = fixo_agent::route(mode, input);
+        let access = if effective == AgentMode::Build
+            || (effective == AgentMode::Explore && self.args.allow_lsp)
+        {
+            Access::Exclusive
+        } else {
+            Access::Shared
+        };
+        let _lock = WorkspaceLock::acquire(self.home, self.root, access)?;
         let routes = self.routes()?;
         let model = self
             .selected_model(&routes)
@@ -533,12 +543,22 @@ impl Client<'_> {
         };
         fixo_agent::run(request, &provider, &self.store, emit).await
     }
-    fn undo(&self, id: &str) -> Result<()> {
+    fn undo(&self, id: &str, last: bool) -> Result<Vec<std::path::PathBuf>> {
+        let _lock = WorkspaceLock::acquire(self.home, self.root, Access::Exclusive)?;
         let mut ws = fixo_workspace::Workspace::new(self.root)?;
         ws.load_changes(self.store.changes(self.root, id)?)?;
         ensure!(!ws.changes.is_empty(), "empty change set");
-        ws.undo()?;
-        self.store.save_changes(self.root, id, &json!({}))
+        let paths = if last {
+            ws.set_journal(self.store.edit_journal(self.root, id)?);
+            ws.undo_last()?
+        } else {
+            let paths = ws.changes.keys().cloned().collect();
+            ws.undo()?;
+            paths
+        };
+        self.store
+            .save_changes(self.root, id, &serde_json::to_value(&ws.changes)?)?;
+        Ok(paths)
     }
     async fn interactive(&mut self) -> Result<u8> {
         ensure!(
@@ -726,6 +746,13 @@ impl Client<'_> {
                     screen.push(&display_text(&e.to_string()));
                     continue;
                 }
+                let _lock = match WorkspaceLock::acquire(self.home, self.root, Access::Exclusive) {
+                    Ok(guard) => guard,
+                    Err(e) => {
+                        screen.push(&display_text(&e.to_string()));
+                        continue;
+                    }
+                };
                 let token = CancellationToken::new();
                 let (emit, rx) = fixo_tui::activity_channel();
                 let work = async {
@@ -1076,10 +1103,17 @@ async fn start(args: &Args) -> Result<u8> {
         }
     };
     if args.task.is_empty() && args.words.first().is_some_and(|v| v == "worktree") {
+        let access = if args.words.get(1).is_some_and(|a| a == "list") {
+            Access::Shared
+        } else {
+            Access::Exclusive
+        };
+        let _lock = WorkspaceLock::acquire(&home, &root, access)?;
         return Ok(args.info(worktree::execute(&root, args, &rules, policy, &token).await?));
     }
     let mut task = TaskInput::Prompt(&input);
     if matches!(local, "verify" | "/test" | "/fix-tests") {
+        let _lock = WorkspaceLock::acquire(&home, &root, Access::Exclusive)?;
         let mut r =
             fixo_verification::verify(&root, &settings.checks, policy, &token, &emit, || {
                 fixo_workspace::tree_id(&root).ok()
@@ -1177,7 +1211,11 @@ async fn start(args: &Args) -> Result<u8> {
         return Ok(args.info(c.models(&token).await?));
     }
     if let Some(id) = local.strip_prefix("undo ") {
-        c.undo(id)?;
+        if let Some(id) = id.strip_suffix(" last") {
+            let paths = c.undo(id, true)?;
+            return Ok(args.info(json!({"undone":id,"scope":"last","paths":paths})));
+        }
+        c.undo(id, false)?;
         return Ok(args.info(json!({"undone":id})));
     }
     if let Some(id) = local.strip_prefix("jobs ") {

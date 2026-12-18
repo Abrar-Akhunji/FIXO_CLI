@@ -1,5 +1,6 @@
 //! Imported records are immutable. Resuming creates a new session linked to its parent.
 pub mod credentials;
+pub mod lock;
 mod memory;
 mod metrics;
 mod outputs;

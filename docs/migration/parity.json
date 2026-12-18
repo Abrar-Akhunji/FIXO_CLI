@@ -895,9 +895,9 @@
   },
   "test:src/__tests__/hunk-tracker.test.ts": {
     "owner": "parity",
-    "state": "partial",
-    "test": "crates/fixo-workspace/src/lib.rs",
-    "case": "preserves_preexisting_edits_and_detects_conflicts"
+    "state": "replaced",
+    "test": "apps/fixo/tests/native.rs",
+    "case": "last_edit_undo_is_durable_and_survives_interruption_before_ledger_cleanup"
   },
   "test:src/__tests__/integration-stream-recovery.test.ts": {
     "owner": "parity",
@@ -1183,9 +1183,9 @@
   },
   "test:src/__tests__/staging.test.ts": {
     "owner": "parity",
-    "state": "partial",
-    "test": "apps/fixo/tests/native.rs",
-    "case": "interrupted_mutations_recover_via_sqlite_without_overwriting_user_edits"
+    "state": "replaced",
+    "test": "crates/fixo-workspace/src/lib.rs",
+    "case": "failed_journal_or_concurrent_edit_discards_the_temporary_file"
   },
   "test:src/__tests__/state-dir.test.ts": {
     "owner": "parity",
@@ -1214,8 +1214,8 @@
   "test:src/__tests__/task-router.test.ts": {
     "owner": "parity",
     "state": "partial",
-    "test": "crates/fixo-agent/src/lib.rs",
-    "case": "plan_intent_is_separate_from_review_and_execution"
+    "test": "apps/fixo/tests/native.rs",
+    "case": "process_locks_are_shared_for_questions_and_released_on_provider_failure"
   },
   "test:src/__tests__/telemetry.test.ts": {
     "owner": "parity",

@@ -4489,3 +4489,71 @@ fn named_endpoints_discover_and_chat_in_their_own_protocol() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn last_edit_undo_is_durable_and_survives_interruption_before_ledger_cleanup() -> Result<()> {
+    use fixo_storage::{Store, new_id};
+    use fixo_workspace::Workspace;
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let home = root.join(".state");
+    let db = Store::open(&home)?;
+    let id = new_id();
+    db.begin_run(root, &id, None, "test", &[])?;
+    let path = Path::new("note");
+    let mut ws = Workspace::new(root)?;
+    ws.set_journal(db.edit_journal(root, &id)?);
+    fs::write(root.join(path), "prior work")?;
+    ws.read(path)?;
+    ws.write(path, "one")?;
+    ws.write(path, "two")?;
+    ws.write(path, "three")?;
+    ws.write(path, "four")?;
+    ws.undo_last()?;
+    // Stop immediately after the filesystem change, leaving only the intent in SQLite.
+    drop(ws);
+    let result = run(cli(root).args(["undo", &id, "last"]), 0)?;
+    assert_eq!(result["data"]["paths"], json!(["note"]));
+    assert_eq!(fs::read_to_string(root.join(path))?, "two");
+    fs::write(root.join(path), "concurrent")?;
+    run(cli(root).args(["undo", &id, "last"]), 1)?;
+    assert_eq!(fs::read_to_string(root.join(path))?, "concurrent");
+    fs::write(root.join(path), "two")?;
+    let text = inline(root, &format!("/undo {id} last\n/exit\n"))?;
+    ensure!(text.contains("Undid last edit"), "{text}");
+    assert_eq!(fs::read_to_string(root.join(path))?, "one");
+    run(cli(root).args(["undo", &id]), 0)?;
+    assert_eq!(fs::read_to_string(root.join(path))?, "prior work");
+    run(cli(root).args(["undo", &id, "last"]), 1)?;
+    Ok(())
+}
+
+#[test]
+fn process_locks_are_shared_for_questions_and_released_on_provider_failure() -> Result<()> {
+    use fixo_storage::lock::{Access, WorkspaceLock};
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let home = root.join(".state");
+    let command = |prompt: &str| {
+        let mut cmd = cli(root);
+        cmd.env("FIXO_API_URL", "http://127.0.0.1:1/v1")
+            .args(["--model", "test", prompt]);
+        cmd
+    };
+    let reader = WorkspaceLock::acquire(&home, root, Access::Shared)?;
+    let msg = agent(root, vec![message("answer")], &["What is this?"], 0)?;
+    assert_eq!(msg["result"]["response"], "answer");
+    for prompt in ["add a file", "verify", "undo missing"] {
+        let error = run(&mut command(prompt), 1)?;
+        ensure!(error.to_string().contains("workspace busy"), "{error}");
+    }
+    drop(reader);
+    let writer = WorkspaceLock::acquire(&home, root, Access::Exclusive)?;
+    let error = run(&mut command("what is this?"), 1)?;
+    ensure!(error.to_string().contains("workspace busy"), "{error}");
+    drop(writer);
+    let failed = agent(root, vec![json!({"_http":401})], &["add a file"], 1)?;
+    ensure!(failed.to_string().contains("401"), "{failed}");
+    let _next = WorkspaceLock::acquire(&home, root, Access::Exclusive)?;
+    Ok(())
+}

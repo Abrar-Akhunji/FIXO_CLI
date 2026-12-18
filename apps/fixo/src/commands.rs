@@ -1,7 +1,7 @@
 //! Local commands never send their arguments or session data to a provider.
 use super::*;
 use fixo_core::Message;
-pub const HELP: &str = "Sessions   /new  /session [list|load ID|new|rename ID NAME|delete ID confirm]  /sessions  /resume [ID or label]  /continue  /rename NAME  /snapshot [NAME]  /rewind TURN  /log  /stats  /runs [LIMIT]  /jobs [ID]  /show-run [ID [output N]]  /usage  /compact  /context  /context-window\nWorkspace  /diff [ID]  /undo [ID]  /view PATH|PASTE_ID  /index  /map [QUERY]  /find QUERY  /explain QUERY  /select PATH  /unselect  /memory [QUERY|history]  /remember NOTE  /forget confirm  /todo help  /skills [use ID|show ID|clear]  /mcp [list|add NAME COMMAND|remove NAME|test NAME]  /trust [yes|revoke]  /test  /review  /fix-tests  /fix-ci\nAgent      /model NAME  /model-routing [TIER MODEL]  /providers [use ID MODEL]  /image PATH  /loop 30s PROMPT  /mode PLAN|BUILD|EXPLORE|SCOUT  /plan TASK  /view-plan  /run-plan REVISION\nTerminal   /history clear  /theme  /variant  /pastes  /edit ID  /telemetry [on|off|report|recent|clear confirm]  /clear  /doctor  /help  /exit";
+pub const HELP: &str = "Sessions   /new  /session [list|load ID|new|rename ID NAME|delete ID confirm]  /sessions  /resume [ID or label]  /continue  /rename NAME  /snapshot [NAME]  /rewind TURN  /log  /stats  /runs [LIMIT]  /jobs [ID]  /show-run [ID [output N]]  /usage  /compact  /context  /context-window\nWorkspace  /diff [ID]  /undo [ID] [last]  /view PATH|PASTE_ID  /index  /map [QUERY]  /find QUERY  /explain QUERY  /select PATH  /unselect  /memory [QUERY|history]  /remember NOTE  /forget confirm  /todo help  /skills [use ID|show ID|clear]  /mcp [list|add NAME COMMAND|remove NAME|test NAME]  /trust [yes|revoke]  /test  /review  /fix-tests  /fix-ci\nAgent      /model NAME  /model-routing [TIER MODEL]  /providers [health|use ID MODEL]  /image PATH  /loop 30s PROMPT  /mode PLAN|BUILD|EXPLORE|SCOUT  /plan TASK  /view-plan  /run-plan REVISION\nTerminal   /history clear  /theme  /variant  /pastes  /edit ID  /telemetry [on|off|report|recent|clear confirm]  /clear  /doctor  /help  /exit";
 impl Client<'_> {
     pub(super) fn complete_paths(&self, prefix: &str) -> Vec<String> {
         let directory = prefix.rsplit_once('/').map_or(".", |(folder, _)| folder);
@@ -207,6 +207,7 @@ impl Client<'_> {
         ))
     }
     pub(super) async fn review(&self, cmd: &str) -> Result<String> {
+        let _lock = WorkspaceLock::acquire(self.home, self.root, Access::Shared)?;
         let token = CancellationToken::new();
         let rules = fixo_tools::Rules::load(self.home, self.root)?;
         // Disable rename detection so both paths are checked independently.
@@ -454,6 +455,15 @@ impl Client<'_> {
         {
             return db.tool_output(root, run, n.parse().context("use /show-run ID output N")?);
         }
+        let (arg, last) = if cmd == "/undo" && arg == "last" {
+            ("", true)
+        } else if cmd == "/undo"
+            && let Some(id) = arg.strip_suffix(" last")
+        {
+            (id, true)
+        } else {
+            (arg, false)
+        };
         let target = if matches!(
             cmd,
             "/log" | "/diff" | "/show-run" | "/jobs" | "/undo" | "/resume" | "/continue"
@@ -508,6 +518,7 @@ impl Client<'_> {
                 .collect::<Vec<_>>()
                 .join("\n"),
             "/diff" => {
+                let _lock = WorkspaceLock::acquire(self.home, self.root, Access::Shared)?;
                 let mut ws = fixo_workspace::Workspace::new(root)?;
                 ws.load_changes(db.changes(root, &id)?)?;
                 let rules = fixo_tools::Rules::load(self.home, root)?;
@@ -517,8 +528,19 @@ impl Client<'_> {
                 ws.diff()?
             }
             "/undo" => {
-                self.undo(&id)?;
-                "Restored tracked edits".into()
+                let paths = self.undo(&id, last)?;
+                if last {
+                    format!(
+                        "Undid last edit · {}",
+                        paths
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                } else {
+                    "Restored tracked edits".into()
+                }
             }
             _ => bail!("unknown session command"),
         })

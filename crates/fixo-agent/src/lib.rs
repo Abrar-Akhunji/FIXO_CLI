@@ -428,6 +428,24 @@ async fn local_tool(
     let check = PreSave::from_request(req);
     execute_checked(tools, call, &paths, req.policy, check, req.cancel).await
 }
+/// Resolve task intent before reading context, and use the same decision when
+/// selecting model tools. Explicit read-only modes cannot grant build access.
+pub fn route(mode: AgentMode, input: &str) -> AgentMode {
+    let input = input.trim();
+    if mode == AgentMode::Scout {
+        return mode;
+    }
+    if requested_plan(input) || (mode == AgentMode::Plan && !input.starts_with("/run-plan ")) {
+        return AgentMode::Plan;
+    }
+    if input.starts_with("/run-plan ") && mode != AgentMode::Explore {
+        return AgentMode::Build;
+    }
+    if mode == AgentMode::Build && read_only(input) {
+        return AgentMode::Explore;
+    }
+    mode
+}
 pub async fn run(
     req: Request<'_>,
     provider: &Provider,
@@ -446,19 +464,9 @@ pub async fn run(
         .is_some_and(|r| !r.rolled_back.is_empty() || r.rollback_error.is_some());
     let id = new_id();
     let input = req.task.trim();
-    let mut planning = req.mode != AgentMode::Scout
-        && (requested_plan(input)
-            || req.mode == AgentMode::Plan && !input.starts_with("/run-plan "));
+    let mut mode = route(req.mode, input);
+    let mut planning = mode == AgentMode::Plan;
     let approved = input.starts_with("/run-plan ");
-    let mut mode = if planning {
-        AgentMode::Plan
-    } else if approved {
-        AgentMode::Build
-    } else if req.mode == AgentMode::Build && read_only(input) {
-        AgentMode::Explore
-    } else {
-        req.mode
-    };
     let mut approved_inputs = None;
     let task = if approved {
         ensure!(

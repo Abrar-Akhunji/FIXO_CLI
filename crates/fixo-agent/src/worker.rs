@@ -223,6 +223,9 @@ impl Proposal {
                     == change.after_hash,
                 "staged edit changed"
             );
+            if change.before == after {
+                continue;
+            }
             changes.push(Edit {
                 path: path.clone(),
                 before: change

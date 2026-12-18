@@ -47,10 +47,34 @@ pub fn allowed(path: &Path) -> bool {
 }
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Change {
+    #[serde(default)]
+    step: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    previous: Vec<Revision>,
+    #[serde(default)]
+    truncated: bool,
+    #[serde(default)]
+    grouped: bool,
     pub before: Option<String>,
     pub after_hash: Option<String>,
     #[serde(default)]
+    after_mode: Option<u32>,
+    #[serde(default)]
     pub original_mode: Option<u32>,
+}
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct Revision {
+    #[serde(default)]
+    grouped: bool,
+    step: u64,
+    content: Option<String>,
+    mode: Option<u32>,
+}
+impl Change {
+    // Keep a net-zero side of a rename until its other side can be undone too.
+    fn keeps_rename(&self) -> bool {
+        self.grouped || self.previous.iter().any(|r| r.grouped)
+    }
 }
 pub type WriteCheck = fn(&Path, &str) -> Result<Option<String>>;
 type Journal = Box<dyn Fn(&serde_json::Value) -> Result<()> + Send + Sync>;
@@ -88,6 +112,21 @@ pub struct Workspace {
     reads: HashMap<PathBuf, String>,
     read_ranges: HashMap<PathBuf, std::ops::Range<usize>>,
     pub changes: BTreeMap<PathBuf, Change>,
+}
+// Staged contents stay private while the journal or a concurrent change can reject the edit.
+fn inherit_permissions(tmp: &tempfile::NamedTempFile, source: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bits = source.metadata()?.permissions().mode() & 0o777;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(bits))?;
+    }
+    #[cfg(not(unix))]
+    tmp.as_file()
+        .set_permissions(source.metadata()?.permissions())?;
+    tmp.as_file().sync_all()?;
+    Ok(())
 }
 fn mode(file: &Path) -> Result<Option<u32>> {
     #[cfg(unix)]
@@ -129,28 +168,147 @@ impl Workspace {
     ) {
         self.journal = Some(Box::new(writer));
     }
+    fn next_step(&self) -> Result<u64> {
+        self.changes
+            .values()
+            .map(|change| change.step)
+            .max()
+            .unwrap_or_default()
+            .checked_add(1)
+            .context("edit counter exhausted")
+    }
+
+    fn intent(&self, path: &Path, intended: &Change) -> Result<()> {
+        if let Some(write) = &self.journal {
+            write(&serde_json::json!({"intentVersion":1,"applied":self.changes,"path":path,"intended":intended})).context("could not persist edit intent")?;
+        }
+        Ok(())
+    }
     fn prepare(
         &mut self,
         path: &Path,
         before: Option<&str>,
         original_mode: Option<u32>,
-        next: Option<&str>,
-    ) -> Result<()> {
-        if let Some(change) = self.changes.get(path) {
-            self.check(path, change)?;
-        }
-        let Some(write) = &self.journal else {
-            return Ok(());
+        next: Option<(&str, Option<u32>)>,
+        group: Option<u64>,
+    ) -> Result<Change> {
+        let step = match group {
+            Some(n) => n,
+            None => self.next_step()?,
         };
-        let mut intended = self.changes.get(path).cloned().unwrap_or_else(|| Change {
-            before: before.map(str::to_owned),
-            original_mode,
-            after_hash: None,
-        });
-        intended.after_hash = next.map(|s| digest(s.as_bytes()));
-        write(&serde_json::json!({"intentVersion":1,"applied":self.changes,"path":path,"intended":intended})).context("could not persist edit intent")?;
-        self.journal_pending = true;
-        Ok(())
+        let mut intended = if let Some(change) = self.changes.get(path) {
+            self.check(path, change)?;
+            let mut current = change.clone();
+            current.previous.push(Revision {
+                grouped: change.grouped,
+                step: change.step,
+                content: before.map(str::to_owned),
+                mode: original_mode,
+            });
+            current
+        } else {
+            Change {
+                before: before.map(str::to_owned),
+                original_mode,
+                after_hash: None,
+                after_mode: None,
+                step,
+                previous: Vec::new(),
+                truncated: false,
+                grouped: false,
+            }
+        };
+        intended.step = step;
+        intended.grouped = group.is_some();
+        intended.after_hash = next.map(|(s, _)| digest(s.as_bytes()));
+        intended.after_mode = next.and_then(|(_, m)| m);
+        self.intent(path, &intended)?;
+        self.journal_pending = self.journal.is_some();
+        Ok(intended)
+    }
+    fn record(&mut self, path: &Path, change: Change) {
+        if change.before.as_deref().map(|s| digest(s.as_bytes())) == change.after_hash
+            && change.original_mode == change.after_mode
+            && !change.keeps_rename()
+        {
+            self.changes.remove(path);
+        } else {
+            self.changes.insert(path.to_owned(), change);
+        }
+        self.trim_history();
+    }
+    // Retain the original snapshot for full rollback even after the intermediate
+    // history reaches its budget. Evict the oldest intermediate revisions first.
+    fn trim_history(&mut self) {
+        let mut bytes = 0usize;
+        let mut count = 0usize;
+        for entry in self.changes.values().flat_map(|c| &c.previous) {
+            bytes += entry.content.as_ref().map_or(0, String::len);
+            count += 1;
+        }
+        while count > 64 || bytes > 4 * 1024 * 1024 {
+            let Some((_, change)) = self
+                .changes
+                .values_mut()
+                .filter_map(|c| Some((c.previous.first()?.step, c)))
+                .min_by_key(|(n, _)| *n)
+            else {
+                break;
+            };
+            let removed = change.previous.remove(0);
+            bytes -= removed.content.as_ref().map_or(0, String::len);
+            count -= 1;
+            change.truncated = true;
+        }
+    }
+    /// A rename uses one step for both paths. Check both before changing either,
+    /// and restore deleted sources first so an interruption cannot lose both copies.
+    pub fn undo_last(&mut self) -> Result<Vec<PathBuf>> {
+        let step = self
+            .changes
+            .values()
+            .map(|c| c.step)
+            .max()
+            .context("empty change set")?;
+        ensure!(step != 0, "no recorded edit steps, use full undo");
+        let mut pending = Vec::new();
+        for (path, current) in &self.changes {
+            if current.step != step {
+                continue;
+            }
+            self.check(path, current)?;
+            let mut intended = current.clone();
+            let mut restore = current.clone();
+            if let Some(previous) = intended.previous.pop() {
+                restore.before = previous.content;
+                restore.original_mode = previous.mode;
+                intended.step = previous.step;
+                intended.grouped = previous.grouped;
+            } else {
+                ensure!(
+                    !current.truncated,
+                    "older edit steps expired, use full undo"
+                );
+                intended.step = 0;
+                intended.grouped = false;
+            }
+            intended.after_hash = restore.before.as_deref().map(|s| digest(s.as_bytes()));
+            intended.after_mode = restore.original_mode;
+            pending.push((path.clone(), restore, intended));
+        }
+        pending.sort_by_key(|(_, restore, _)| restore.before.is_none());
+        let mut paths = vec![];
+        for (path, restore, intended) in pending {
+            self.intent(&path, &intended)?;
+            let mut single = Self::new(&self.root)?;
+            single.changes.insert(path.clone(), restore);
+            single.undo()?;
+            self.record(&path, intended);
+            self.reads.remove(&path);
+            self.read_ranges.remove(&path);
+            paths.push(path);
+        }
+        Ok(paths)
     }
     /// Old ledgers contain a path map. An interrupted write also contains a
     /// candidate transition. Only recognize the before and after hashes.
@@ -172,7 +330,10 @@ impl Workspace {
         let original = intended.before.as_deref().map(|s| digest(s.as_bytes()));
         let prior = applied.get(&path).map_or(&original, |c| &c.after_hash);
         if actual == intended.after_hash {
-            if original == actual {
+            if original == actual
+                && intended.original_mode == intended.after_mode
+                && !intended.keeps_rename()
+            {
                 applied.remove(&path);
             } else {
                 applied.insert(path, intended);
@@ -185,6 +346,7 @@ impl Workspace {
             );
         }
         self.changes = applied;
+        self.trim_history();
         Ok(())
     }
     fn platform_root(&self) -> Option<&Path> {
@@ -388,17 +550,26 @@ impl Workspace {
         ensure!(self.resolve(path)? == file, PolicyError::Path);
         let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
         tmp.write_all(content.as_bytes())?;
-        if before.is_some() {
-            tmp.as_file()
-                .set_permissions(file.metadata()?.permissions())?
-        }
+        let next_mode = if before.is_some() {
+            original_mode
+        } else {
+            mode(tmp.path())?
+        };
         tmp.as_file().sync_all()?;
-        self.prepare(path, before.as_deref(), original_mode, Some(content))?;
+        let intended = self.prepare(
+            path,
+            before.as_deref(),
+            original_mode,
+            Some((content, next_mode)),
+            None,
+        )?;
+        ensure!(self.resolve(path)? == file, PolicyError::Path);
         if let Some(ref original) = before {
             ensure!(
-                self.resolve(path)? == file && fs::read(&file)? == original.as_bytes(),
+                mode(&file)? == original_mode && fs::read(&file)? == original.as_bytes(),
                 "concurrent change"
             );
+            inherit_permissions(&tmp, &file)?;
             tmp.persist(&file)?;
         } else {
             tmp.persist_noclobber(&file)?;
@@ -411,18 +582,13 @@ impl Workspace {
         } else {
             self.reads.insert(path.into(), hash.clone());
         }
-        let record = self.changes.entry(path.into()).or_insert(Change {
-            before,
-            original_mode,
-            after_hash: None,
-        });
-        record.after_hash = Some(hash);
-        if record.before.as_deref() == Some(content) {
-            self.changes.remove(path);
-        }
+        self.record(path, intended);
         Ok(())
     }
     pub fn delete(&mut self, path: &Path) -> Result<()> {
+        self.delete_at(path, None)
+    }
+    fn delete_at(&mut self, path: &Path, step: Option<u64>) -> Result<()> {
         ensure!(
             matches!(self.mode, WriteMode::Live),
             "cannot delete while drafting"
@@ -435,22 +601,16 @@ impl Workspace {
         let before = self.current(path)?;
         let file = self.resolve(path)?;
         let original_mode = mode(&file)?;
-        self.prepare(path, Some(&before), original_mode, None)?;
+        let intended = self.prepare(path, Some(&before), original_mode, None, step)?;
         ensure!(
-            self.resolve(path)? == file && fs::read(&file)? == before.as_bytes(),
+            self.resolve(path)? == file
+                && mode(&file)? == original_mode
+                && fs::read(&file)? == before.as_bytes(),
             "concurrent change"
         );
         fs::remove_file(&file)?;
         self.reads.remove(path);
-        let record = self.changes.entry(path.into()).or_insert(Change {
-            before: Some(before),
-            original_mode,
-            after_hash: None,
-        });
-        record.after_hash = None;
-        if record.before.is_none() {
-            self.changes.remove(path);
-        }
+        self.record(path, intended);
         Ok(())
     }
     pub fn rename(&mut self, from: &Path, to: &Path) -> Result<()> {
@@ -473,24 +633,24 @@ impl Workspace {
         ensure!(self.resolve(to)? == target, PolicyError::Path);
         let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
         tmp.write_all(content.as_bytes())?;
-        tmp.as_file()
-            .set_permissions(source.metadata()?.permissions())?;
+        let source_mode = mode(&source)?;
         tmp.as_file().sync_all()?;
-        self.prepare(to, None, None, Some(&content))?;
-        ensure!(self.resolve(to)? == target, PolicyError::Path);
+        let step = self.next_step()?;
+        let intended = self.prepare(to, None, None, Some((&content, source_mode)), Some(step))?;
+        ensure!(
+            self.resolve(to)? == target && self.resolve(from)? == source,
+            PolicyError::Path
+        );
+        ensure!(
+            mode(&source)? == source_mode && fs::read(&source)? == content.as_bytes(),
+            "concurrent change"
+        );
+        inherit_permissions(&tmp, &source)?;
         tmp.persist_noclobber(&target)?;
         let hash = digest(content.as_bytes());
-        self.reads.insert(to.into(), hash.clone());
-        let entry = self.changes.entry(to.into()).or_insert(Change {
-            before: None,
-            original_mode: None,
-            after_hash: None,
-        });
-        entry.after_hash = Some(hash);
-        if entry.before.as_deref() == Some(&content) {
-            self.changes.remove(to);
-        }
-        if let Err(e) = self.delete(from) {
+        self.reads.insert(to.into(), hash);
+        self.record(to, intended);
+        if let Err(e) = self.delete_at(from, Some(step)) {
             self.delete(to)
                 .context("source changed and destination could not be rolled back")?;
             return Err(e);
@@ -627,6 +787,7 @@ impl Workspace {
             Some(expected) => ensure!(
                 file.is_file()
                     && file.metadata()?.len() <= 500_000
+                    && (change.after_mode.is_none() || mode(&file)? == change.after_mode)
                     && digest(&fs::read(&file)?) == *expected,
                 "changed after edit: {}",
                 path.display()
@@ -648,6 +809,11 @@ impl Workspace {
             } else {
                 String::new()
             };
+            if c.before.as_deref().unwrap_or_default() == after
+                && c.before.is_some() == c.after_hash.is_some()
+            {
+                continue;
+            }
             let label = p.display();
             let mut opts = diffy::DiffOptions::new();
             opts.set_original_filename(if c.before.is_some() {
@@ -1069,6 +1235,128 @@ mod tests {
                 .write(Path::new("loop/file"), "x")
                 .is_err()
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod step_tests {
+    use super::*;
+    #[test]
+    #[cfg(unix)]
+    fn rejected_stages_are_private_and_permission_changes_block_undo() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir()?;
+        let path = Path::new("program");
+        let file = t.path().join(path);
+        fs::write(&file, "before")?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755))?;
+        let mut ws = Workspace::new(t.path())?;
+        ws.read(path)?;
+        let dir = t.path().to_owned();
+        ws.set_journal(move |_| {
+            let staged = fs::read_dir(&dir)?
+                .filter_map(Result::ok)
+                .find(|p| p.file_name() != "program")
+                .context("stage absent")?;
+            assert_eq!(mode(&staged.path())?, Some(0o600));
+            assert_eq!(fs::read_to_string(staged.path())?, "after");
+            anyhow::bail!("reject stage")
+        });
+        let err = ws
+            .write(path, "after")
+            .err()
+            .context("unexpected publication")?;
+        assert_eq!(err.root_cause().to_string(), "reject stage");
+        assert_eq!(fs::read_dir(t.path())?.count(), 1);
+        assert_eq!(fs::read_to_string(&file)?, "before");
+        ws.set_journal(|_| Ok(()));
+        ws.write(path, "after")?;
+        assert_eq!(mode(&file)?, Some(0o755));
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o700))?;
+        assert!(ws.undo().is_err());
+        assert!(ws.undo_last().is_err());
+        assert_eq!(mode(&file)?, Some(0o700));
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755))?;
+        ws.undo_last()?;
+        assert_eq!(mode(&file)?, Some(0o755));
+        assert_eq!(fs::read_to_string(&file)?, "before");
+        Ok(())
+    }
+    #[test]
+    fn last_edit_preflights_both_rename_paths_and_preserves_earlier_steps() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let a = Path::new("a");
+        let b = Path::new("b");
+        for existing in [true, false] {
+            let mut ws = Workspace::new(root)?;
+            if existing {
+                fs::write(root.join(a), "uncommitted original")?;
+                ws.read(a)?;
+            }
+            ws.write(a, "first")?;
+            ws.write(a, "second")?;
+            ws.rename(a, b)?;
+            let serialized = serde_json::to_value(&ws.changes)?;
+            let mut ws = Workspace::new(root)?;
+            ws.load_changes(serialized)?;
+            fs::write(root.join(b), "outside")?;
+            assert!(ws.undo_last().is_err());
+            assert!(!root.join(a).exists());
+            fs::write(root.join(b), "second")?;
+            assert_eq!(ws.undo_last()?, [a.to_owned(), b.to_owned()]);
+            assert_eq!(ws.inspect(a)?, "second");
+            assert!(!root.join(b).exists());
+            assert_eq!(ws.undo_last()?, [a.to_owned()]);
+            assert_eq!(ws.inspect(a)?, "first");
+            ws.undo_last()?;
+            assert!(ws.undo_last().is_err());
+            if existing {
+                assert_eq!(ws.inspect(a)?, "uncommitted original");
+                fs::remove_file(root.join(a))?
+            } else {
+                assert!(!root.join(a).exists())
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn bounded_history_never_substitutes_full_undo_for_an_expired_step() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let path = Path::new("src");
+        let mut ws = Workspace::new(t.path())?;
+        for i in 0..70 {
+            ws.write(path, &format!("edit {i}"))?;
+        }
+        assert_eq!(ws.changes[path].previous.len(), 64);
+        for _ in 0..64 {
+            ws.undo_last()?;
+        }
+        assert_eq!(ws.inspect(path)?, "edit 5");
+        assert!(ws.undo_last().is_err());
+        assert_eq!(ws.inspect(path)?, "edit 5");
+        ws.undo()?;
+        assert!(!t.path().join(path).exists());
+        Ok(())
+    }
+    #[test]
+    fn old_ledgers_and_deleted_files_can_still_be_restored_safely() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let path = Path::new("note");
+        fs::write(t.path().join(path), "changed")?;
+        let mut ws = Workspace::new(t.path())?;
+        ws.load_changes(
+            serde_json::json!({"note":{"before":"prior","after_hash":digest(b"changed")}}),
+        )?;
+        assert!(ws.undo_last().is_err());
+        ws.read(path)?;
+        ws.delete(path)?;
+        ws.undo_last()?;
+        assert_eq!(ws.inspect(path)?, "changed");
+        assert!(ws.undo_last().is_err());
+        ws.undo()?;
+        assert_eq!(ws.inspect(path)?, "prior");
         Ok(())
     }
 }
