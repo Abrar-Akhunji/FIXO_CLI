@@ -18,6 +18,7 @@ pub struct DashboardSnapshot {
     pub run: u64,
     pub status: String,
     pub preview: String,
+    pub recent: Vec<String>,
     pub usage: fixo_core::Usage,
     pub files: usize,
     pub jobs: usize,
@@ -29,6 +30,7 @@ impl Dashboard {
             run: a.run,
             status: a.status_for_width(elapsed, cancelled, width),
             preview: a.preview.clone(),
+            recent: a.recent.iter().map(|(_, label)| label.clone()).collect(),
             usage: a.usage,
             files: a.files,
             jobs: a.jobs,
@@ -83,6 +85,7 @@ pub(super) struct Activity {
     files: usize,
     jobs: usize,
     active: Option<String>,
+    recent: std::collections::VecDeque<(Option<String>, String)>,
     mode: Option<fixo_core::AgentMode>,
     raw: String,
     pub preview: String,
@@ -92,6 +95,19 @@ pub(super) struct Activity {
     discard: bool,
 }
 impl Activity {
+    fn record(&mut self, id: Option<String>, label: String) {
+        if self.recent.len() >= 5 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((
+            id,
+            label
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(100)
+                .collect(),
+        ));
+    }
     pub fn apply(&mut self, event: Event) {
         match event {
             Event::Started { mode } => {
@@ -108,6 +124,7 @@ impl Activity {
                 self.jobs = jobs;
             }
             Event::ToolStarted { id, name } => {
+                self.record(Some(id.clone()), format!("… {}", display_text(&name)));
                 self.active = Some(id);
                 self.tools += 1;
                 self.phase = format!("Running {}", display_text(&name));
@@ -116,6 +133,19 @@ impl Activity {
                 self.discard = false;
             }
             Event::ToolFinished { id, ok } => {
+                if let Some((key, label)) = self
+                    .recent
+                    .iter_mut()
+                    .rev()
+                    .find(|(key, _)| key.as_ref() == Some(&id))
+                {
+                    *key = None;
+                    *label = format!(
+                        "{} {}",
+                        if ok { "✓" } else { "✗" },
+                        label.trim_start_matches("… ")
+                    );
+                }
                 self.errors += usize::from(!ok);
                 if self.active.as_ref() == Some(&id) {
                     self.active = None;
@@ -130,10 +160,12 @@ impl Activity {
                 )
             }
             Event::Retry { attempt, delay_ms } => {
-                self.phase = format!("Retry {attempt} in {}", duration(delay_ms))
+                self.phase = format!("Retry {attempt} in {}", duration(delay_ms));
+                self.record(None, self.phase.clone());
             }
             Event::Checking { .. } => {
                 self.checks += 1;
+                self.record(None, format!("• Verification check {}", self.checks));
                 self.phase = "Verifying".into()
             }
             Event::Text { delta } => {
@@ -210,6 +242,32 @@ impl Activity {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recent_steps_are_bounded_match_ids_and_do_not_show_shell_arguments() {
+        let (emit, rx) = activity_channel();
+        for n in 0..7 {
+            emit(Event::ToolStarted {
+                id: n.to_string(),
+                name: format!("read_{n}"),
+            });
+        }
+        emit(Event::ToolFinished {
+            id: "5".into(),
+            ok: false,
+        });
+        emit(Event::ToolFinished {
+            id: "6".into(),
+            ok: true,
+        });
+        emit(Event::Checking {
+            command: "private".into(),
+        });
+        let rows = rx.snapshot(Duration::ZERO, false, 80).recent;
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[2], "✗ read_5");
+        assert_eq!(rows[3], "✓ read_6");
+        assert!(!rows.join("").contains("private"));
+    }
     #[test]
     fn animation_tracks_state_and_stops_on_cancel() {
         let mut a = Activity::default();

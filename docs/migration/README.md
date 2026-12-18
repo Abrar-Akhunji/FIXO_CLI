@@ -54,8 +54,22 @@ Use the full executable path if it is outside PATH. Supply the actual revision r
 
 - Run `fixo-rs -i` to request the full-screen UI explicitly. Add a quoted task to open it as an editable draft. Even a draft like `/exit` waits for Enter. A task without `-i` runs once.
 - With an empty prompt, press F1 or type `/` and Enter to search commands. Use the arrow keys and Enter to insert a command, add any arguments and press Enter to run it. Tab completes commands and `@` paths. Alt+Enter inserts a newline.
+- F6 or `/setup` opens guided setup. Select a provider, choose how to authenticate, then enter a model ID or request the provider's catalog. Network discovery requires an explicit choice. Saving a key in the masked field writes it to the OS credential store immediately, even if you cancel a later step. Saving the provider and model as defaults is a separate choice on the last screen. A provider switch starts a new conversation. Endpoint, generic API key and routing overrides can prevent switching.
+- F5 or `/model list` requests the selected provider's model list. The current model appears first if available. Type to filter and press Enter to use a model for this session. On a temporary discovery failure FIXO can show a labeled catalog cached for less than 24 hours. Use `/model ID` to set a model manually.
 - F2 or `/providers use` opens the provider picker. Enter a model ID after the provider name. Applying the change starts a new conversation. For persistent defaults use `fixo-rs setup` in your shell. Use `fixo-rs provider login ID` for credentials. Keep keys out of chat.
-- F3 or `/sessions` opens saved sessions. F4 or `/mode` selects the agent mode. Press Esc to close a picker. `/clear` clears the display and paste attachments. `/new` also starts a fresh conversation.
+- F3 or `/sessions` opens saved sessions. F4 or `/mode` selects the agent mode. With an empty prompt Shift+Tab cycles Build, Plan and Explore. Select Scout explicitly. Press Esc to close a picker. `/clear` clears the display and paste attachments. `/new` also starts a fresh conversation.
+- During a turn, watch the five most recent tool and check events. A check starting does not mean it passed. Read the final status for verification. Use PgUp and PgDn to scroll, or Esc to cancel an active task.
+- Review edits with PgUp and PgDn, `[` and `]` for individual hunks, and Home or End to jump to the first or last page. Confirm with Enter. Deny is selected initially. Esc rejects the edit. Use `/diff` to inspect visible tracked changes.
+
+<details>
+<summary>See a terminal example with a local test provider</summary>
+
+![Reviewing two proposed changes before granting permission](terminal-review.png)
+
+![Tool events and formatted reply after the local checks passed](terminal-conversation.png)
+
+</details>
+
 - Use `--inline`, `FIXO_UI=inline` or `FIXO_UI=readline` for a scrolling prompt. Redirected input or output selects inline mode automatically. The `-i` flag overrides the environment preference and requires a terminal on both stdin and stdout. It cannot be combined with `--inline`, `--json`, `--jsonl`, `--diagnose` or `--task`.
 
 - The model can read ordinary project files and send their content to the chosen provider. Hidden files and selected sensitive names are filtered. Treat the preview as suitable only for trusted test projects.

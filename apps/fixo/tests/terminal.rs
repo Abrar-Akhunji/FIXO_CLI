@@ -259,6 +259,93 @@ fn fullscreen_switches_buffers_cancels_picker_and_restores_terminal() -> Result<
     Ok(())
 }
 mod common;
+
+fn isolated_terminal(
+    root: &std::path::Path,
+    args: &[&str],
+    endpoint: Option<&str>,
+) -> Result<(File, Process)> {
+    let (master, slave) = terminal_pair()?;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fixo-rs"));
+    cmd.current_dir(root)
+        .args(args)
+        .env("FIXO_HOME", root.join(".state"))
+        .env_remove("FIXO_API_URL")
+        .env_remove("FIXO_API_KEY")
+        .env_remove("FIXO_PROVIDER")
+        .env_remove("FIXO_MODEL")
+        .env_remove("FIXO_UI")
+        .env("NO_PROXY", "127.0.0.1")
+        .env("TERM", "xterm-256color");
+    if let Some(endpoint) = endpoint {
+        cmd.env("FIXO_API_URL", endpoint);
+    }
+    Ok((
+        master,
+        Process(
+            cmd.stdin(slave.try_clone()?)
+                .stdout(slave.try_clone()?)
+                .stderr(slave)
+                .spawn()?,
+        ),
+    ))
+}
+
+#[test]
+fn guided_setup_restores_unsent_draft_and_saves_only_on_request() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut master, mut child) = isolated_terminal(tmp.path(), &[], None)?;
+    receive(&mut master, "Alt+Enter")?;
+    master.write_all(b"sample-draft\r")?;
+    receive(&mut master, "1/4")?;
+    // Enter keeps existing credentials, then chooses manual model entry.
+    // The terminal sends only changed cells, so intermediate labels may be split.
+    master.write_all(b"openai\r\r\r")?;
+    receive(&mut master, "Keep API keys")?;
+    master.write_all(b"demo-local\r")?;
+    receive(&mut master, "session only")?;
+    let db = fixo_storage::Store::open(&tmp.path().join(".state"))?;
+    ensure!(db.preference("default_provider")?.is_null());
+    master.write_all(b"\x1b[B\r")?;
+    receive(&mut master, "sample-draft")?;
+    ensure!(db.preference("default_provider")?["model"] == "demo-local");
+    master.write_all(b"\x15\x1b[Z")?;
+    receive(&mut master, "PLAN")?;
+    master.write_all(b"/exit\r")?;
+    receive(&mut master, "\x1b[?1049l")?;
+    ensure!(child.0.wait()?.success());
+    Ok(())
+}
+
+#[test]
+fn search_models_and_use_selection_for_a_real_turn() -> Result<()> {
+    use common::{message, serve};
+    let tmp = tempfile::tempdir()?;
+    let (url, server) = serve(vec![
+        serde_json::json!({"_models":true,"data":[{"id":"old-model"},{"id":"test"}]}),
+        message("model-selected"),
+    ])?;
+    let (mut master, mut child) = isolated_terminal(
+        tmp.path(),
+        &["--provider", "openai", "--model", "old-model"],
+        Some(&url),
+    )?;
+    receive(&mut master, "Alt+Enter")?;
+    master.write_all(b"\x1b[15~")?;
+    let picker = receive(&mut master, "close")?;
+    ensure!(picker.contains("current") && picker.contains("test"));
+    master.write_all(b"tes\r")?;
+    receive(&mut master, "Alt+Enter")?;
+    master.write_all(b"say hello\r")?;
+    let reply = receive(&mut master, "model-selected")?;
+    ensure!(reply.contains("You") && reply.contains("FIXO"));
+    master.write_all(b"/exit\r")?;
+    receive(&mut master, "\x1b[?1049l")?;
+    ensure!(child.0.wait()?.success());
+    server.join().map_err(|_| anyhow::anyhow!("fixture"))??;
+    Ok(())
+}
+
 #[test]
 fn fullscreen_edits_require_deliberate_local_approval() -> Result<()> {
     use common::{message, reply, serve};
@@ -320,7 +407,8 @@ fn fullscreen_edits_require_deliberate_local_approval() -> Result<()> {
         master.write_all(b"create a note\r")?;
         receive(&mut master, "Markdown")?;
         master.write_all(b"\x1b[B\r")?;
-        receive(&mut master, "review.txt")?;
+        let patch = receive(&mut master, "hunks")?;
+        ensure!(patch.contains("review.txt") && patch.contains("+controlled"));
         ensure!(!root.join("review.txt").exists());
         master.write_all(keys)?;
         receive(

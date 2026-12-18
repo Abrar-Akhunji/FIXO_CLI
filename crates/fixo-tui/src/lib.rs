@@ -3,6 +3,8 @@ mod activity;
 pub use activity::{Dashboard, DashboardSnapshot, activity_channel};
 mod completion;
 mod dialog;
+mod diff;
+use markdown::Role;
 mod header;
 mod home;
 pub use header::Header;
@@ -189,7 +191,6 @@ pub struct Screen {
     terminal: Option<Terminal<CrosstermBackend<Stdout>>>,
     _guard: Option<Guard>,
     workspace: String,
-    log: String,
     transcript: markdown::Transcript,
     input: Editor,
     inverted: bool,
@@ -207,7 +208,6 @@ impl Screen {
             terminal: None,
             _guard: None,
             workspace: String::new(),
-            log: String::new(),
             transcript: Default::default(),
             input: Editor::default(),
             inverted: false,
@@ -304,32 +304,43 @@ impl Screen {
         self.input.pasted = true;
         Ok(())
     }
+    // A restored draft may have originated from a multi-line paste. Never
+    // automatically persist it when the user resubmits after setup.
+    pub fn restore_draft(&mut self, input: &str) {
+        self.prefill(input.to_owned());
+        self.input.pasted = true;
+    }
     pub fn prefill(&mut self, input: String) {
         self.input.set(completion::paste_text(&input));
     }
     pub fn clear(&mut self) {
         self.clear_pastes();
         self.transcript.clear();
-        self.log.clear();
         self.scroll.reset();
     }
     pub fn push(&mut self, text: &str) {
+        self.append(Role::Local, text);
+    }
+    pub fn user(&mut self, text: &str) {
+        self.append(Role::User, text);
+    }
+    pub fn assistant(&mut self, text: &str) {
+        self.append(Role::Assistant, text);
+    }
+    pub fn patch(&mut self, text: &str) {
+        self.append(Role::Diff, text);
+    }
+    fn append(&mut self, role: Role, text: &str) {
         let safe: String = text
             .chars()
-            .filter(|ch| !ch.is_control() || *ch == '\n')
+            .filter(|ch| !ch.is_control() || *ch == '\n' || (role == Role::Diff && *ch == '\t'))
             .collect();
         if self.terminal.is_none() {
             println!("{safe}");
             return;
         }
-        self.transcript.clear();
-        self.log.push_str(&safe);
-        self.log.push('\n');
+        self.transcript.push(role, safe);
         self.scroll.reset();
-        if self.log.len() > 160_000 {
-            self.log
-                .drain(..self.log.ceil_char_boundary(self.log.len() - 120_000));
-        }
     }
     fn draw(
         &mut self,
@@ -350,10 +361,17 @@ impl Screen {
             };
             f.render_widget(Paragraph::new(title.line(head.width.into())), head);
             let width = usize::from(body.width.saturating_sub(1).max(1));
-            let rows = self.transcript.lines(&self.log, width);
-            let live = progress
-                .map(|p| markdown::layout(&p.preview, width))
-                .unwrap_or_default();
+            let empty = self.transcript.is_empty();
+            let rows = self.transcript.lines(width);
+            let mut live = vec![];
+            if let Some(p) = progress {
+                if !p.recent.is_empty() {
+                    live.extend(markdown::turn(Role::Activity, &p.recent.join("\n"), width));
+                }
+                if !p.preview.is_empty() {
+                    live.extend(markdown::turn(Role::Assistant, &p.preview, width));
+                }
+            }
             let total = rows.len() + live.len();
             let range = self.scroll.viewport(body, total);
             let start = range.start;
@@ -367,7 +385,7 @@ impl Screen {
                 })
                 .cloned()
                 .collect::<Vec<_>>();
-            if self.log.is_empty() && progress.is_none() {
+            if empty && progress.is_none() {
                 let home_area = if suggestions.is_empty() || body.height < 3 {
                     body
                 } else {
@@ -411,10 +429,21 @@ impl Screen {
                 f.render_widget(Clear, panel);
                 f.render_widget(Paragraph::new(rows).block(block), panel);
             }
+            let status = if progress.is_none()
+                && self.input.value.is_empty()
+                && !self.workspace.is_empty()
+            {
+                match footer.width {
+                    0..=27 => "F1 help   Ctrl+D quit",
+                    28..=46 => "F1 menu   F5 models   F6 setup",
+                    47..=77 => "F1 menu   F5 models   F6 setup   Ctrl+D quit",
+                    _ => status,
+                }
+            } else {
+                status
+            };
             let footer_style = if progress.is_some() {
-                accent
-                    .add_modifier(ratatui::style::Modifier::BOLD)
-                    .fg(Color::LightYellow)
+                accent.fg(Color::LightYellow)
             } else {
                 accent
             };
@@ -524,13 +553,18 @@ impl Screen {
                         KeyCode::F(1) if !help.is_empty() && self.input.value.is_empty() => {
                             self.commands(help)?
                         }
-                        KeyCode::F(n @ 2..=4)
+                        KeyCode::BackTab if !help.is_empty() && self.input.value.is_empty() => {
+                            return Ok(Input::Line("/mode next".into()));
+                        }
+                        KeyCode::F(n @ 2..=6)
                             if !help.is_empty() && self.input.value.is_empty() =>
                         {
                             let shortcut = match n {
                                 2 => "/providers use",
                                 3 => "/sessions",
-                                _ => "/mode",
+                                4 => "/mode",
+                                5 => "/model list",
+                                _ => "/setup",
                             };
                             return Ok(Input::Line(shortcut.into()));
                         }
@@ -570,7 +604,7 @@ impl Screen {
                             } else {
                                 self.at = self.history.len();
                             }
-                            self.push(&fixo_telemetry::display_text(&format!("› {s}")));
+                            self.user(&fixo_telemetry::display_text(&s));
                             return Ok(Input::Line(s));
                         }
                         KeyCode::Esc => {
@@ -608,7 +642,15 @@ impl Screen {
         let started = std::time::Instant::now();
         loop {
             tokio::select! {
-            result=&mut future=>return Ok(result),
+            result=&mut future=>{
+                if self.terminal.is_some() {
+                    let snapshot=events.snapshot(started.elapsed(),cancel.is_cancelled(),80);
+                    if !snapshot.recent.is_empty(){
+                        self.append(Role::Activity,&snapshot.recent.join("\n").replace("… ","· "));
+                    }
+                }
+                return Ok(result)
+            },
             _=tokio::signal::ctrl_c(),if self.terminal.is_none()&&!cancel.is_cancelled()=>cancel.cancel(),
             _=interval.tick()=>{
 

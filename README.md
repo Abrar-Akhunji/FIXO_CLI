@@ -76,7 +76,18 @@ Open a terminal in your project folder and run **`fixo-rs`**. The npm command `f
 
 ![FIXO Rust home screen showing the workspace, provider, mode and command shortcuts](docs/terminal.png)
 
-With an empty prompt, press **F1** to search commands, **F2** to choose a provider for this session, **F3** to resume a session or **F4** to change mode. If your keyboard reserves those keys, use `/` followed by Enter, `/providers use`, `/sessions` or `/mode`. Press Esc to cancel a selection.
+Press **F6** or enter `/setup` to choose a provider, configure access and select a model. You can keep the selection for this session or save it as the default. If you submit a question before choosing a provider, FIXO opens setup and restores your draft for review.
+
+| With an empty prompt | Command | Action |
+| --- | --- | --- |
+| F1 | `/` then Enter | Search commands |
+| F2 | `/providers use` | Switch provider and enter a model ID |
+| F3 | `/sessions` | Resume a conversation |
+| F4 | `/mode` | Choose Build, Plan, Explore or Scout |
+| F5 | `/model list` | Fetch and search available models |
+| F6 | `/setup` | Open guided setup |
+
+Use Shift+Tab to cycle Build, Plan and Explore. During an edit request, use `[` and `]` to jump between changes. Esc denies the edit. The [terminal guide](docs/migration/README.md#open-the-interactive-terminal) covers credential storage and keyboard controls.
 
 Run `fixo-rs -i "Explain the test failures"` to edit a draft before submitting it. A task supplied without `-i` runs once. Use `--inline` for a scrolling session or `/exit` to quit.
 

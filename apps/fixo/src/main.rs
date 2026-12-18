@@ -3,6 +3,7 @@ mod commands;
 mod install;
 mod loops;
 mod mcp;
+mod onboarding;
 mod probe;
 mod providers;
 mod review;
@@ -368,7 +369,9 @@ impl Client<'_> {
         self.connection(name, model, self.settings.endpoint.as_deref(), false)
     }
     async fn models(&self, cancel: &CancellationToken) -> Result<Value> {
-        let provider = self.provider("discovery")?;
+        self.catalog(self.provider("discovery")?, cancel).await
+    }
+    async fn catalog(&self, provider: Provider, cancel: &CancellationToken) -> Result<Value> {
         let id = provider.catalog_id();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -724,6 +727,45 @@ impl Client<'_> {
                     .set_preference(&history_key, &json!(screen.history()))?;
             }
             let (cmd, mut arg) = input.split_once(' ').unwrap_or((input, ""));
+            let needs_provider =
+                self.settings.provider.is_none() && self.settings.endpoint.is_none();
+            let draft =
+                needs_provider && !cmd.starts_with('/') && self.check_provider_switch().is_ok();
+            if !inline
+                && !timer
+                && (cmd == "/setup"
+                    || draft
+                    || (needs_provider && cmd == "/model" && matches!(arg, "" | "list")))
+            {
+                let result = self.onboarding(&mut screen).await.and_then(|choice| {
+                    let Some(choice) = choice else {
+                        return Ok("Setup cancelled".to_owned());
+                    };
+                    let mut message =
+                        self.switch_provider(&format!("use {} {}", choice.provider, choice.model))?;
+                    self.model_override = None;
+                    resume = None;
+                    recurring = loops::Loops::default();
+                    screen.clear();
+                    if choice.save {
+                        match self
+                            .store
+                            .set_preference("default_provider", &choice.selection)
+                        {
+                            Ok(()) => message.push_str("\nDefaults saved"),
+                            Err(e) => message
+                                .push_str(&format!("\nSession only. Could not save defaults. {e}")),
+                        }
+                    }
+                    Ok(message)
+                });
+                screen.push(&display_text(&result.unwrap_or_else(|e| e.to_string())));
+                if draft {
+                    screen.restore_draft(input);
+                    screen.push("Draft restored. Review before sending.");
+                }
+                continue;
+            }
             if !inline && cmd == "/providers" && arg == "use" {
                 if let Err(err) = self.check_provider_switch() {
                     screen.push(&display_text(&err.to_string()));
@@ -736,6 +778,13 @@ impl Client<'_> {
                 continue;
             }
             let modes;
+            if !inline && cmd == "/mode" && arg == "next" {
+                arg = match mode {
+                    AgentMode::Build => "plan",
+                    AgentMode::Plan => "explore",
+                    AgentMode::Explore | AgentMode::Scout => "build",
+                };
+            }
             if !inline && cmd == "/mode" && arg.is_empty() {
                 modes = ["Build", "Plan", "Explore", "Scout"].map(String::from);
                 let Some(i) = screen.choose("Mode", &modes)? else {
@@ -805,23 +854,20 @@ impl Client<'_> {
                 }
                 continue;
             }
-            if cmd == "/model" && arg == "list" {
+            if cmd == "/model" && (arg == "list" || (!inline && arg.is_empty())) {
                 let token = CancellationToken::new();
                 let (_tx, rx) = fixo_tui::activity_channel();
                 let result = screen.wait(&title, self.models(&token), &token, rx).await?;
                 let text = match result {
                     Ok(v) if !inline => {
-                        let models: Vec<String> = serde_json::from_value(v["models"].clone())?;
-                        let title = if v["source"] == "cache" {
-                            "Select model (cached list, provider unavailable)"
-                        } else {
-                            "Select model"
-                        };
-                        if let Some(i) = screen.choose(title, &models)? {
-                            self.model_override = Some(models[i].clone());
-                            format!("Model   {}", models[i])
-                        } else {
-                            "Model unchanged".into()
+                        match onboarding::pick_model(&mut screen, &v, Some(model)) {
+                            Ok(Some(chosen)) => {
+                                let message = format!("Model   {chosen}");
+                                self.model_override = Some(chosen);
+                                message
+                            }
+                            Ok(None) => "Model unchanged".into(),
+                            Err(e) => e.to_string(),
                         }
                     }
                     Ok(v) => serde_json::to_string_pretty(&v)?,
@@ -831,8 +877,12 @@ impl Client<'_> {
                 continue;
             }
             if cmd == "/review" || (cmd == "/diff" && arg.is_empty()) {
-                let text = self.review(cmd).await.unwrap_or_else(|e| e.to_string());
-                screen.push(&display_text(&text));
+                let text = display_text(&self.review(cmd).await.unwrap_or_else(|e| e.to_string()));
+                if cmd == "/diff" {
+                    screen.patch(&text)
+                } else {
+                    screen.push(&text)
+                }
                 continue;
             }
             let mut repair = None;
@@ -916,6 +966,9 @@ impl Client<'_> {
                         "Prompt history cleared".into()
                     }
                     "/fix-tests" => return Ok(None),
+                    "/setup" => {
+                        "Run fixo-rs setup or open the full-screen UI with fixo-rs -i".into()
+                    }
                     "/image" => self.queue_image(arg)?,
                     "/loop" => recurring.command(arg)?,
                     "/theme" | "/variant" => format!("Theme   {}", screen.toggle_theme()),
@@ -1021,7 +1074,11 @@ impl Client<'_> {
             match local {
                 Ok(Some(s)) => {
                     if !s.is_empty() {
-                        screen.push(&display_text(&s));
+                        if cmd == "/diff" {
+                            screen.patch(&display_text(&s))
+                        } else {
+                            screen.push(&display_text(&s))
+                        }
                     }
                     continue;
                 }
@@ -1064,7 +1121,7 @@ impl Client<'_> {
                     if let Some(f) = &r.fallback {
                         screen.push(&format!("Fallback provider   {}", display_text(f)));
                     }
-                    screen.push(&r.response);
+                    screen.assistant(&display_text(&r.response));
                     screen.push(&r.status_line())
                 }
                 Err(e) => screen.push(&display_text(&e.to_string())),

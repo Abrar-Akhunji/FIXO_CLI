@@ -54,6 +54,7 @@ pub(super) fn render(frame: &mut ratatui::Frame<'_>, area: Rect, name: &str, hin
     for ((a, b), (c, d)) in [
         (("F1", "  Commands "), ("F2", "  Provider")),
         (("F3", "  Sessions "), ("F4", "  Mode    ")),
+        (("F5", "  Models   "), ("F6", "  Setup   ")),
     ] {
         if hint.is_empty() {
             break;

@@ -102,7 +102,7 @@ pub fn import_key(home: &Path, name: &str) -> Result<()> {
     db.set_preference(&id, &json!(true))
 }
 
-fn identity(home: &Path, name: &str) -> Result<String> {
+pub(super) fn identity(home: &Path, name: &str) -> Result<String> {
     if REGISTRY.iter().any(|r| r.0 == name) {
         return Ok(name.to_owned());
     }
@@ -112,7 +112,7 @@ fn identity(home: &Path, name: &str) -> Result<String> {
     validate(name, &profile)?;
     Ok(account(name, &profile))
 }
-fn selection(home: &Path, name: &str, model: &str) -> Result<Value> {
+pub(super) fn selection(home: &Path, name: &str, model: &str) -> Result<Value> {
     ensure!(
         !model.trim().is_empty()
             && model != "auto"

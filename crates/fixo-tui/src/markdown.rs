@@ -388,20 +388,118 @@ fn parts(row: &str, width: usize) -> Vec<&str> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Role {
+    User,
+    Assistant,
+    Local,
+    Diff,
+    Activity,
+}
+
+pub(super) fn turn(role: Role, text: &str, width: usize) -> Vec<Line<'static>> {
+    let (name, color) = match role {
+        Role::User => ("You", Color::LightBlue),
+        Role::Assistant => ("FIXO", Color::LightCyan),
+        Role::Activity => ("Activity", Color::LightYellow),
+        Role::Diff => {
+            let patch = super::diff::Patch::new(text, width);
+            if patch.hunks.is_empty() {
+                return patch.rows;
+            }
+            let mut rows = vec![Line::styled(
+                format!("Changes   {}", patch.summary()),
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD),
+            )];
+            rows.extend(patch.rows);
+            return rows;
+        }
+        Role::Local => return layout(text, width),
+    };
+    let accent = Style::default().fg(color);
+    let mut rows = vec![Line::from(vec![
+        Span::styled("╭─ ", accent),
+        Span::styled(name, accent.add_modifier(Modifier::BOLD)),
+    ])];
+    let inner = width.saturating_sub(2).max(1);
+    let body = if role == Role::Assistant {
+        layout(text, inner)
+    } else {
+        super::wrap(text, inner)
+            .into_iter()
+            .map(|s| Line::from(s.to_owned()))
+            .collect()
+    };
+    for mut line in body {
+        if width > 2 {
+            line.spans.insert(
+                0,
+                Span::styled(
+                    "│ ",
+                    accent.remove_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                ),
+            );
+        }
+        if role == Role::Activity {
+            let status = line
+                .spans
+                .last()
+                .map(|s| s.content.as_ref())
+                .unwrap_or_default();
+            let color = if status.starts_with('✓') {
+                Color::LightGreen
+            } else if status.starts_with('✗') {
+                Color::LightRed
+            } else {
+                Color::LightYellow
+            };
+            line.style = Style::default().fg(color);
+        }
+        rows.push(line);
+    }
+    rows.push(Line::styled("╰─", accent));
+    rows
+}
+
 #[derive(Default)]
 pub(super) struct Transcript {
+    entries: std::collections::VecDeque<(Role, String)>,
+    bytes: usize,
     rows: Vec<Line<'static>>,
     width: usize,
 }
 impl Transcript {
     pub fn clear(&mut self) {
-        self.width = 0;
-        self.rows.clear()
+        *self = Self::default();
     }
-    pub fn lines(&mut self, text: &str, width: usize) -> &[Line<'static>] {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    pub fn push(&mut self, role: Role, mut text: String) {
+        if text.len() > 160_000 {
+            text.drain(..text.ceil_char_boundary(text.len() - 120_000));
+        }
+        self.bytes += text.len() + 1;
+        self.entries.push_back((role, text));
+        while self.bytes > 160_001 || self.entries.len() > 1000 {
+            if let Some((_, old)) = self.entries.pop_front() {
+                self.bytes -= old.len() + 1;
+            } else {
+                break;
+            }
+        }
+        self.rows.clear();
+    }
+    pub fn lines(&mut self, width: usize) -> &[Line<'static>] {
         if self.width != width || self.rows.is_empty() {
             self.width = width;
-            self.rows = layout(text, width);
+            self.rows = self
+                .entries
+                .iter()
+                .flat_map(|(role, text)| turn(*role, text, width))
+                .collect();
         }
         &self.rows
     }
@@ -455,10 +553,20 @@ mod tests {
     #[test]
     fn transcript_reflows_on_resize_and_forgets_cleared_rows() {
         let mut t = Transcript::default();
-        assert_eq!(t.lines("中中test", 8).len(), 1);
-        assert_eq!(t.lines("中中test", 4).len(), 2);
+        t.push(Role::Local, "中中test".into());
+        assert_eq!(t.lines(8).len(), 1);
+        assert_eq!(t.lines(4).len(), 2);
         t.clear();
-        assert_eq!(t.lines("next", 4)[0].to_string(), "next");
+        t.push(Role::Local, "next".into());
+        assert_eq!(t.lines(4)[0].to_string(), "next");
+        t.push(Role::Assistant, "```rs\nlet x = 1;".into());
+        t.push(Role::User, "**literal**".into());
+        let rows = t
+            .lines(40)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        assert!(rows.iter().any(|s| s == "│ **literal**") && rows.iter().any(|s| s == "╭─ You"));
     }
 
     #[test]

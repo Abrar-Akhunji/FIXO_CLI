@@ -39,9 +39,9 @@ impl Header {
     }
     pub(super) fn home_hint(&self) -> &'static str {
         if self.provider == "no provider" {
-            "Choose a provider with F2 or explore with /index"
+            "Press F6 for guided setup or try /index offline"
         } else if self.model == "no model" {
-            "Choose a model with /model ID or /model list"
+            "Press F5 for models or type /model ID"
         } else {
             "Ask about your code or start with /plan"
         }
