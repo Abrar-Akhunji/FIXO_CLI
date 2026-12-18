@@ -583,6 +583,35 @@ impl Client<'_> {
     ) -> Result<Option<String>> {
         Ok(Some(match cmd {
             "/help" => HELP.into(),
+            "/providers" if arg == "health" => {
+                let reports = fixo_providers::health();
+                if reports.is_empty() {
+                    "No chat requests in this process".into()
+                } else {
+                    reports
+                        .iter()
+                        .map(|r| {
+                            let status = if r.cooldown.is_zero() {
+                                "ready".to_owned()
+                            } else {
+                                format!(
+                                    "cooldown {}",
+                                    fixo_core::duration(r.cooldown.as_millis() as u64)
+                                )
+                            };
+                            format!(
+                                "{} · {} attempts · {}% HTTP success · {} rate limited · {}",
+                                r.profile,
+                                r.attempts,
+                                r.recent_success_percent,
+                                r.rate_limited,
+                                status
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+            }
             "/providers" if matches!(arg, "" | "list") => providers::names(self.home)?.join(" · "),
             "/skills" => self.skill(arg)?,
             "/todo" => self.todo(arg, mode)?,

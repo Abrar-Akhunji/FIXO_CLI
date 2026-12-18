@@ -1,11 +1,32 @@
 //! Normalized messages and provider framing. Never retry an ambiguous tool call.
 mod images;
 mod retry;
+mod sse;
 use anyhow::{Context, Result, bail, ensure};
 use fixo_core::{Event, Message, Publish, Reply, ToolCall, Usage};
 use futures_util::StreamExt;
 pub use images::Attachment;
 use retry::check_cooldown;
+pub use retry::{ProviderHealth, health};
+
+/// A previous model catalog may only be used when discovery is temporarily unavailable.
+#[derive(Debug)]
+pub struct DiscoveryUnavailable(String);
+impl std::fmt::Display for DiscoveryUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for DiscoveryUnavailable {}
+
+fn discovery_error(e: reqwest::Error) -> anyhow::Error {
+    if e.is_connect() || e.is_timeout() || e.is_body() || e.is_request() {
+        DiscoveryUnavailable("model discovery request failed".into()).into()
+    } else {
+        anyhow::anyhow!("model discovery request failed")
+    }
+}
+
 use serde_json::{Value, json};
 use std::sync::{
     Arc, Mutex,
@@ -71,6 +92,7 @@ struct Fallback {
 }
 #[derive(Clone)]
 pub struct Provider {
+    profile: String,
     route: String,
     usage: Arc<Mutex<Usage>>,
     resume_attempts: u8,
@@ -114,6 +136,7 @@ impl Provider {
             "chat/completions"
         };
         Ok(Self {
+            profile: name.to_owned(),
             route: format!("{name}/{model}"),
             usage: Default::default(),
             resume_attempts: 0,
@@ -130,6 +153,7 @@ impl Provider {
     }
     /// A custom adapter can speak the OpenAI protocol at a different rate.
     pub fn with_profile(mut self, profile: &str) -> Self {
+        self.profile = profile.to_owned();
         self.route = format!("{profile}/{}", self.model);
         self
     }
@@ -221,6 +245,21 @@ impl Provider {
     pub fn models_url(&self) -> &str {
         &self.models_url
     }
+    pub fn catalog_id(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        for field in [
+            "fixo:models:v2",
+            &self.models_url,
+            &self.name,
+            &self.profile,
+            self.key.as_str(),
+        ] {
+            digest.update((field.len() as u64).to_be_bytes());
+            digest.update(field.as_bytes());
+        }
+        format!("models-{:x}", digest.finalize())
+    }
     pub async fn models(&self, cancel: &CancellationToken) -> Result<Vec<String>> {
         let work = async {
             let response = self
@@ -228,7 +267,13 @@ impl Provider {
                 .timeout(Duration::from_secs(12))
                 .send()
                 .await
-                .context("model discovery request failed")?;
+                .map_err(discovery_error)?;
+            let status = response.status().as_u16();
+            if retry::transient(status) {
+                return Err(
+                    DiscoveryUnavailable(format!("model list returned HTTP {status}")).into(),
+                );
+            }
             ensure!(
                 response.status().is_success(),
                 "model list returned HTTP {}",
@@ -237,7 +282,7 @@ impl Provider {
             let mut stream = response.bytes_stream();
             let mut bytes = Vec::new();
             while let Some(part) = stream.next().await {
-                let part = part?;
+                let part = part.map_err(discovery_error)?;
                 ensure!(
                     bytes.len() + part.len() <= 8 * 1024 * 1024,
                     "model list too large"
@@ -430,6 +475,11 @@ impl Provider {
                     .context("cannot rebuild provider request")?
                     .send()
                     .await;
+                retry::record(
+                    &self.url,
+                    &self.profile,
+                    r.as_ref().map_or(0, |resp| resp.status().as_u16()),
+                );
                 let delay = match &r {
                     Ok(resp) if retry::transient(resp.status().as_u16()) => {
                         retry::wait(retries, retry::after(resp))
@@ -481,8 +531,7 @@ impl Provider {
             let mut buf = Vec::new();
             let mut total = 0;
             let mut state = StreamState::default();
-            let mut frame = String::new();
-            let mut scanned = 0;
+            let mut decoder = sse::Decoder::default();
             while let Some(chunk) = stream.next().await {
                 let chunk = match chunk {
                     Err(_)
@@ -490,8 +539,7 @@ impl Provider {
                             && !state.finished
                             && !state.text.is_empty()
                             && state.parts.is_empty()
-                            && frame.is_empty()
-                            && buf.iter().all(u8::is_ascii_whitespace) =>
+                            && decoder.at_boundary() =>
                     {
                         break;
                     }
@@ -499,51 +547,16 @@ impl Provider {
                 };
                 total += chunk.len();
                 ensure!(total <= 8 * 1024 * 1024, "response over 8 MiB");
-                buf.extend_from_slice(&chunk);
                 if sse {
-                    let mut consumed = 0;
-                    for (i, b) in buf.iter().enumerate().skip(scanned) {
-                        if *b == b'\n' {
-                            let line =
-                                std::str::from_utf8(&buf[consumed..i])?.trim_end_matches('\r');
-                            let line = if total == buf.len() && consumed == 0 {
-                                line.trim_start_matches('\u{feff}')
-                            } else {
-                                line
-                            };
-                            if line.is_empty() && !frame.is_empty() {
-                                state.event(&frame, self.anthropic, emit)?;
-                                frame.clear();
-                            } else if let Some(data) = line.strip_prefix("data:") {
-                                if !frame.is_empty() {
-                                    frame.push('\n');
-                                }
-                                frame.push_str(data.strip_prefix(' ').unwrap_or(data));
-                            }
-                            consumed = i + 1
-                        }
-                    }
-                    scanned = buf.len() - consumed;
-                    buf.drain(..consumed);
+                    decoder.push(&chunk, &mut state, self.anthropic, emit)?
+                } else {
+                    buf.extend_from_slice(&chunk)
                 }
             }
             let mut reply = if !sse {
                 parse_json(&serde_json::from_slice(&buf)?, self.anthropic)?
             } else {
-                // Some chat servers omit the last blank line after [DONE].
-                // A cut JSON event is ambiguous even when it happens to parse.
-                if !buf.is_empty() {
-                    let last = std::str::from_utf8(&buf)?.trim();
-                    ensure!(
-                        frame.is_empty() && matches!(last, "data: [DONE]" | "data:[DONE]"),
-                        "incomplete stream event"
-                    );
-                    frame.push_str("[DONE]");
-                }
-                if !frame.is_empty() {
-                    ensure!(frame.trim() == "[DONE]", "incomplete stream event");
-                    state.event(&frame, self.anthropic, emit)?;
-                }
+                decoder.finish(&mut state, self.anthropic, emit)?;
                 if !state.finished && state.parts.is_empty() && !state.text.is_empty() {
                     state.usage.requests = 1;
                     state.usage.retries = retries.into();
@@ -666,6 +679,37 @@ fn record_usage(usage: &mut Usage, v: &Value) {
         usage.reported_requests = 1;
     }
 }
+fn validate_tool_fields(message: &Value) -> Result<()> {
+    ensure!(
+        message["function_call"].is_null(),
+        "legacy function call unsupported"
+    );
+    if !message["tool_calls"].is_null() {
+        let calls = message["tool_calls"]
+            .as_array()
+            .context("invalid tool calls")?;
+        ensure!(calls.len() <= 256, "too many tool calls");
+        for call in calls {
+            ensure!(
+                call.is_object()
+                    && (call["type"].is_null() || call["type"] == "function")
+                    && (call["function"].is_object() || call["function"].is_null()),
+                "invalid tool call"
+            );
+            for field in [
+                &call["id"],
+                &call["function"]["name"],
+                &call["function"]["arguments"],
+            ] {
+                ensure!(
+                    field.is_null() || field.is_string(),
+                    "invalid tool fragment"
+                );
+            }
+        }
+    }
+    Ok(())
+}
 fn parse_json(data: &Value, anthropic: bool) -> Result<Reply> {
     ensure!(data["error"].is_null(), "provider error in response");
     let mut r = Reply::default();
@@ -674,7 +718,7 @@ fn parse_json(data: &Value, anthropic: bool) -> Result<Reply> {
         ensure!(
             !matches!(
                 data["stop_reason"].as_str(),
-                Some("max_tokens" | "refusal" | "pause_turn")
+                Some("max_tokens" | "refusal" | "pause_turn" | "model_context_window_exceeded")
             ),
             "provider output truncated"
         );
@@ -698,11 +742,12 @@ fn parse_json(data: &Value, anthropic: bool) -> Result<Reply> {
         ensure!(
             !matches!(
                 first["finish_reason"].as_str(),
-                Some("length" | "content_filter")
+                Some("length" | "content_filter" | "max_tokens" | "refusal" | "function_call")
             ),
             "provider output truncated"
         );
         let m = &first["message"];
+        validate_tool_fields(m)?;
         r.text = m["content"].as_str().unwrap_or_default().into();
         if let Some(calls) = m["tool_calls"].as_array() {
             for c in calls {
@@ -718,6 +763,9 @@ fn parse_json(data: &Value, anthropic: bool) -> Result<Reply> {
         !r.text.trim().is_empty() || !r.calls.is_empty(),
         "empty response"
     );
+    let expects_tools =
+        data["stop_reason"] == "tool_use" || data["choices"][0]["finish_reason"] == "tool_calls";
+    ensure!(!expects_tools || !r.calls.is_empty(), "missing tool calls");
     Ok(r)
 }
 struct TextCut {
@@ -775,13 +823,44 @@ impl StreamState {
         ensure!(
             !matches!(
                 stop,
-                Some("length" | "content_filter" | "max_tokens" | "refusal" | "pause_turn")
+                Some(
+                    "length"
+                        | "content_filter"
+                        | "max_tokens"
+                        | "refusal"
+                        | "pause_turn"
+                        | "model_context_window_exceeded"
+                        | "function_call"
+                )
             ),
             "truncated stream"
         );
+        if !anthropic {
+            validate_tool_fields(&first["delta"])?;
+            ensure!(
+                first["delta"]["refusal"].as_str().is_none_or(str::is_empty),
+                "provider refused request"
+            );
+        } else {
+            ensure!(
+                v["delta"]["partial_json"].is_null() || v["delta"]["partial_json"].is_string(),
+                "invalid tool fragment"
+            );
+            if v["delta"]["type"] == "input_json_delta" {
+                ensure!(
+                    v["delta"]["partial_json"].is_string(),
+                    "missing tool fragment"
+                )
+            }
+        }
         let text = first["delta"]["content"]
             .as_str()
-            .or_else(|| v["delta"]["text"].as_str());
+            .or_else(|| v["delta"]["text"].as_str())
+            .or_else(|| {
+                (v["content_block"]["type"] == "text")
+                    .then(|| v["content_block"]["text"].as_str())
+                    .flatten()
+            });
         if let Some(s) = text {
             self.text.push_str(s);
             emit(Event::Text { delta: s.into() });
@@ -818,6 +897,12 @@ impl StreamState {
                 .2
                 .push_str(s);
         }
+        ensure!(self.parts.len() <= 256, "too many tool calls");
+        ensure!(
+            !matches!(stop, Some("tool_calls" | "tool_use" | "function_call"))
+                || !self.parts.is_empty(),
+            "missing tool calls"
+        );
         if v["type"] == "message_stop" {
             self.finished = true
         }

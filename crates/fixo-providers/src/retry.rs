@@ -65,6 +65,67 @@ impl Family {
     }
 }
 
+const WINDOW: usize = 100;
+#[derive(Default)]
+struct Requests {
+    total: u64,
+    rate_limited: u64,
+    recent: std::collections::VecDeque<bool>,
+}
+impl Requests {
+    fn record(&mut self, status: u16) {
+        self.total += 1;
+        self.rate_limited += u64::from(status == 429);
+        if self.recent.len() == WINDOW {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((200..300).contains(&status));
+    }
+    fn percent(&self) -> usize {
+        self.recent.iter().filter(|&&ok| ok).count() * 100 / self.recent.len().max(1)
+    }
+}
+type Statistics = BTreeMap<(String, String), Requests>;
+static STATS: LazyLock<Mutex<Statistics>> = LazyLock::new(Default::default);
+
+pub(super) fn record(url: &str, profile: &str, status: u16) {
+    STATS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry((profile.into(), url.into()))
+        .or_default()
+        .record(status)
+}
+
+/// Return process-local HTTP statistics. Never display endpoint URLs or credentials.
+#[derive(Debug)]
+pub struct ProviderHealth {
+    pub profile: String,
+    pub attempts: u64,
+    pub rate_limited: u64,
+    pub recent_success_percent: usize,
+    pub cooldown: Duration,
+}
+pub fn health() -> Vec<ProviderHealth> {
+    let stats = STATS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = COOLDOWNS.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let mut reports = stats
+        .iter()
+        .map(|((profile, url), s)| ProviderHealth {
+            profile: profile.clone(),
+            attempts: s.total,
+            rate_limited: s.rate_limited,
+            recent_success_percent: s.percent(),
+            cooldown: map
+                .get(url)
+                .map_or(Duration::ZERO, |e| e.until.saturating_duration_since(now)),
+        })
+        .collect::<Vec<_>>();
+    reports.sort_by_key(|item| std::cmp::Reverse(item.attempts));
+    reports
+}
+
 struct Entry {
     family: Family,
     attempt: u8,
@@ -126,6 +187,36 @@ pub(super) fn succeeded(url: &str, started: Instant) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rolling_health_counts_actual_attempts_including_non_retryable_errors() {
+        let key = "https://local.invalid/private-path";
+        for _ in 0..100 {
+            record(key, "fixture-health", 401)
+        }
+        record(key, "fixture-health", 429);
+        failed(key, 429, None);
+        for _ in 0..75 {
+            record(key, "fixture-health", 200)
+        }
+        let reports = health();
+        assert!(reports.windows(2).all(|p| p[0].attempts >= p[1].attempts));
+        let Some(h) = reports.iter().find(|r| r.profile == "fixture-health") else {
+            panic!("health record missing")
+        };
+        assert_eq!(h.attempts, 176);
+        assert_eq!(h.rate_limited, 1);
+        assert_eq!(h.recent_success_percent, 75);
+        assert!(h.cooldown > Duration::ZERO);
+        assert!(!format!("{h:?}").contains("private-path"));
+        succeeded(key, Instant::now());
+        assert!(
+            health().iter().any(|h| h.profile == "fixture-health"
+                && h.cooldown.is_zero()
+                && h.attempts == 176)
+        );
+    }
+
     #[test]
     fn bounded_delays_support_seconds_dates_and_partial_seconds() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);

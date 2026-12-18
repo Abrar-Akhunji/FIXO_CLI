@@ -835,15 +835,15 @@
   },
   "test:src/__tests__/direct-mode-bootstrap.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "replaced",
     "test": "apps/fixo/tests/native.rs",
-    "case": "setup_and_session_switch_keep_provider_context_separate"
+    "case": "unresolved_direct_models_fail_before_network_or_credential_lookup"
   },
   "test:src/__tests__/direct-mode-config.test.ts": {
     "owner": "parity",
-    "state": "partial",
-    "test": "apps/fixo/tests/native.rs",
-    "case": "custom_provider_import_is_metadata_only_and_never_overwrites"
+    "state": "corrected",
+    "test": "crates/fixo-config/src/lib.rs",
+    "case": "direct_and_proxy_selection_preserve_matching_model_pairs"
   },
   "test:src/__tests__/duration-format.test.ts": {
     "owner": "parity",
@@ -1051,9 +1051,9 @@
   },
   "test:src/__tests__/provider-cooldown.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "replaced",
     "test": "crates/fixo-providers/src/retry.rs",
-    "case": "cooldown_grows_by_family_and_resets_only_after_a_later_success"
+    "case": "rolling_health_counts_actual_attempts_including_non_retryable_errors"
   },
   "test:src/__tests__/provider-selection-routing.test.ts": {
     "owner": "parity",
@@ -1063,9 +1063,9 @@
   },
   "test:src/__tests__/providers-manager-fetch.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "corrected",
     "test": "apps/fixo/tests/native.rs",
-    "case": "every_adapter_discovers_models_and_round_trips_streamed_tools"
+    "case": "model_cache_rejects_revoked_credentials_stale_entries_and_shared_endpoints"
   },
   "test:src/__tests__/redaction.test.ts": {
     "owner": "parity",
@@ -1195,9 +1195,9 @@
   },
   "test:src/__tests__/stream-glue.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "corrected",
     "test": "apps/fixo/tests/native.rs",
-    "case": "rejected_batches_and_unterminated_stream_events_cannot_edit_files"
+    "case": "malformed_tool_signals_cannot_be_treated_as_resumable_text"
   },
   "test:src/__tests__/subagent-isolation.test.ts": {
     "owner": "parity",

@@ -311,15 +311,17 @@ impl Client<'_> {
         })
     }
     fn provider(&self, model: &str) -> Result<Provider> {
-        let name = self.settings.provider.as_deref().unwrap_or("openai");
+        let name = self
+            .settings
+            .provider
+            .as_deref()
+            .or(self.settings.endpoint.as_ref().map(|_| "openai"))
+            .context("select a provider with --provider ID or setup before sending requests")?;
         self.connection(name, model, self.settings.endpoint.as_deref(), false)
     }
     async fn models(&self, cancel: &CancellationToken) -> Result<Value> {
         let provider = self.provider("discovery")?;
-        let id = format!(
-            "models-{}",
-            fixo_workspace::digest(provider.models_url().as_bytes())
-        );
+        let id = provider.catalog_id();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs();
@@ -329,7 +331,7 @@ impl Client<'_> {
                 self.store.set_preference(&id, &data)?;
                 Ok(data)
             }
-            Err(e) if !cancel.is_cancelled() => {
+            Err(e) if !cancel.is_cancelled() && e.is::<fixo_providers::DiscoveryUnavailable>() => {
                 let mut data = self.store.preference(&id)?;
                 if data["updated"]
                     .as_u64()
@@ -563,7 +565,9 @@ impl Client<'_> {
         } else {
             "FIXO Rust preview · /help for commands · review file edits before applying"
         });
-        if self.settings.model.is_none() {
+        if self.settings.provider.is_none() && self.settings.endpoint.is_none() {
+            screen.push("Choose a provider and model with /providers use ID MODEL. Use setup to save defaults.");
+        } else if self.settings.model.is_none() {
             screen.push("Choose a model with /model ID or /providers use ID MODEL. Use setup to save defaults.");
         }
         let mut resume = self.args.resume.clone();
@@ -582,7 +586,14 @@ impl Client<'_> {
         loop {
             let title = format!(
                 "{mode:?}   {}   {}",
-                self.settings.provider.as_deref().unwrap_or("openai"),
+                self.settings
+                    .provider
+                    .as_deref()
+                    .unwrap_or(if self.settings.endpoint.is_some() {
+                        "openai"
+                    } else {
+                        "no provider"
+                    }),
                 self.settings.model.as_deref().unwrap_or("no model")
             );
             let (input, timer) =
@@ -678,7 +689,12 @@ impl Client<'_> {
                 let text = match result {
                     Ok(v) if !inline => {
                         let models: Vec<String> = serde_json::from_value(v["models"].clone())?;
-                        if let Some(i) = screen.choose("Select model", &models)? {
+                        let title = if v["source"] == "cache" {
+                            "Select model (cached list, provider unavailable)"
+                        } else {
+                            "Select model"
+                        };
+                        if let Some(i) = screen.choose(title, &models)? {
                             self.settings.model = Some(models[i].clone());
                             format!("Model   {}", models[i])
                         } else {

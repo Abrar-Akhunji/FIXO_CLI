@@ -4290,3 +4290,202 @@ fn read_only_followups_share_inspection_evidence_and_leave_saved_plan_intact() -
     );
     Ok(())
 }
+
+#[test]
+fn model_cache_rejects_revoked_credentials_stale_entries_and_shared_endpoints() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let (url, server) = serve(vec![
+        json!({"_models":true,"data":[{"id":"private-model"}]}),
+        json!({"_models":true,"_http":401}),
+        json!({"_models":true,"_http":403}),
+        json!({"_models":true,"_http":503}),
+        json!({"_models":true,"_http":503}),
+        json!({"_models":true,"data":[{"id":42}]}),
+        json!({"_models":true,"_http":503}),
+        json!({"_models":true,"_http":503}),
+    ])?;
+    let query = |profile: &str, key: &str, exit: i32| {
+        run(
+            cli(root)
+                .env("FIXO_API_URL", &url)
+                .env("FIXO_API_KEY", key)
+                .args(["--provider", profile, "models"]),
+            exit,
+        )
+    };
+    assert_eq!(
+        query("openai", "first", 0)?["data"]["models"],
+        json!(["private-model"])
+    );
+    for (name, key) in [
+        ("openai", "first"),
+        ("openai", "first"),
+        ("openai", "second"),
+        ("groq", "first"),
+        ("openai", "first"),
+    ] {
+        let error = query(name, key, 1)?;
+        assert!(!error.to_string().contains("private-model"));
+    }
+    let db = fixo_storage::Store::open(&root.join(".state"))?;
+    let id = fixo_providers::Provider::new("openai", Some(&url), "discovery", "first".into())?
+        .catalog_id();
+    assert_eq!(db.preference(&id)?["models"], json!(["private-model"]));
+    for timestamp in [0, u64::MAX] {
+        db.set_preference(&id, &json!({"models":["stale"],"updated":timestamp}))?;
+        assert!(!query("openai", "first", 1)?.to_string().contains("stale"));
+    }
+    server.join().map_err(|_| anyhow::anyhow!("fixture"))??;
+    Ok(())
+}
+
+#[test]
+fn provider_health_is_local_and_counts_retries_without_disclosing_endpoints() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let (url, server) = serve(vec![json!({"_http":429}), message("request worked")])?;
+    let mut c = cli(t.path());
+    c.env("FIXO_API_URL", &url)
+        .args(["--model", "test", "--provider", "openai"]);
+    let text = conversation(c, "/providers health\nhello\n/providers health\n/exit\n")?;
+    server.join().map_err(|_| anyhow::anyhow!("fixture"))??;
+    ensure!(
+        text.contains("No chat requests")
+            && text.contains("2 attempts")
+            && text.contains("50% HTTP success")
+            && text.contains("1 rate limited")
+            && !text.contains(&url),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn malformed_tool_signals_cannot_be_treated_as_resumable_text() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    for (delta, reason) in [
+        (
+            json!({"content":"before","tool_calls":"invalid"}),
+            "invalid tool calls",
+        ),
+        (
+            json!({"content":"before","tool_calls":[{"index":0,"function":{"arguments":{}}}]}),
+            "invalid tool fragment",
+        ),
+        (
+            json!({"content":"before","function_call":{"name":"write_file"}}),
+            "legacy function call unsupported",
+        ),
+        (json!({"content":"before"}), "missing tool calls"),
+    ] {
+        let event = json!({"choices":[{"delta":delta,"finish_reason":"tool_calls"}]});
+        let response = agent(
+            root,
+            vec![json!({"_stream":format!("data: {event}\r\r")})],
+            &[
+                "--stream-resume-attempts",
+                "2",
+                "--allow-edit",
+                "note",
+                "create note",
+            ],
+            1,
+        )?;
+        assert_eq!(response["result"]["reason"], reason);
+        assert!(!root.join("note").exists());
+    }
+    let event =
+        json!({"choices":[{"finish_reason":"tool_calls","message":{"content":"fake success"}}]});
+    let response = agent(root, vec![event], &["create note"], 1)?;
+    assert_eq!(response["result"]["reason"], "missing tool calls");
+    Ok(())
+}
+#[test]
+fn anthropic_initial_text_is_preserved_and_invalid_tool_deltas_stop_the_stream() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let start = json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"first "}});
+    let text =
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"中"}});
+    let prefix = format!("data: {start}\n\ndata: {text}\n\n");
+    let end = json!({"type":"message_stop"});
+    let result = agent(
+        root,
+        vec![json!({"_anthropic":true,"_stream":format!("{prefix}data: {end}\n\n")})],
+        &["--provider", "anthropic", "hello"],
+        0,
+    )?;
+    assert_eq!(result["result"]["response"], "first 中");
+    let tool = json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":false}});
+    let failed = agent(
+        root,
+        vec![json!({"_anthropic":true,"_stream":format!("{prefix}data: {tool}\n\n")})],
+        &[
+            "--provider",
+            "anthropic",
+            "--stream-resume-attempts",
+            "2",
+            "hello",
+        ],
+        1,
+    )?;
+    assert_eq!(failed["result"]["reason"], "invalid tool fragment");
+    Ok(())
+}
+
+#[test]
+fn unresolved_direct_models_fail_before_network_or_credential_lookup() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let home = root.join(".state");
+    fs::create_dir(&home)?;
+    for cfg in [
+        json!({"freellmapi_api_key":"","defaultModel":"test"}),
+        json!({"provider_mode":"direct","freellmapi_api_key":"legacy","defaultModel":"test","lastSession":{"provider":"proxy","model":"test"}}),
+    ] {
+        fs::write(home.join("config.json"), cfg.to_string())?;
+        for cmd in ["hello", "models"] {
+            let result = run(cli(root).arg(cmd), 1)?;
+            ensure!(result.to_string().contains("select a provider"), "{result}");
+        }
+    }
+    Ok(())
+}
+#[test]
+fn named_endpoints_discover_and_chat_in_their_own_protocol() -> Result<()> {
+    for (name, wire, header) in [
+        ("first", "openai", "authorization: bearer fixture-key"),
+        ("second", "anthropic", "x-api-key: fixture-key"),
+    ] {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let mut reply = if wire == "anthropic" {
+            json!({"_anthropic":true,"content":[{"type":"text","text":"ok"}]})
+        } else {
+            message("ok")
+        };
+        reply["_auth"] = json!(header);
+        let (url, server) = serve(vec![
+            json!({"_models":true,"_auth":header,"_provider":wire,"data":[{"id":"test"}]}),
+            reply,
+        ])?;
+        run(cli(root).args(["provider", "add", name, &url, wire]), 0)?;
+        run(
+            cli(root).args(["setup", "--provider", name, "--model", "test"]),
+            0,
+        )?;
+        let query = |action: &str| {
+            run(
+                cli(root)
+                    .env("FIXO_API_KEY", "fixture-key")
+                    .args(["--provider", name, action]),
+                0,
+            )
+        };
+        assert_eq!(query("models")?["data"]["models"], json!(["test"]));
+        assert_eq!(query("hello")?["result"]["response"], "ok");
+        server.join().map_err(|_| anyhow::anyhow!("fixture"))??;
+    }
+    Ok(())
+}

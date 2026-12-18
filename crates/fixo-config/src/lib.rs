@@ -106,27 +106,11 @@ impl Settings {
                 };
             }
             if !path.exists() {
-                let proxy = cfg["provider_mode"] == "proxy"
-                    || (cfg.get("provider_mode").is_none()
-                        && cfg["freellmapi_api_key"].is_string());
-                let last = &cfg["lastSession"];
-                config.provider = if proxy {
-                    config.legacy_custom_proxy = !fixo_core::uses_default_proxy(&cfg);
-                    Some("proxy".into())
-                } else {
-                    last["provider"]
-                        .as_str()
-                        .filter(|s| *s != "proxy" && !s.is_empty())
-                        .or(cfg["directProvider"]["name"]
-                            .as_str()
-                            .filter(|s| *s != "proxy" && !s.is_empty()))
-                        .map(str::to_owned)
-                };
-                config.model = last["model"]
-                    .as_str()
-                    .or(cfg["defaultModel"].as_str())
-                    .or(cfg["directProvider"]["defaultModel"].as_str())
-                    .map(str::to_owned);
+                let (provider, model) = legacy_selection(&cfg)?;
+                config.legacy_custom_proxy =
+                    provider == Some("proxy") && !fixo_core::uses_default_proxy(&cfg);
+                config.provider = provider.map(str::to_owned);
+                config.model = model.map(str::to_owned);
                 let resilience = &cfg["preferences"]["resilience"];
                 if resilience["streamResume"] == "auto" {
                     config.stream_resume_attempts =
@@ -248,9 +232,71 @@ impl Settings {
     }
 }
 
+fn legacy_selection(cfg: &serde_json::Value) -> Result<(Option<&str>, Option<&str>)> {
+    let nonempty = |v: &serde_json::Value| !v.as_str().unwrap_or_default().trim().is_empty();
+    let proxy = match cfg["provider_mode"].as_str() {
+        Some("proxy") => true,
+        Some("direct") => false,
+        None if cfg["provider_mode"].is_null() => nonempty(&cfg["freellmapi_api_key"]),
+        _ => anyhow::bail!("invalid legacy provider mode"),
+    };
+    let last = &cfg["lastSession"];
+    let fallback = cfg["defaultModel"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty());
+    let last_model = last["model"].as_str().filter(|s| !s.trim().is_empty());
+    if proxy {
+        return Ok((
+            Some("proxy"),
+            if last["provider"] == "proxy" {
+                last_model.or(fallback)
+            } else {
+                fallback.or(last_model)
+            },
+        ));
+    }
+    let direct = &cfg["directProvider"];
+    let provider = direct["name"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty() && *s != "proxy");
+    let default = direct["defaultModel"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty());
+    if let Some(previous) = last["provider"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty() && *s != "proxy")
+        && let Some(model) = last_model
+    {
+        return Ok((Some(previous), Some(model)));
+    }
+    Ok((provider, default.or(fallback)))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn direct_and_proxy_selection_preserve_matching_model_pairs() -> Result<()> {
+        use serde_json::json;
+        assert_eq!(legacy_selection(&json!({}))?, (None, None));
+        for key in ["", "   "] {
+            assert_eq!(
+                legacy_selection(&json!({"freellmapi_api_key":key,"defaultModel":"test"}))?,
+                (None, Some("test"))
+            );
+        }
+        let mut cfg = json!({"freellmapi_api_key":"legacy","defaultModel":"remote","directProvider":{"name":"openai","defaultModel":"local"},"lastSession":{"provider":"anthropic","model":"other"}});
+        assert_eq!(legacy_selection(&cfg)?, (Some("proxy"), Some("remote")));
+        cfg["provider_mode"] = json!("direct");
+        assert_eq!(legacy_selection(&cfg)?, (Some("anthropic"), Some("other")));
+        cfg["lastSession"]["provider"] = json!("proxy");
+        assert_eq!(legacy_selection(&cfg)?, (Some("openai"), Some("local")));
+        cfg["freellmapi_api_key"] = json!("");
+        cfg["provider_mode"] = json!("proxy");
+        assert_eq!(legacy_selection(&cfg)?, (Some("proxy"), Some("other")));
+        cfg["provider_mode"] = json!("other");
+        assert!(legacy_selection(&cfg).is_err());
+        Ok(())
+    }
     #[test]
     fn legacy_preferences_merge_with_defaults_and_preserve_isolation() -> Result<()> {
         let t = tempfile::tempdir()?;
