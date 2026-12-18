@@ -44,11 +44,13 @@ jobs:
         run: cargo run --locked --offline -p xtask -- package-preview
       - name: Verify the staged host package
         run: cargo run --locked --offline -p xtask -- verify-preview
+      - name: Archive, unpack and start the packaged binary
+        run: cargo run --locked --offline -p xtask -- archive-preview
       - uses: actions/upload-artifact@v4
         with:
           name: fixo-rs-preview-${{ matrix.runner }}
           if-no-files-found: error
-          path: target/preview/
+          path: target/artifacts/
       - uses: actions/upload-artifact@v4
         if: always() && hashFiles('target/sandbox.json') != ''
         with:

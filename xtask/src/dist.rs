@@ -6,17 +6,29 @@ use std::{collections::BTreeSet, path::PathBuf};
 fn binary() -> String {
     format!("fixo-rs{}", env::consts::EXE_SUFFIX)
 }
+const DOCS: &[&str] = &[
+    "README.md",
+    "parity.json",
+    "tool-contracts.json",
+    "provider-contracts.json",
+];
 fn files() -> Vec<String> {
-    vec![
+    let mut names = vec![
         binary(),
-        "README.md".into(),
         "LICENSE".into(),
         "NOTICE".into(),
         "dependencies.txt".into(),
-    ]
+    ];
+    names.extend(DOCS.iter().map(|s| s.to_string()));
+    names
 }
 fn destination() -> PathBuf {
     Path::new("target/preview").join(format!("{}-{}", env::consts::OS, env::consts::ARCH))
+}
+fn hash_file(path: &Path) -> Result<String> {
+    let mut hash = Sha256::new();
+    std::io::copy(&mut fs::File::open(path)?, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
 }
 fn checksums(root: &Path) -> Result<String> {
     let mut text = String::new();
@@ -26,7 +38,7 @@ fn checksums(root: &Path) -> Result<String> {
             path.symlink_metadata()?.is_file(),
             "invalid bundle member {name}"
         );
-        text.push_str(&format!("{:x}  {name}\n", Sha256::digest(fs::read(path)?)));
+        text.push_str(&format!("{}  {name}\n", hash_file(&path)?));
     }
     Ok(text)
 }
@@ -51,7 +63,9 @@ pub fn build() -> Result<()> {
     for name in ["LICENSE", "NOTICE"] {
         fs::copy(name, root.join(name))?;
     }
-    fs::copy("docs/migration/README.md", root.join("README.md"))?;
+    for name in DOCS {
+        fs::copy(Path::new("docs/migration").join(name), root.join(name))?;
+    }
     let result = Command::new("cargo")
         .args([
             "tree",
@@ -88,20 +102,163 @@ pub fn build() -> Result<()> {
     fs::write(root.join("SHA256SUMS"), checksums(&root)?)?;
     verify()
 }
-pub fn verify() -> Result<()> {
-    let root = destination();
+fn verify_contents(root: &Path) -> Result<()> {
+    ensure!(
+        root.symlink_metadata()?.is_dir(),
+        "invalid preview directory"
+    );
     let mut expected = files();
     expected.push("SHA256SUMS".into());
-    let entries = fs::read_dir(&root)?.collect::<std::io::Result<Vec<_>>>()?;
+    let entries = fs::read_dir(root)?.collect::<std::io::Result<Vec<_>>>()?;
     ensure!(
         entries.len() == expected.len()
             && entries
                 .iter()
-                .all(|e| expected.iter().any(|s| e.file_name() == s.as_str())),
+                .all(|e| expected.iter().any(|s| e.file_name() == s.as_str())
+                    && e.file_type().is_ok_and(|t| t.is_file())),
         "unexpected bundle contents"
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            root.join(binary()).metadata()?.permissions().mode() & 0o100 != 0,
+            "missing executable bit"
+        );
+    }
     let manifest = fs::read_to_string(root.join("SHA256SUMS"))?;
-    ensure!(manifest == checksums(&root)?, "checksum mismatch");
+    ensure!(manifest == checksums(root)?, "checksum mismatch");
+    Ok(())
+}
+
+pub fn verify() -> Result<()> {
+    let root = destination();
+    verify_contents(&root)?;
     println!("Verified unsigned host preview at {}", root.display());
     Ok(())
+}
+
+fn tar() -> Command {
+    let mut cmd = Command::new("tar");
+    cmd.env_remove("TAR_OPTIONS")
+        .env_remove("GZIP")
+        .env("COPYFILE_DISABLE", "1");
+    cmd
+}
+
+/// Only unpack archives produced here, never a user-supplied archive.
+pub fn archive() -> Result<()> {
+    use std::io::Write;
+    let root = destination();
+    verify_contents(&root)?;
+    let source = Path::new("target/release").join(binary());
+    ensure!(
+        source.symlink_metadata()?.is_file()
+            && hash_file(&source)? == hash_file(&root.join(binary()))?,
+        "repackage the current release binary before archiving"
+    );
+    let output = Path::new("target/artifacts");
+    fs::create_dir_all(output)?;
+    ensure!(
+        output.symlink_metadata()?.is_dir()
+            && output
+                .canonicalize()?
+                .starts_with(env::current_dir()?.canonicalize()?.join("target")),
+        "unexpected artifact path"
+    );
+    let folder = root.file_name().context("missing host directory")?;
+    let name = format!(
+        "fixo-rs-{}-{}.tar.gz",
+        env!("CARGO_PKG_VERSION"),
+        folder.to_string_lossy()
+    );
+    let mut archive = tempfile::NamedTempFile::new_in(output)?;
+    let status = tar()
+        .current_dir(root.parent().context("preview path")?)
+        .args(["-czf", "-"])
+        .arg(folder)
+        .stdout(archive.as_file().try_clone()?)
+        .status()
+        .context("start tar")?;
+    ensure!(status.success(), "tar failed");
+    archive.flush()?;
+    let unpacked = tempfile::tempdir_in(output)?;
+    let status = tar()
+        .arg("-xzf")
+        .arg(archive.path())
+        .arg("-C")
+        .arg(unpacked.path())
+        .status()?;
+    ensure!(status.success(), "unpacking new preview failed");
+    let extracted = unpacked.path().join(folder);
+    verify_contents(&extracted)?;
+    ensure!(
+        fs::read(root.join("SHA256SUMS"))? == fs::read(extracted.join("SHA256SUMS"))?,
+        "archive contents differ from preview"
+    );
+    let exe = extracted.join(binary());
+    ensure!(
+        hash_file(&exe)? == hash_file(&source)?,
+        "release binary mismatch"
+    );
+    let version = Command::new(exe.canonicalize()?)
+        .current_dir(&extracted)
+        .arg("--version")
+        .output()?;
+    ensure!(
+        version.status.success()
+            && String::from_utf8(version.stdout)?.trim()
+                == concat!("fixo-rs ", env!("CARGO_PKG_VERSION")),
+        "extracted preview failed version check"
+    );
+    let mut manifest = tempfile::NamedTempFile::new_in(output)?;
+    writeln!(manifest, "{}  {name}", hash_file(archive.path())?)?;
+    manifest.flush()?;
+    archive.persist(output.join(&name))?;
+    manifest.persist(output.join(format!("{name}.sha256")))?;
+    println!("Verified archive at {}", output.join(name).display());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn preview_verification_rejects_missing_extra_modified_and_linked_files() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        for name in files() {
+            fs::write(root.join(name), "fixture")?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(root.join(binary()), fs::Permissions::from_mode(0o700))?;
+        }
+        let manifest = root.join("SHA256SUMS");
+        fs::write(&manifest, checksums(root)?)?;
+        verify_contents(root)?;
+        fs::write(root.join("extra"), "unexpected")?;
+        assert!(verify_contents(root).is_err());
+        fs::remove_file(root.join("extra"))?;
+        fs::write(root.join("NOTICE"), "changed")?;
+        assert!(verify_contents(root).is_err());
+        fs::remove_file(root.join("NOTICE"))?;
+        assert!(verify_contents(root).is_err());
+        fs::write(root.join("NOTICE"), "fixture")?;
+        verify_contents(root)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            fs::set_permissions(root.join(binary()), fs::Permissions::from_mode(0o600))?;
+            assert!(verify_contents(root).is_err());
+            fs::set_permissions(root.join(binary()), fs::Permissions::from_mode(0o700))?;
+            let outside = tempfile::tempdir()?;
+            let target = outside.path().join("manifest");
+            fs::rename(&manifest, &target)?;
+            symlink(target, manifest)?;
+            assert!(verify_contents(root).is_err());
+        }
+        Ok(())
+    }
 }

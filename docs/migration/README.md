@@ -4,6 +4,8 @@ The `codex/rust-rewrite` branch preserves the TypeScript reference at `62a9c30`.
 
 ## Try it
 
+For an already downloaded native preview, compare the archive with the adjacent `.sha256` file and unpack it to a new directory with `tar -xzf ARCHIVE`. In the host directory run `./fixo-rs --version` and `./fixo-rs doctor` (on Windows use `.\fixo-rs.exe`). No installation or change to the npm command is needed. Only use an unsigned archive from a trusted build.
+
 Build with Rust 1.99.1 and a native C compiler for the bundled SQLite and Tree-sitter dependencies. No Node runtime is used by the binary.
 
 ```sh
@@ -162,10 +164,11 @@ cargo run --locked -p xtask -- parity
 cargo run --locked -p xtask -- startup target/release/fixo-rs
 cargo run --locked -p xtask -- package-preview
 cargo run --locked -p xtask -- verify-preview
+cargo run --locked -p xtask -- archive-preview
 cargo run --locked -p xtask -- release-gate
 ```
 
-After the release build, `package-preview` produces an unsigned host directory under `target/preview` with an executable, notices, a dependency list and SHA-256 checksums. Checksums detect corruption. They do not establish publisher identity.
+After the release build, `package-preview` produces an unsigned host directory under `target/preview` with an executable, notices, a dependency list and SHA-256 checksums. The staged documentation includes the compatibility inventory and frozen tool and provider schemas. `archive-preview` needs the host `tar` utility. It checks the staged binary against the release build, creates a `.tar.gz` under `target/artifacts`, extracts it in a temporary directory, verifies the file list and checksums, and starts the extracted executable to confirm its version. An adjacent SHA-256 file covers the archive. Checksums detect corruption. They do not establish publisher identity.
 
 The native test fixture binds a loopback socket. No live provider or billing is needed. Provider rows cover the v1 endpoint and protocol, model discovery, authentication headers, a streamed file read, its tool result, usage and a 401 response. The OpenRouter, Zen, NVIDIA and Cerebras adapters identify this client as FIXO instead of inheriting third-party attribution. Live service compatibility, account-specific models, rate limits and billing remain separate release checks. The startup utility times 20 fresh processes per command, discarding a warm-up. Keep network and model timing separate.
 

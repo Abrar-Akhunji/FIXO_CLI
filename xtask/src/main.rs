@@ -223,6 +223,7 @@ fn main() -> Result<()> {
         Some("release-gate") => audit(true)?,
         Some("package-preview") => dist::build()?,
         Some("verify-preview") => dist::verify()?,
+        Some("archive-preview") => dist::archive()?,
         Some("startup") => {
             let binary = env::args().nth(2).context("supply binary path")?;
             for arg in ["--version", "--help", "doctor"] {
@@ -244,7 +245,7 @@ fn main() -> Result<()> {
             }
         }
         _ => bail!(
-            "expected inventory, contracts, provider-contracts, parity, release-gate, package-preview, verify-preview or startup <binary>"
+            "expected inventory, contracts, provider-contracts, parity, release-gate, package-preview, verify-preview, archive-preview or startup <binary>"
         ),
     }
     Ok(())
