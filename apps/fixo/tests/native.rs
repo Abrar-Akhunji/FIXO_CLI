@@ -5144,3 +5144,63 @@ fn macos_devbox_cannot_change_sibling_files() -> Result<()> {
     assert_eq!(fs::read_to_string(other)?, "prior");
     Ok(())
 }
+
+#[test]
+fn planning_graph_saves_ordered_checklists_without_starting_workers_or_granting_edits() -> Result<()>
+{
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    fs::write(root.join("auth.ts"), "export function login(){}")?;
+    let graph = json!({"subtasks":[
+        {"id":"fix","title":"Change auth.ts","persona":"code","dependencies":["inspect"],"files":["auth.ts"],"description":"Update auth.ts. Verify the failure paths."},
+        {"id":"inspect","title":"Inspect authentication","persona":"explore","files":["auth.ts"],"description":"Map the existing login flow. Identify failure paths."}
+    ]});
+    let result = agent(
+        root,
+        vec![
+            reply("read_file", json!({"path":"auth.ts"})),
+            numbered(2, "exit_plan_mode", graph),
+        ],
+        &["/plan Improve auth"],
+        0,
+    )?;
+    assert_eq!(result["result"]["outcome"], "plan_saved");
+    let saved = run(cli(root).arg("/view-plan"), 0)?;
+    let body = saved["data"]["content"].as_str().context("saved plan")?;
+    assert!(body.starts_with("## Phase 1 — Inspect authentication\nFiles: auth.ts\n- [ ] Map the existing login flow.\n- [ ] Identify failure paths."),"{body}");
+    assert!(body.contains("## Phase 2 — Change auth.ts\nFiles: auth.ts\n- [ ] Update auth.ts.\n- [ ] Verify the failure paths."),"{body}");
+    assert_eq!(saved["data"]["inspected"], json!(["auth.ts"]));
+    assert_eq!(
+        fs::read_to_string(root.join("auth.ts"))?,
+        "export function login(){}"
+    );
+    let todos = run(cli(root).arg("todo"), 0)?;
+    assert!(
+        todos.to_string().contains("Inspect authentication")
+            && todos.to_string().contains("Change auth.ts")
+    );
+    Ok(())
+}
+
+#[test]
+fn explain_reports_direct_imports_and_reverse_dependencies_without_a_provider() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    fs::write(root.join("fileA.ts"), "export const a=1;")?;
+    fs::write(root.join("fileB.ts"), "import {a} from './fileA.js';")?;
+    let upstream = run(cli(root).arg("/explain fileA.ts"), 0)?;
+    let downstream = run(cli(root).arg("/explain fileB.ts"), 0)?;
+    assert!(
+        upstream["data"]
+            .as_str()
+            .is_some_and(|s| s.contains("Direct Dependents\nfileB.ts\nPageRank")),
+        "{upstream}"
+    );
+    assert!(
+        downstream["data"]
+            .as_str()
+            .is_some_and(|s| s.contains("Resolved imports\nfileA.ts\nDirect Dependents")),
+        "{downstream}"
+    );
+    Ok(())
+}

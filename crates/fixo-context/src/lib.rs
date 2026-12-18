@@ -81,6 +81,8 @@ fn declaration_offsets_use_utf16() -> Result<()> {
 }
 #[derive(Default)]
 pub struct Outline {
+    /// Static module references, kept separate from truncated display rows.
+    pub modules: Vec<String>,
     pub imports: Vec<String>,
     pub definitions: Vec<String>,
     pub exports: Vec<String>,
@@ -179,6 +181,28 @@ pub fn index_source(path: &Path, source: &str) -> Result<Outline> {
     let mut stack = vec![tree.root_node()];
     while let Some(n) = stack.pop() {
         let kind = n.kind();
+        if result.modules.len() < 250 {
+            // Keep only literal, bounded references the local index can resolve.
+            let field = match kind {
+                "import_statement" | "export_statement" => n.child_by_field_name("source"),
+                "import_from_statement" => n.child_by_field_name("module_name"),
+                "mod_item"
+                    if n.child_by_field_name("body").is_none()
+                        && n.parent().is_some_and(|p| p.kind() == "source_file") =>
+                {
+                    n.child_by_field_name("name")
+                }
+                _ => None,
+            };
+            if let Some(field) = field.filter(|n| !n.has_error() && n.byte_range().len() <= 512) {
+                let value = field
+                    .utf8_text(source.as_bytes())?
+                    .trim_matches(['\'', '"']);
+                if ext == "rs" || value.starts_with('.') {
+                    result.modules.push(value.to_owned());
+                }
+            }
+        }
         let is_import = matches!(
             kind,
             "use_declaration"

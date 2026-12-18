@@ -102,6 +102,49 @@ fn provider_contracts() -> Result<Value> {
     Ok(Value::Object(entries))
 }
 
+fn native_evidence(key: &str, row: &Value) -> Result<()> {
+    let test = row["test"]
+        .as_str()
+        .with_context(|| format!("missing test path for {key}"))?;
+    ensure!(
+        test.ends_with(".rs") && Path::new(test).is_file(),
+        "missing native test for {key}"
+    );
+    let case = row["case"]
+        .as_str()
+        .with_context(|| format!("missing test case for {key}"))?;
+    let re = Regex::new(&format!(
+        r"#\[(?:tokio::)?test\]\s*(?:async\s+)?fn\s+{}\s*\(",
+        regex::escape(case)
+    ))?;
+    ensure!(
+        re.is_match(&fs::read_to_string(test)?),
+        "test {case} not found for {key}"
+    );
+    Ok(())
+}
+
+fn audit_cases(key: &str, row: &Value) -> Result<usize> {
+    let Some(path) = key.strip_prefix("test:") else {
+        return Ok(0);
+    };
+    if path != "src/__tests__/runtime.test.ts" && row.get("cases").is_none() {
+        return Ok(0);
+    }
+    let cases = row["cases"]
+        .as_object()
+        .with_context(|| format!("missing case evidence for {key}"))?;
+    let titles = collect(path, r#"(?m)^test\(\s*"([^"]+)""#)?;
+    ensure!(
+        !titles.is_empty() && titles.len() == cases.len(),
+        "case inventory changed for {key}"
+    );
+    for title in &titles {
+        native_evidence(title, &row["cases"][title])?;
+    }
+    Ok(titles.len())
+}
+
 fn audit(release: bool) -> Result<()> {
     let providers: Value =
         serde_json::from_slice(&fs::read("docs/migration/provider-contracts.json")?)?;
@@ -123,6 +166,7 @@ fn audit(release: bool) -> Result<()> {
             .is_some_and(|expected| expected.len() == map.len()),
         "unexpected parity entries"
     );
+    let mut case_count = 0;
     let mut pending = 0;
     let mut partial = 0;
     for (key, spec) in expected.as_object().context("invalid inventory")? {
@@ -131,34 +175,23 @@ fn audit(release: bool) -> Result<()> {
             row["owner"] == spec["owner"],
             "missing or changed owner for {key}"
         );
+        if release && matches!(row["state"].as_str(), Some("pending" | "partial")) {
+            eprintln!("{}  {key}", row["state"].as_str().unwrap_or_default());
+        }
         match row["state"].as_str() {
             Some("pending") => pending += 1,
             Some(state @ ("partial" | "preserved" | "corrected" | "replaced")) => {
                 if state == "partial" {
                     partial += 1;
                 }
-                let test = row["test"].as_str().context("missing test path")?;
-                ensure!(
-                    test.ends_with(".rs") && Path::new(test).is_file(),
-                    "missing native test for {key}"
-                );
-                let case = row["case"]
-                    .as_str()
-                    .with_context(|| format!("missing test case for {key}"))?;
-                let re = Regex::new(&format!(
-                    r"#\[(?:tokio::)?test\]\s*(?:async\s+)?fn\s+{}\s*\(",
-                    regex::escape(case)
-                ))?;
-                ensure!(
-                    re.is_match(&fs::read_to_string(test)?),
-                    "test {case} not found for {key}"
-                );
+                native_evidence(key, row)?;
+                case_count += audit_cases(key, row)?;
             }
             _ => bail!("invalid state for {key}"),
         }
     }
     println!(
-        "{} entries, {} accepted, {partial} partial, {pending} pending",
+        "{} entries, {} accepted, {partial} partial, {pending} pending, {case_count} individual cases mapped",
         map.len(),
         map.len() - pending - partial
     );

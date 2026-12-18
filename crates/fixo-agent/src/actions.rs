@@ -40,8 +40,8 @@ pub(crate) fn extend(defs: &mut Vec<Value>, mode: AgentMode) {
     if mode == AgentMode::Plan {
         defs.push(definition(
             "exit_plan_mode",
-            "Submit a plan for user review. The host requires explicit approval to execute.",
-            json!({"plan":{"type":"string"},"planSummary":{"type":"string"}}),
+            "Submit a checklist in plan or a dependency graph in subtasks for user review. Never combine them. Execution needs separate approval.",
+            json!({"plan":{"type":"string"},"planSummary":{"type":"string"},"subtasks":super::pool::schema()}),
             &[],
         ));
     }
@@ -71,7 +71,10 @@ pub(crate) fn validate(defs: &[Value], call: &ToolCall) -> Result<()> {
             Some("string") => v.is_string(),
             Some("integer") => v.is_u64(),
             Some("boolean") => v.is_boolean(),
-            Some("array") if call.name == "spawn_subagent" && k == "subtasks" => {
+            Some("array")
+                if matches!(call.name.as_str(), "spawn_subagent" | "exit_plan_mode")
+                    && k == "subtasks" =>
+            {
                 v.as_array().is_some_and(|items| {
                     !items.is_empty() && items.len() <= 3 && items.iter().all(Value::is_object)
                 })

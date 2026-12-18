@@ -1,7 +1,7 @@
 //! A cooperative, process-scoped lock for one canonical checkout and FIXO profile.
 //! The OS releases it if the holder exits. Never unlink a live lock file.
 use super::workspace;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
 
@@ -16,6 +16,11 @@ pub struct WorkspaceLock {
 }
 impl WorkspaceLock {
     pub fn acquire(home: &Path, root: &Path, access: Access) -> Result<Self> {
+        Self::try_acquire(home, root, access)?
+            .context("workspace busy, another FIXO operation holds the lock")
+    }
+    /// Only contention yields None. Invalid lock files and OS errors are final.
+    pub fn try_acquire(home: &Path, root: &Path, access: Access) -> Result<Option<Self>> {
         let id = Sha256::digest(workspace(root)?.as_bytes());
         let dir = home.join("v2");
         ensure!(!dir.is_symlink(), "v2 directory must not be a symlink");
@@ -38,10 +43,8 @@ impl WorkspaceLock {
             Access::Exclusive => file.try_lock(),
         };
         match result {
-            Ok(()) => Ok(Self { _file: file }),
-            Err(fs::TryLockError::WouldBlock) => {
-                bail!("workspace busy, another FIXO operation holds the lock")
-            }
+            Ok(()) => Ok(Some(Self { _file: file })),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
             Err(fs::TryLockError::Error(err)) => Err(err).context("locking workspace"),
         }
     }

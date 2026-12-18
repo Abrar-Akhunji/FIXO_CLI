@@ -420,6 +420,11 @@ impl Workspace {
     pub fn inspect(&self, path: &Path) -> Result<String> {
         let file = self.resolve(path)?;
         ensure!(
+            file.try_exists()?,
+            "File does not exist: {}",
+            path.display()
+        );
+        ensure!(
             file.is_file() && file.metadata()?.len() <= 500_000,
             "not a regular text file under 500 KB"
         );
@@ -1205,6 +1210,26 @@ mod tests {
         assert!(snapshot(root.path(), dest.path()).is_err());
         Ok(())
     }
+    #[test]
+    fn sibling_prefixes_are_outside_and_missing_files_report_relative_paths() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("cli");
+        let sibling = parent.path().join("cli-other");
+        fs::create_dir(&root)?;
+        fs::create_dir(&sibling)?;
+        fs::write(sibling.join("file.ts"), "outside")?;
+        let ws = Workspace::new(&root)?;
+        assert!(ws.resolve(Path::new("file.ts")).is_ok());
+        assert!(ws.resolve(Path::new("../cli-other/file.ts")).is_err());
+        assert!(ws.resolve(&sibling.join("file.ts")).is_err());
+        let err = ws
+            .inspect(Path::new("nonexistent.txt"))
+            .err()
+            .context("expected a missing file error")?;
+        assert_eq!(err.to_string(), "File does not exist: nonexistent.txt");
+        Ok(())
+    }
+
     #[test]
     fn protected_paths() {
         for p in [

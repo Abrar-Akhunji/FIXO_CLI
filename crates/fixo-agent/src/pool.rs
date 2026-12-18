@@ -32,7 +32,35 @@ pub fn guidance(input: &str, edits: &[PathBuf], workers: u8) -> Option<String> {
         "parallel",
         "concurrent",
     ];
-    if edits.len() < 2 && !broad.iter().any(|s| input.contains(s)) {
+    // This only changes a suggestion. Text in a prompt never grants access.
+    let mut mentions = HashSet::new();
+    let multiple = input.split_whitespace().any(|word| {
+        let path = word.trim_matches(['\'', '"', '`', ',', '.', '(', ')', '[', ']', ':']);
+        path.rsplit_once('.').is_some_and(|(stem, ext)| {
+            !stem.is_empty()
+                && !path.contains("://")
+                && (stem.contains('/')
+                    || matches!(
+                        ext,
+                        "ts" | "js"
+                            | "tsx"
+                            | "jsx"
+                            | "py"
+                            | "rs"
+                            | "go"
+                            | "java"
+                            | "json"
+                            | "toml"
+                            | "yaml"
+                            | "md"
+                    ))
+                && !ext.is_empty()
+                && ext.chars().all(char::is_alphanumeric)
+                && mentions.insert(path)
+                && mentions.len() >= 2
+        })
+    });
+    if edits.len() < 2 && !multiple && !broad.iter().any(|s| input.contains(s)) {
         return None;
     }
     Some(format!(
@@ -40,16 +68,23 @@ pub fn guidance(input: &str, edits: &[PathBuf], workers: u8) -> Option<String> {
     ))
 }
 
+#[derive(Clone, Copy)]
+enum Scope<'a> {
+    Draft(&'a fixo_tools::Rules),
+    Execute(&'a [PathBuf]),
+}
+
 #[derive(Debug)]
 struct Node {
     id: String,
-    task: String,
+    title: String,
+    detail: String,
     role: String,
     files: Vec<PathBuf>,
     dependencies: Vec<String>,
 }
 impl Node {
-    fn parse(row: &Value, ws: &fixo_workspace::Workspace, allowed: &[PathBuf]) -> Result<Self> {
+    fn parse(row: &Value, ws: &fixo_workspace::Workspace, scope: Scope<'_>) -> Result<Self> {
         let obj = row.as_object().context("expected a subtask object")?;
         ensure!(
             obj.keys().all(|key| matches!(
@@ -110,22 +145,33 @@ impl Node {
             .collect::<Vec<_>>();
         for path in &files {
             ws.resolve(path)?;
-            if role == "code" {
-                ensure!(allowed.contains(path), "subtask file is not approved");
-                ws.ensure_editable(path)?;
+            match scope {
+                Scope::Draft(rules) => rules.check("read_file", &path.to_string_lossy())?,
+                Scope::Execute(allowed) if role == "code" => {
+                    ensure!(allowed.contains(path), "subtask file is not approved");
+                    ws.ensure_editable(path)?;
+                }
+                _ => {}
             }
         }
         // An unspecified write set can touch any approved path and must serialize.
-        if role == "code" && files.is_empty() {
+        if let Scope::Execute(allowed) = scope
+            && role == "code"
+            && files.is_empty()
+        {
             files = allowed.to_vec()
         }
         Ok(Self {
             id: id.into(),
-            task: format!("{title}\n{detail}"),
+            title: title.into(),
+            detail: detail.into(),
             role: role.into(),
             files,
             dependencies,
         })
+    }
+    fn task(&self) -> String {
+        format!("{}\n{}", self.title, self.detail)
     }
     fn conflicts(&self, other: &Self) -> bool {
         if self.role != "code" && other.role != "code" {
@@ -183,10 +229,64 @@ impl Plan {
             !task.is_empty() && task.len() <= 4096,
             "invalid graph objective"
         );
+        let waves = Self::ordered(rows, ws, Scope::Execute(allowed))?;
+        Ok(Self {
+            waves,
+            task: task.to_owned(),
+        })
+    }
+
+    // A draft can only return review text. It cannot become an executable Plan.
+    pub(super) fn checklist(
+        value: &Value,
+        ws: &fixo_workspace::Workspace,
+        rules: &fixo_tools::Rules,
+    ) -> Result<String> {
+        use std::fmt::Write;
+        let rows = value.as_array().context("invalid plan subtasks")?;
+        ensure!(
+            (1..=3).contains(&rows.len()),
+            "provide one to three plan subtasks"
+        );
+        let waves = Self::ordered(rows, ws, Scope::Draft(rules))?;
+        let mut text = String::new();
+        let line = |s: &str| {
+            display_text(s)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        for (idx, node) in waves.into_iter().flatten().enumerate() {
+            let title = line(&node.title);
+            ensure!(!title.is_empty(), "empty phase title");
+            writeln!(text, "## Phase {} — {}", idx + 1, title)?;
+            if !node.files.is_empty() {
+                let files = node
+                    .files
+                    .iter()
+                    .map(|p| line(&p.to_string_lossy()))
+                    .collect::<Vec<_>>();
+                writeln!(text, "Files: {}", files.join(", "))?;
+            }
+            let detail = line(&node.detail);
+            let steps = if detail.is_empty() { &title } else { &detail };
+            for step in steps.split_inclusive(". ") {
+                writeln!(text, "- [ ] {}", step.trim())?;
+            }
+            ensure!(text.len() <= 32000, "plan exceeds 32,000 bytes");
+        }
+        Ok(text)
+    }
+
+    fn ordered(
+        rows: &[Value],
+        ws: &fixo_workspace::Workspace,
+        scope: Scope<'_>,
+    ) -> Result<Vec<Vec<Node>>> {
         let mut ids = HashSet::new();
         let mut nodes = vec![];
         for row in rows {
-            let node = Node::parse(row, ws, allowed)?;
+            let node = Node::parse(row, ws, scope)?;
             ensure!(ids.insert(node.id.clone()), "duplicate subtask id");
             nodes.push(node);
         }
@@ -216,10 +316,7 @@ impl Plan {
             waves.push(wave);
             nodes = rest;
         }
-        Ok(Self {
-            waves,
-            task: task.to_owned(),
-        })
+        Ok(waves)
     }
 
     pub fn size(&self) -> usize {
@@ -256,7 +353,9 @@ impl Plan {
             "Explore",
             format!(
                 "Objective: {}\nReview: {}\nTargets: {:?}",
-                self.task, node.task, node.files
+                self.task,
+                node.task(),
+                node.files
             ),
         );
         for attempt in 0..=1 {
@@ -300,7 +399,7 @@ impl Plan {
         repair: bool,
     ) -> Result<String> {
         for node in self.waves.iter().flatten() {
-            req.rules.check("spawn_subagent", &node.task)?;
+            req.rules.check("spawn_subagent", &node.task())?;
             if node.role == "reviewer" {
                 for file in &node.files {
                     req.rules.check("read_file", &file.to_string_lossy())?;
@@ -330,7 +429,9 @@ impl Plan {
                 };
                 let task = format!(
                     "Objective: {}\nYour subtask: {}\nTargets: {:?}",
-                    self.task, node.task, node.files
+                    self.task,
+                    node.task(),
+                    node.files
                 );
                 let call = ToolCall {
                     id: node.id.clone(),
@@ -411,6 +512,31 @@ mod tests {
         }
     }
     #[test]
+    fn plan_drafts_enforce_read_rules_and_cannot_grant_worker_access() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let ws = fixo_workspace::Workspace::new(root.path())?;
+        std::fs::create_dir(root.path().join(".fixo"))?;
+        std::fs::write(
+            root.path().join(".fixo/permissions.json"),
+            json!({"rules":[{"decision":"deny","pattern":"Read(hidden.ts)"}]}).to_string(),
+        )?;
+        let rules = fixo_tools::Rules::load(root.path(), root.path())?;
+        let rows = |path: &str| json!([{"id":"a","title":"Add\n## Phase 2","persona":"code","files":[path]}]);
+        for path in ["hidden.ts", "../outside.ts", ".env"] {
+            assert!(Plan::checklist(&rows(path), &ws, &rules).is_err());
+        }
+        let valid = rows("allowed.ts");
+        let text = Plan::checklist(&valid, &ws, &rules)?;
+        assert_eq!(
+            text.lines().filter(|s| s.starts_with("## Phase")).count(),
+            1
+        );
+        assert!(Plan::parse(&graph(valid), &ws, &[], 1).is_err());
+        let cycle = json!([{"id":"a","title":"Cycle","persona":"plan","dependencies":["a"]}]);
+        assert!(Plan::checklist(&cycle, &ws, &rules).is_err());
+        Ok(())
+    }
+    #[test]
     fn invalid_graphs_fail_before_any_worker_is_started() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let ws = fixo_workspace::Workspace::new(dir.path())?;
@@ -448,6 +574,30 @@ mod tests {
             assert_eq!(plan.waves.len(), waves);
         }
         assert!(guidance("write code", &allowed, 2).is_some());
+        assert!(
+            guidance(
+                "modify src/auth.ts and src/db.ts to support dynamic sessions",
+                &[],
+                2
+            )
+            .is_some()
+        );
+        assert!(
+            guidance(
+                "refactor the entire codebase for parallel orchestration",
+                &[],
+                2
+            )
+            .is_some()
+        );
+        for task in [
+            "hi",
+            "explain how this database works",
+            "add input validation in src/auth.ts",
+            "edit a.rs then check a.rs",
+        ] {
+            assert!(guidance(task, &[], 2).is_none());
+        }
         assert!(guidance("update code", &allowed, 1).is_none());
         assert!(guidance("small change", &allowed[..1], 2).is_none());
         Ok(())

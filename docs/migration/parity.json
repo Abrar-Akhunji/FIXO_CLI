@@ -1111,9 +1111,79 @@
   },
   "test:src/__tests__/runtime.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "replaced",
     "test": "apps/fixo/tests/native.rs",
-    "case": "setup_stream_edit_interrupt_rollback_and_resume"
+    "case": "planning_graph_saves_ordered_checklists_without_starting_workers_or_granting_edits",
+    "cases": {
+      "WorkspaceGuard rejects sibling-prefix escapes": {
+        "test": "crates/fixo-workspace/src/lib.rs",
+        "case": "sibling_prefixes_are_outside_and_missing_files_report_relative_paths"
+      },
+      "command classifier marks safe checks and high-risk shell forms": {
+        "test": "apps/fixo/tests/native.rs",
+        "case": "shell_requires_explicit_exact_grant_and_checks_changes"
+      },
+      "TaskSession undo restores changed files and deletes created files": {
+        "test": "apps/fixo/tests/native.rs",
+        "case": "verified_rename_diff_and_undo"
+      },
+      "planner creates and validates structured plans": {
+        "test": "apps/fixo/tests/native.rs",
+        "case": "plan_requires_evidence_and_a_saved_revision"
+      },
+      "explicit plan requests are detected without intercepting plan execution": {
+        "test": "crates/fixo-agent/src/lib.rs",
+        "case": "plan_intent_is_separate_from_review_and_execution"
+      },
+      "orchestrator DAG becomes a phase-by-phase plan with checkable steps": {
+        "test": "apps/fixo/tests/native.rs",
+        "case": "planning_graph_saves_ordered_checklists_without_starting_workers_or_granting_edits"
+      },
+      "indexer maps imports, dependents, and calculates PageRank importance": {
+        "test": "crates/fixo-tools/src/index/dependencies.rs",
+        "case": "imports_rank_dependents_and_refresh_without_disclosing_excluded_files"
+      },
+      "WorkspaceLockManager enforces shared read and exclusive write locks": {
+        "test": "crates/fixo-storage/src/lock.rs",
+        "case": "shared_readers_exclude_writers_and_different_roots_remain_independent"
+      },
+      "classifyComplexityHeuristic detects simple and complex tasks": {
+        "test": "crates/fixo-agent/src/pool.rs",
+        "case": "disjoint_writes_share_a_wave_and_unknown_or_overlapping_files_serialize"
+      },
+      "McpClient communication via stdio JSON-RPC": {
+        "test": "apps/fixo/tests/native.rs",
+        "case": "actual_stdio_mcp_exchange_is_opt_in"
+      },
+      "Git-Ops branch creation and commit operations": {
+        "test": "apps/fixo/tests/native.rs",
+        "case": "git_operations_are_scoped_to_clean_disposable_repository"
+      },
+      "Orchestrator validateAndSortDAG detects cycles and orders tasks": {
+        "test": "crates/fixo-agent/src/pool.rs",
+        "case": "invalid_graphs_fail_before_any_worker_is_started"
+      },
+      "AgentPool executes hardcoded DAG concurrently respecting dependencies": {
+        "test": "apps/fixo/tests/native.rs",
+        "case": "dependency_graph_applies_prerequisites_before_read_only_review_and_keeps_failed_work_visible"
+      },
+      "AgentPool Reviewer Loop Integration schedules repair and follow-up review": {
+        "test": "apps/fixo/tests/native.rs",
+        "case": "reviewer_repairs_require_explicit_budget_a_fresh_inspection_and_host_checks"
+      },
+      "acquireLockWithRetryAndTimeout timing and retry limits": {
+        "test": "apps/fixo/src/main.rs",
+        "case": "task_locks_retry_transient_contention_and_stop_on_cancellation"
+      },
+      "WorkspaceGuard symlink escape protection resolves real paths": {
+        "test": "crates/fixo-workspace/src/lib.rs",
+        "case": "workspace_reads_only_bounded_relative_regular_text_files"
+      },
+      "WorkspaceGuard ensureFile throws clean errors": {
+        "test": "crates/fixo-workspace/src/lib.rs",
+        "case": "sibling_prefixes_are_outside_and_missing_files_report_relative_paths"
+      }
+    }
   },
   "test:src/__tests__/sandbox-mode.test.ts": {
     "owner": "parity",

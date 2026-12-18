@@ -26,6 +26,36 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+async fn task_lock(
+    home: &Path,
+    root: &Path,
+    access: Access,
+    cancel: &CancellationToken,
+) -> Result<WorkspaceLock> {
+    use tokio::time::{Duration, Instant, sleep_until};
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let mut delay = Duration::from_millis(10);
+    loop {
+        ensure!(
+            !cancel.is_cancelled(),
+            "cancelled waiting for workspace lock"
+        );
+        if let Some(guard) = WorkspaceLock::try_acquire(home, root, access)? {
+            return Ok(guard);
+        }
+        let now = Instant::now();
+        ensure!(
+            now < deadline,
+            "workspace busy, another FIXO operation holds the lock"
+        );
+        tokio::select! {
+            _ = cancel.cancelled()=>bail!("cancelled waiting for workspace lock"),
+            _ = sleep_until((now+delay).min(deadline))=>{}
+        }
+        delay = (delay * 2).min(Duration::from_millis(80));
+    }
+}
+
 fn parse_mode(input: &str) -> std::result::Result<AgentMode, String> {
     match input.to_ascii_lowercase().as_str() {
         "build" => Ok(AgentMode::Build),
@@ -390,7 +420,7 @@ impl Client<'_> {
         } else {
             Access::Shared
         };
-        let _lock = WorkspaceLock::acquire(self.home, self.root, access)?;
+        let _lock = task_lock(self.home, self.root, access, cancel).await?;
         let routes = self.routes()?;
         let model = self
             .selected_model(&routes)
@@ -1198,12 +1228,12 @@ async fn start(args: &Args) -> Result<u8> {
         } else {
             Access::Exclusive
         };
-        let _lock = WorkspaceLock::acquire(&home, &root, access)?;
+        let _lock = task_lock(&home, &root, access, &token).await?;
         return Ok(args.info(worktree::execute(&root, args, &rules, policy, &token).await?));
     }
     let mut task = TaskInput::Prompt(&input);
     if matches!(local, "verify" | "/test" | "/fix-tests") {
-        let _lock = WorkspaceLock::acquire(&home, &root, Access::Exclusive)?;
+        let _lock = task_lock(&home, &root, Access::Exclusive, &token).await?;
         let mut r =
             fixo_verification::verify(&root, &settings.checks, policy, &token, &emit, || {
                 fixo_workspace::tree_id(&root).ok()
@@ -1368,4 +1398,25 @@ fn main() -> ExitCode {
             display_text(&e.to_string()),
         ))),
     }
+}
+
+#[tokio::test]
+async fn task_locks_retry_transient_contention_and_stop_on_cancellation() -> Result<()> {
+    use tokio::time::{Duration, sleep};
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let token = CancellationToken::new();
+    let writer = WorkspaceLock::acquire(root, root, Access::Exclusive)?;
+    let (reader, ()) = tokio::join!(task_lock(root, root, Access::Shared, &token), async {
+        sleep(Duration::from_millis(15)).await;
+        drop(writer);
+    });
+    let _reader = reader?;
+    let (blocked, ()) = tokio::join!(task_lock(root, root, Access::Exclusive, &token), async {
+        sleep(Duration::from_millis(5)).await;
+        token.cancel()
+    });
+    assert!(blocked.is_err_and(|e| e.to_string().contains("cancelled")));
+    assert!(task_lock(root, root, Access::Shared, &token).await.is_err());
+    Ok(())
 }

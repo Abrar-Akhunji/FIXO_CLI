@@ -2,16 +2,19 @@
 //! persistent copy of repository source is required for search.
 use super::*;
 use std::collections::BTreeMap;
+mod dependencies;
 #[derive(Clone)]
 struct File {
     hash: String,
     definitions: Vec<String>,
     exports: Vec<String>,
     imports: Vec<String>,
+    modules: Vec<String>,
 }
 #[derive(Default)]
 pub struct Index {
     files: BTreeMap<PathBuf, File>,
+    graph: dependencies::Graph,
 }
 impl Index {
     pub fn refresh(&mut self, root: &Path) -> Result<(usize, usize)> {
@@ -61,16 +64,18 @@ impl Index {
                     definitions: outline.definitions,
                     exports: outline.exports,
                     imports: outline.imports,
+                    modules: outline.modules,
                 }
             };
             next.insert(path.to_owned(), file);
         }
+        if parsed > 0 || self.files.len() != next.len() {
+            self.graph = dependencies::Graph::build(&next);
+        }
         self.files = next;
         Ok((self.files.len(), parsed))
     }
-    /// Rank files by query terms in paths and identifiers and by the number
-    /// of other files importing their module. Break ties by path so the same
-    /// tree and prompt produce a stable map on every refresh.
+    /// Match paths and exports first, then use graph importance and lexical order.
     pub fn ranked(&self, query: &str, max_depth: usize, per_dir: usize, bytes: usize) -> String {
         use std::collections::BTreeSet;
         fn words(text: &str) -> impl Iterator<Item = String> + '_ {
@@ -79,27 +84,11 @@ impl Index {
                 .map(str::to_lowercase)
         }
         let terms = words(query).take(48).collect::<BTreeSet<_>>();
-        let mut imports = BTreeMap::<String, usize>::new();
-        for file in self.files.values() {
-            for word in file
-                .imports
-                .iter()
-                .flat_map(|s| words(s))
-                .collect::<BTreeSet<_>>()
-            {
-                *imports.entry(word).or_default() += 1;
-            }
-        }
         let mut ranked = Vec::new();
-        for (path, file) in &self.files {
+        for (id, (path, file)) in self.files.iter().enumerate() {
             if path.components().count() > max_depth.saturating_add(1) {
                 continue;
             }
-            let stem = path
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_lowercase();
             let name = path.to_string_lossy();
             let score = words(&name).filter(|w| terms.contains(w)).count() * 20
                 + file
@@ -109,14 +98,17 @@ impl Index {
                     .count()
                     .min(10)
                     * 8
-                + imports.get(&stem).copied().unwrap_or_default().min(12)
                 + usize::from(!file.exports.is_empty());
-            ranked.push((std::cmp::Reverse(score), path, file));
+            ranked.push((score, self.graph.rank[id], path, file));
         }
-        ranked.sort_by_key(|&(score, path, _)| (score, path));
+        ranked.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then_with(|| a.2.cmp(b.2))
+        });
         let mut counts = BTreeMap::new();
         let mut result = String::new();
-        for (_, path, file) in ranked {
+        for (_, _, path, file) in ranked {
             let count = counts.entry(path.parent()).or_insert(0usize);
             if *count >= per_dir {
                 continue;
@@ -150,14 +142,14 @@ impl Index {
         let q = query.trim().to_lowercase();
         ensure!(!q.is_empty(), "provide a path or symbol");
         let mut matches = Vec::new();
-        for (path, file) in &self.files {
+        for (id, (path, file)) in self.files.iter().enumerate() {
             let p = path.display().to_string();
             let lower = p.to_lowercase();
             let symbol = file
                 .definitions
                 .iter()
                 .find(|s| s.to_lowercase().contains(&q));
-            let score = if lower == q {
+            let score = if path == Path::new(query.trim()) || lower == q {
                 0
             } else if symbol.is_some() {
                 1
@@ -168,19 +160,34 @@ impl Index {
             } else {
                 continue;
             };
-            matches.push((score, p, symbol, file));
+            matches.push((score, p, symbol, file, id));
         }
         matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         if matches.is_empty() {
             return Ok("No indexed match".into());
         }
         let mut result = vec![];
-        for (_, p, symbol, file) in matches.into_iter().take(if explain { 1 } else { 50 }) {
+        for (_, p, symbol, file, id) in matches.into_iter().take(if explain { 1 } else { 50 }) {
             if explain {
+                let paths = self.files.keys().collect::<Vec<_>>();
+                let list = |edges: &[usize]| {
+                    let mut rows = edges
+                        .iter()
+                        .take(50)
+                        .map(|&i| paths[i].display().to_string())
+                        .collect::<Vec<_>>();
+                    if edges.len() > rows.len() {
+                        rows.push(format!("… {} more", edges.len() - rows.len()));
+                    }
+                    rows.join("\n")
+                };
                 result.push(format!(
-                    "{p}\nDefinitions\n{}\nImports\n{}",
+                    "{p}\nDefinitions\n{}\nImports\n{}\nResolved imports\n{}\nDirect Dependents\n{}\nPageRank {:.8}",
                     file.definitions.join("\n"),
-                    file.imports.join("\n")
+                    file.imports.join("\n"),
+                    list(&self.graph.imports[id]),
+                    list(&self.graph.dependents[id]),
+                    self.graph.rank[id]
                 ))
             } else {
                 result.push(format!(

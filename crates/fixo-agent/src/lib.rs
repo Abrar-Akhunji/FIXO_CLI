@@ -988,11 +988,12 @@ pub async fn run(
                             plan.is_none() || summary.is_none() || plan == summary,
                             "conflicting plan fields"
                         );
-                        let plan = display_text(
-                            plan.or(summary)
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or(&reply.text),
-                        );
+                        let plan = if let Some(nodes)=call.args.get("subtasks"){
+                            ensure!(plan.is_none() && summary.is_none(),"submit a checklist or subtasks separately");
+                            pool::Plan::checklist(nodes,&tools.ws,&tools.rules)?
+                        }else{
+                            display_text(plan.or(summary).filter(|s| !s.trim().is_empty()).unwrap_or(&reply.text))
+                        };
                         ensure!(
                             single && !tools.inspected.is_empty() && valid_plan(&plan),
                             "inspect sources and submit a phased checklist separately"
