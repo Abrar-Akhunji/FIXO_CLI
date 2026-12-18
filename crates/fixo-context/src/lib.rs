@@ -79,30 +79,98 @@ fn declaration_offsets_use_utf16() -> Result<()> {
     assert_eq!(items, [("hello".into(), 0, 10), ("next".into(), 1, 3)]);
     Ok(())
 }
-pub fn outline(path: &Path, source: &str, imports: bool) -> Result<Vec<String>> {
-    let mut result = vec![];
-    let Some(lang) = grammar(
-        path.extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default(),
-    ) else {
-        let re = regex::Regex::new(if imports {
-            r"^\s*(import|use|include|require|from)\b"
-        } else {
-            r"^\s*(pub |export )?(class|fn|function|def|struct|enum|interface|type|func)\b"
-        })?;
-        for (i, line) in source
-            .lines()
-            .enumerate()
-            .filter(|(_, l)| re.is_match(l))
-            .take(250)
-        {
-            result.push(format!(
-                "{} {}",
-                i + 1,
-                line.chars().take(160).collect::<String>()
-            ))
+#[derive(Default)]
+pub struct Outline {
+    pub imports: Vec<String>,
+    pub definitions: Vec<String>,
+    pub exports: Vec<String>,
+}
+
+fn exported(ext: &str, n: tree_sitter::Node<'_>, name: &str, source: &str) -> bool {
+    let Some(parent) = n.parent() else {
+        return false;
+    };
+    match ext {
+        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => {
+            let statement = if n.kind() == "variable_declarator" {
+                parent.parent()
+            } else {
+                Some(parent)
+            };
+            statement.is_some_and(|p| {
+                p.kind() == "export_statement" && p.parent().is_some_and(|r| r.kind() == "program")
+            })
         }
+        "go" => {
+            let top = if n.kind() == "type_spec" {
+                parent.parent()
+            } else {
+                Some(parent)
+            };
+            top.is_some_and(|p| p.kind() == "source_file") && name.starts_with(char::is_uppercase)
+        }
+        "py" => {
+            !name.starts_with('_')
+                && (parent.kind() == "module"
+                    || parent.kind() == "decorated_definition"
+                        && parent.parent().is_some_and(|r| r.kind() == "module"))
+        }
+        "rs" => {
+            parent.kind() == "source_file"
+                && n.named_child(0).is_some_and(|v| {
+                    v.kind() == "visibility_modifier" && v.utf8_text(source.as_bytes()) == Ok("pub")
+                })
+        }
+        _ => true,
+    }
+}
+
+pub fn outline(path: &Path, source: &str, imports: bool) -> Result<Vec<String>> {
+    let data = index_source(path, source)?;
+    Ok(if imports {
+        data.imports
+    } else {
+        data.definitions
+    })
+}
+
+/// Produce the repository map and local lookup index in one parse.
+pub fn index_source(path: &Path, source: &str) -> Result<Outline> {
+    let mut result = Outline::default();
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let Some(lang) = grammar(ext) else {
+        static IMPORT: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
+            std::sync::LazyLock::new(|| {
+                regex::Regex::new(r"^\s*(import|use|include|require|from)\b")
+            });
+        static ITEM: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
+            std::sync::LazyLock::new(|| {
+                regex::Regex::new(
+                    r"^\s*(pub |export )?(class|fn|function|def|struct|enum|interface|type|func)\b",
+                )
+            });
+        for (re, target) in [
+            (&IMPORT, &mut result.imports),
+            (&ITEM, &mut result.definitions),
+        ] {
+            let re = re.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+            for (i, line) in source
+                .lines()
+                .enumerate()
+                .filter(|(_, line)| re.is_match(line))
+                .take(250)
+            {
+                target.push(format!(
+                    "{} {}",
+                    i + 1,
+                    line.chars().take(160).collect::<String>()
+                ));
+            }
+        }
+        result.exports = result.definitions.clone();
         return Ok(result);
     };
     let mut parser = Parser::new();
@@ -122,9 +190,12 @@ pub fn outline(path: &Path, source: &str, imports: bool) -> Result<Vec<String>> 
         let is_item = kind.ends_with("_definition")
             || kind.ends_with("_declaration")
             || kind.ends_with("_item")
-            || kind == "variable_declarator";
-        if imports && is_import
-            || !imports && is_item && !is_import && n.child_by_field_name("name").is_some()
+            || matches!(kind, "variable_declarator" | "type_spec");
+        if is_import && result.imports.len() < 250
+            || !is_import
+                && is_item
+                && n.child_by_field_name("name").is_some()
+                && (result.definitions.len() < 250 || result.exports.len() < 250)
         {
             let selected = n.child_by_field_name("name").unwrap_or(n);
             let text = selected
@@ -132,9 +203,16 @@ pub fn outline(path: &Path, source: &str, imports: bool) -> Result<Vec<String>> 
                 .chars()
                 .take(200)
                 .collect::<String>();
-            result.push(format!("{} {kind} {text}", n.start_position().row + 1));
-            if result.len() == 250 {
-                break;
+            let row = format!("{} {kind} {text}", n.start_position().row + 1);
+            if is_import {
+                result.imports.push(row);
+            } else {
+                if result.exports.len() < 250 && exported(ext, n, &text, source) {
+                    result.exports.push(row.clone());
+                }
+                if result.definitions.len() < 250 {
+                    result.definitions.push(row);
+                }
             }
         }
         for idx in (0..n.named_child_count()).rev() {

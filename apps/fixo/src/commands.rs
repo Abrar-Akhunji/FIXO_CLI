@@ -1,7 +1,7 @@
 //! Local commands never send their arguments or session data to a provider.
 use super::*;
 use fixo_core::Message;
-pub const HELP: &str = "Sessions   /new  /session [list|load ID|new|rename ID NAME|delete ID confirm]  /sessions  /resume [ID or label]  /continue  /rename NAME  /snapshot [NAME]  /rewind TURN  /log  /stats  /runs [LIMIT]  /jobs [ID]  /show-run [ID]  /usage  /compact  /context  /context-window\nWorkspace  /diff [ID]  /undo [ID]  /view PATH|PASTE_ID  /index  /map [QUERY]  /find QUERY  /explain QUERY  /select PATH  /unselect  /memory  /remember NOTE  /forget confirm  /todo help  /skills [use ID|show ID|clear]  /mcp [list|add NAME COMMAND|remove NAME|test NAME]  /trust [yes|revoke]  /test  /review  /fix-tests  /fix-ci\nAgent      /model NAME  /model-routing [TIER MODEL]  /providers [use ID MODEL]  /image PATH  /loop 30s PROMPT  /mode PLAN|BUILD|EXPLORE|SCOUT  /plan TASK  /view-plan  /run-plan REVISION\nTerminal   /history clear  /theme  /variant  /pastes  /edit ID  /telemetry [on|off|report|recent|clear confirm]  /clear  /doctor  /help  /exit";
+pub const HELP: &str = "Sessions   /new  /session [list|load ID|new|rename ID NAME|delete ID confirm]  /sessions  /resume [ID or label]  /continue  /rename NAME  /snapshot [NAME]  /rewind TURN  /log  /stats  /runs [LIMIT]  /jobs [ID]  /show-run [ID [output N]]  /usage  /compact  /context  /context-window\nWorkspace  /diff [ID]  /undo [ID]  /view PATH|PASTE_ID  /index  /map [QUERY]  /find QUERY  /explain QUERY  /select PATH  /unselect  /memory  /remember NOTE  /forget confirm  /todo help  /skills [use ID|show ID|clear]  /mcp [list|add NAME COMMAND|remove NAME|test NAME]  /trust [yes|revoke]  /test  /review  /fix-tests  /fix-ci\nAgent      /model NAME  /model-routing [TIER MODEL]  /providers [use ID MODEL]  /image PATH  /loop 30s PROMPT  /mode PLAN|BUILD|EXPLORE|SCOUT  /plan TASK  /view-plan  /run-plan REVISION\nTerminal   /history clear  /theme  /variant  /pastes  /edit ID  /telemetry [on|off|report|recent|clear confirm]  /clear  /doctor  /help  /exit";
 impl Client<'_> {
     pub(super) fn complete_paths(&self, prefix: &str) -> Vec<String> {
         let directory = prefix.rsplit_once('/').map_or(".", |(folder, _)| folder);
@@ -437,6 +437,11 @@ impl Client<'_> {
             } else {
                 lines.join("\n")
             });
+        }
+        if cmd == "/show-run"
+            && let [run, "output", n] = arg.split_whitespace().collect::<Vec<_>>().as_slice()
+        {
+            return db.tool_output(root, run, n.parse().context("use /show-run ID output N")?);
         }
         let target = if matches!(
             cmd,

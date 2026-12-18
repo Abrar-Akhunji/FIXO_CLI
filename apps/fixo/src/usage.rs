@@ -220,6 +220,14 @@ impl Client<'_> {
             "no prior estimate".into()
         };
         lines.push(format!("System & instructions · {overhead}"));
+        if let Some(last) = last
+            && (last.deferred_reads > 0 || last.outputs_shortened > 0)
+        {
+            lines.push(format!(
+                "Last task · {} deferred reads · {} shortened results",
+                last.deferred_reads, last.outputs_shortened
+            ));
+        }
         lines
             .push("System text, tool schemas and generated output are outside this budget.".into());
         lines.join("\n")

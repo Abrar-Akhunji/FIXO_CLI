@@ -151,7 +151,7 @@ impl Jobs {
             let list = json!({"type":"string","enum":self.grants});
             defs.push(definition(
                 "run_command",
-                "Run one explicitly approved command at the workspace root. After 60 seconds, use the returned jobId to poll the same process. Do not use shell commands to write project files. Use write_file, str_replace or apply_patch instead.",
+                "Run one explicitly approved command at the workspace root. After 60 seconds, use the returned jobId to poll the same process. Do not write through the shell (cat > file, sed -i, python3 -c). Use write_file, str_replace or apply_patch for tracked changes.",
                 json!({"command":list,"cwd":{"type":"string"},"background":{"type":"boolean"}}),
                 &["command"],
             ));
@@ -394,7 +394,7 @@ impl Jobs {
             } else if let Some(handle) = job.worker.take() {
                 job.result = Some(handle.await?);
             }
-            if let Some(result) = &job.result {
+            if let Some(result) = &mut job.result {
                 ensure!(
                     result.passed(),
                     "command failed {:?}: {} {}",
@@ -402,6 +402,9 @@ impl Jobs {
                     result.error.as_deref().unwrap_or_default(),
                     result.output
                 );
+                // Redact before JSON escapes line breaks and delimiters.
+                result.output = display_text(&result.output);
+                result.command = display_text(&result.command);
                 return Ok(serde_json::to_string(result)?);
             }
         }
@@ -477,6 +480,42 @@ impl Jobs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn host_guidance_and_tool_descriptions_direct_edits_through_the_ledger() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut tools = Tools::new(temp.path(), AgentMode::Build, vec!["a".into()])?.definitions();
+        Jobs::new(&["echo hello".into()]).extend(&mut tools);
+        let system = instructions(AgentMode::Build, false, &[]);
+        for name in [
+            "write_file",
+            "str_replace",
+            "apply_patch",
+            "insert_after",
+            "replace_range",
+            "rename_file",
+            "delete_file",
+            "cat > file",
+            "tee",
+            "sed -i",
+            "perl -i",
+            "mv",
+            "cp",
+            "python3 -c",
+            "node -e",
+            "heredocs",
+        ] {
+            assert!(system.contains(name), "{name}");
+        }
+        for tool in ["run_command", "run_command_async", "write_file"] {
+            let description = tools
+                .iter()
+                .find(|t| t["function"]["name"] == tool)
+                .and_then(|t| t["function"]["description"].as_str())
+                .context("description")?;
+            assert!(description.contains("shell"), "{description}");
+        }
+        Ok(())
+    }
     #[tokio::test]
     async fn native_tool_definitions_accept_every_v1_argument() -> Result<()> {
         let t = tempfile::tempdir()?;

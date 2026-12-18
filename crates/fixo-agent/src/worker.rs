@@ -135,6 +135,7 @@ impl Worker {
         let defs = tools.definitions();
         let mut remaining = self.allowance;
         let mut seen = HashSet::new();
+        let mut turns = budget::Turns::default();
         loop {
             let projected =
                 budget::for_request(&messages, &self.model, self.context_tokens, 0, 256_000)?;
@@ -154,6 +155,9 @@ impl Worker {
                 reply.calls.iter().all(|c| seen.insert(c.id.clone())),
                 "repeated worker action"
             );
+            turns.start(&reply.calls)?;
+            let mut results = Vec::new();
+            let mut changed = false;
             messages.push(Message::Assistant {
                 reply: reply.clone(),
             });
@@ -167,13 +171,27 @@ impl Worker {
             );
             for call in reply.calls {
                 ensure!(!cancel.is_cancelled(), "cancelled worker action");
+                let before = tools
+                    .ws
+                    .changes
+                    .iter()
+                    .map(|(p, c)| (p.clone(), c.after_hash.clone()))
+                    .collect::<Vec<_>>();
                 let mut text = display_text(
                     &execute_checked(tools, &call, &[], self.policy, PreSave::Off, cancel).await?,
                 );
+                results.push(fixo_workspace::digest(text.as_bytes()));
+                changed |= !tools
+                    .ws
+                    .changes
+                    .iter()
+                    .map(|(p, c)| (p.clone(), c.after_hash.clone()))
+                    .eq(before);
                 text.truncate(text.floor_char_boundary(32_000));
                 budget::account_output(tools, &text);
                 messages.push(Message::Tool { id: call.id, text });
             }
+            turns.finish(results, changed);
         }
     }
 }

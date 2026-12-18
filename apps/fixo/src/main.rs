@@ -418,6 +418,11 @@ impl Client<'_> {
                         .get(id)
                         .map(|skill| skill.body.as_str())
                         .with_context(|| format!("skill {id} is unavailable"))?;
+                    let mut body = display_text(body);
+                    if let Some((at, _)) = body.char_indices().nth(8000) {
+                        body.truncate(at);
+                        body.push_str("\n[Skill truncated to 8000 characters]");
+                    }
                     ensure!(
                         context.len() + body.len() <= 256_000,
                         "skill context exceeds 256 KB"

@@ -12,6 +12,7 @@ struct Detail {
     interrupted: bool,
     failed_checks: u64,
     compacted: bool,
+    deferred_reads: u64,
     failures: BTreeMap<String, u64>,
 }
 
@@ -35,6 +36,7 @@ impl Detail {
         };
         if let Some(stats) = &result.stats {
             detail.compacted = stats.history_shortened;
+            detail.deferred_reads = stats.deferred_reads;
             for (name, n) in &stats.tool_failures {
                 let key = match name.as_str() {
                     "read_file"
@@ -146,6 +148,7 @@ impl Store {
     pub fn diagnostics(&self) -> Result<Vec<String>> {
         let mut result = vec![];
         let mut counts = BTreeMap::<String, u64>::new();
+        let mut deferred_reads = 0u64;
         let (mut retries, mut cooldowns, mut interruptions, mut compactions, mut failed) =
             (0u64, 0, 0, 0, 0u64);
         for event in self.recent_metrics(1000)? {
@@ -154,6 +157,7 @@ impl Store {
             cooldowns += usize::from(detail.cooldown);
             interruptions += usize::from(detail.interrupted);
             compactions += usize::from(detail.compacted);
+            deferred_reads = deferred_reads.saturating_add(detail.deferred_reads);
             failed = failed.saturating_add(detail.failed_checks);
             for (name, n) in detail.failures {
                 let count = counts.entry(name).or_default();
@@ -179,6 +183,9 @@ impl Store {
             result.push(format!(
                 "{compactions} runs with shortened history. Inspect /context."
             ));
+        }
+        if deferred_reads > 0 {
+            result.push(format!("{deferred_reads} reads deferred for context limits. Try smaller line ranges or /compact."));
         }
         if failed > 0 {
             result.push(format!(

@@ -268,6 +268,10 @@ pub struct RunStats {
     pub tool_failures: std::collections::BTreeMap<String, u64>,
     #[serde(default)]
     pub history_shortened: bool,
+    #[serde(default)]
+    pub outputs_shortened: u64,
+    #[serde(default)]
+    pub deferred_reads: u64,
     pub routes: std::collections::BTreeMap<String, Usage>,
     pub duration_ms: u64,
     pub system_estimate: usize,

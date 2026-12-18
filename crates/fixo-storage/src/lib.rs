@@ -2,6 +2,7 @@
 pub mod credentials;
 mod memory;
 mod metrics;
+mod outputs;
 use anyhow::{Context, Result, ensure};
 use fixo_core::{Message, Reply, RunResult};
 use rusqlite::{Connection, params};
@@ -57,6 +58,9 @@ impl Store {
  CREATE TABLE IF NOT EXISTS notes(workspace TEXT,body TEXT NOT NULL,PRIMARY KEY(workspace,body));
  CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, workspace TEXT NOT NULL, parent TEXT, model TEXT, history TEXT NOT NULL, original TEXT, outcome TEXT, updated INTEGER DEFAULT (unixepoch()));
  CREATE INDEX IF NOT EXISTS session_workspace ON sessions(workspace,updated);
+ CREATE TABLE IF NOT EXISTS tool_outputs(session TEXT NOT NULL,ordinal INTEGER NOT NULL,created INTEGER NOT NULL DEFAULT (unixepoch()),body TEXT NOT NULL,PRIMARY KEY(session,ordinal));
+ CREATE TRIGGER IF NOT EXISTS remove_tool_outputs AFTER DELETE ON sessions BEGIN DELETE FROM tool_outputs WHERE session=OLD.id; END;
+ DELETE FROM tool_outputs WHERE created<=unixepoch()-604800;
  CREATE TABLE IF NOT EXISTS plans(workspace TEXT PRIMARY KEY, revision INTEGER NOT NULL, content TEXT NOT NULL, files TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS changes(id TEXT PRIMARY KEY,workspace TEXT NOT NULL,body TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS todos(workspace TEXT PRIMARY KEY,body TEXT NOT NULL);

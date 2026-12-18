@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 struct File {
     hash: String,
     definitions: Vec<String>,
+    exports: Vec<String>,
     imports: Vec<String>,
 }
 #[derive(Default)]
@@ -54,10 +55,12 @@ impl Index {
                 old.clone()
             } else {
                 parsed += 1;
+                let outline = fixo_context::index_source(path, &source)?;
                 File {
                     hash,
-                    definitions: fixo_context::outline(path, &source, false)?,
-                    imports: fixo_context::outline(path, &source, true)?,
+                    definitions: outline.definitions,
+                    exports: outline.exports,
+                    imports: outline.imports,
                 }
             };
             next.insert(path.to_owned(), file);
@@ -100,14 +103,14 @@ impl Index {
             let name = path.to_string_lossy();
             let score = words(&name).filter(|w| terms.contains(w)).count() * 20
                 + file
-                    .definitions
+                    .exports
                     .iter()
                     .filter(|d| words(d).any(|w| terms.contains(&w)))
                     .count()
                     .min(10)
                     * 8
                 + imports.get(&stem).copied().unwrap_or_default().min(12)
-                + usize::from(!file.definitions.is_empty());
+                + usize::from(!file.exports.is_empty());
             ranked.push((std::cmp::Reverse(score), path, file));
         }
         ranked.sort_by_key(|&(score, path, _)| (score, path));
@@ -122,7 +125,7 @@ impl Index {
             if row.len() + result.len() + 1 > bytes {
                 continue;
             }
-            let mut symbols = file.definitions.iter().collect::<Vec<_>>();
+            let mut symbols = file.exports.iter().collect::<Vec<_>>();
             symbols.sort_by_key(|s| !words(s).any(|w| terms.contains(&w)));
             for symbol in symbols.iter().take(6) {
                 let symbol = symbol.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -228,6 +231,57 @@ mod tests {
         fs::remove_file(root.join("a.rs"))?;
         index.refresh_allowed(root, &rules)?;
         assert!(!index.ranked("", 1, 5, 4096).contains("alpha"));
+        Ok(())
+    }
+    #[test]
+    fn maps_show_public_declarations_while_lookup_retains_private_definitions() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        for (path, content) in [
+            (
+                "lib.ts",
+                "export class Cache {}\nexport interface Options {}\nexport type Identifier = string;\nexport enum Status {Ok}\nexport const VERSION='1';\nexport async function load() {const hiddenLocal=1;}\nclass HiddenClass {}\nconst hiddenVariable=1;",
+            ),
+            (
+                "lib.py",
+                "class PythonApi:\n    def hidden_method(self): pass\n@decorator\ndef public_fn(): pass\ndef _hidden_fn(): pass\nclass _Hidden: pass\n",
+            ),
+            (
+                "lib.go",
+                "package lib\nfunc ExportedFn() {}\nfunc hiddenFn() {}\ntype ExportedStruct struct{}\ntype ExportedIface interface{}\ntype hiddenType struct{}\n",
+            ),
+            (
+                "lib.rs",
+                "pub fn build() {}\nfn hidden() {}\npub struct Config;\npub enum Mode { A }\npub trait Strategy {}\npub const RELEASE:u8=1;\npub(crate) struct Hidden;",
+            ),
+        ] {
+            fs::write(root.join(path), content)?;
+        }
+        let mut index = Index::default();
+        index.refresh(root)?;
+        let map = index.ranked("hidden", 2, 10, 8192);
+        for name in [
+            "Cache",
+            "Options",
+            "Identifier",
+            "Status",
+            "VERSION",
+            "load",
+            "PythonApi",
+            "public_fn",
+            "ExportedFn",
+            "ExportedStruct",
+            "ExportedIface",
+            "build",
+            "Config",
+            "Mode",
+            "Strategy",
+            "RELEASE",
+        ] {
+            assert!(map.contains(name), "missing {name} in {map}");
+        }
+        assert!(!map.to_lowercase().contains("hidden"), "{map}");
+        assert!(index.lookup("HiddenClass", false)?.contains("lib.ts"));
         Ok(())
     }
     #[test]

@@ -56,7 +56,7 @@ static TOOLS: &[Entry] = &[
     ),
     entry!(
         "write_file",
-        "Use for new files or full rewrites. For existing files prefer str_replace for one region or apply_patch for multiple regions. Read before editing.",
+        "Use for new files or full rewrites. For existing files prefer str_replace for one region or apply_patch for multiple regions. Read before editing. Keep changes in the workspace ledger. Avoid shell writes such as cat > file and heredocs.",
         true,
         "path",
         "content"
@@ -132,6 +132,7 @@ pub struct Tools {
     pub conversation: Option<(String, usize, usize)>,
     pub rules: Rules,
     pub inspected: BTreeSet<PathBuf>,
+    pub deferred_reads: u64,
     maps: std::collections::BTreeMap<PathBuf, String>,
     mode: AgentMode,
     edits: Vec<PathBuf>,
@@ -152,6 +153,7 @@ impl Tools {
             rules: Rules::default(),
             ws,
             inspected: BTreeSet::new(),
+            deferred_reads: 0,
             maps: Default::default(),
             mode,
             edits,
@@ -315,12 +317,17 @@ impl Tools {
                 if excerpt.len() > MAX_EXCERPT_BYTES {
                     return Ok("[Context-Budget Guard] Read a smaller range using startLine and endLine to avoid truncated content.".into());
                 }
-                if let Some((model, current, limit)) = &self.conversation {
+                if let Some((model, current, limit)) = &self.conversation
+                    && !excerpt.is_empty()
+                    && !model.is_empty()
+                    && self.limits.predictive_budget_pct < 1.0
+                {
                     let cap = (*limit as f64 * self.limits.predictive_budget_pct) as usize;
                     if excerpt.len().saturating_add(*current) > cap
                         && fixo_context::tokens::count(model, excerpt).saturating_add(*current)
                             > cap
                     {
+                        self.deferred_reads += 1;
                         return Ok("[Context-Budget Guard] This file exceeds the remaining context. Use extract_symbols, extract_imports or search_code.".into());
                     }
                 }
@@ -451,6 +458,35 @@ mod tests {
                 && !symbols.contains("node:path")
         );
         assert_eq!(tools.execute(&call("read_file", args))?, source);
+        Ok(())
+    }
+    #[test]
+    fn predictive_gate_skips_empty_reads_and_can_be_disabled_independently() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut tools = Tools::new(temp.path(), AgentMode::Build, vec!["file".into()])?;
+        fs::write(temp.path().join("file"), "hello")?;
+        fs::write(temp.path().join("empty"), "")?;
+        let read = |p: &str| call("read_file", json!({"path":p}));
+        tools.conversation = Some(("test".into(), 1000, 1000));
+        assert_eq!(tools.execute(&read("empty"))?, "");
+        assert!(tools.execute(&read("missing")).is_err());
+        assert!(
+            tools
+                .execute(&read("file"))?
+                .contains("Context-Budget Guard")
+        );
+        assert!(!tools.inspected.contains(Path::new("file")));
+        assert!(
+            tools
+                .execute(&call("write_file", json!({"path":"file","content":"new"})))
+                .is_err()
+        );
+        tools.limits.predictive_budget_pct = 1.0;
+        assert_eq!(tools.execute(&read("file"))?, "hello");
+        tools.limits.predictive_budget_pct = 0.85;
+        tools.conversation = Some((String::new(), 1000, 1000));
+        assert_eq!(tools.execute(&read("file"))?, "hello");
+        assert_eq!(tools.deferred_reads, 1);
         Ok(())
     }
     #[test]

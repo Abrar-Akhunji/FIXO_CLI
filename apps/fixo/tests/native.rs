@@ -3484,6 +3484,9 @@ fn worker_and_parent_read_batches_share_the_configured_token_ceiling() -> Result
             &["--context-tokens", "1024", "--workers", "1", "look"],
             0,
         )?;
+        if !worker {
+            assert_eq!(run["result"]["stats"]["deferred_reads"], 1);
+        }
         assert_eq!(
             run["result"]["usage"]["requests"],
             if worker { 4 } else { 2 }
@@ -4002,5 +4005,184 @@ fn excerpts_and_search_never_forward_the_middle_of_a_private_key() -> Result<()>
         &["look"],
         1,
     )?;
+    Ok(())
+}
+
+#[test]
+fn no_action_or_todo_alone_cannot_complete_a_requested_code_change() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    for task in [
+        "Review the code and fix the defect",
+        "Can you make a new file?",
+        "Add a todo and implement the feature",
+    ] {
+        let v = agent(
+            root,
+            vec![
+                reply("todo_write", json!({"op":"add","content":"work remains"})),
+                message("done"),
+            ],
+            &[task],
+            1,
+        )?;
+        assert_eq!(v["result"]["reason"], "no action taken");
+    }
+    let mut analysis = message("explanation");
+    analysis["_tools"] = json!([
+        "read_file",
+        "list_dir",
+        "glob_files",
+        "search_code",
+        "extract_imports",
+        "extract_symbols",
+        "todo_read",
+        "ask_user_question"
+    ]);
+    agent(
+        root,
+        vec![analysis],
+        &[
+            "--allow-command",
+            "echo test",
+            "--workers",
+            "2",
+            "--allow-edit",
+            "a",
+            "explain how to change the code",
+        ],
+        0,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn selected_skill_prompt_is_bounded_without_mutating_the_source() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let dir = root.join(".state/skills/example");
+    fs::create_dir_all(&dir)?;
+    let file = dir.join("SKILL.md");
+    let source = format!("named example {}outside-cap", "字".repeat(8000));
+    fs::write(&file, &source)?;
+    let mut result = message("done");
+    result["_guidance"] = json!({"include":["User-selected skill example","named example","truncated to 8000 characters","str_replace"],"exclude":["outside-cap"]});
+    agent(root, vec![result], &["--skill", "example", "hello"], 0)?;
+    assert_eq!(fs::read_to_string(file)?, source);
+    Ok(())
+}
+#[test]
+fn failed_searches_and_jobs_cannot_be_cleared_by_unrelated_results() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::write(root.join("file"), "needle")?;
+    for (one, two) in [
+        (
+            reply("search_code", json!({"query":"("})),
+            numbered(2, "search_code", json!({"query":"needle"})),
+        ),
+        (
+            reply("glob_files", json!({"pattern":"!"})),
+            numbered(2, "glob_files", json!({"pattern":"*"})),
+        ),
+    ] {
+        let r = agent(root, vec![one, two, message("ok")], &["inspect"], 1)?;
+        assert_eq!(r["result"]["reason"], "tool failed");
+    }
+    let r = agent(
+        root,
+        vec![
+            reply("run_command_async", json!({"cmd":"echo","args":["other"]})),
+            numbered(
+                2,
+                "run_command_async",
+                json!({"cmd":"echo","args":["granted"]}),
+            ),
+            numbered(
+                3,
+                "get_command_output",
+                json!({"task_ids":["$PREVIOUS_JOB"],"timeout_ms":5000}),
+            ),
+            message("ok"),
+        ],
+        &["--allow-command", "echo granted", "test"],
+        1,
+    )?;
+    assert_eq!(r["result"]["reason"], "tool failed");
+    Ok(())
+}
+
+#[test]
+fn reading_successive_ranges_is_progress_but_unchanged_reads_are_shortened() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    fs::write(root.join("long"), "same\n".repeat(8))?;
+    let mut responses = (1..=8)
+        .map(|i| {
+            numbered(
+                i,
+                "read_file",
+                json!({"path":"long","startLine":i,"endLine":i}),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut done = message("done");
+    done["_exclude_text"] = json!("Repeated access");
+    responses.push(done);
+    agent(root, responses, &["--max-turns", "12", "inspect source"], 0)?;
+    let mut requests = (1..=4)
+        .map(|i| {
+            numbered(
+                i,
+                "read_file",
+                json!({"path":if i%2==0 {"./long"}else{"long"}}),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut done = message("done");
+    done["_required_text"] = json!("Identical file read omitted");
+    requests.push(done);
+    agent(root, requests, &["--max-turns", "12", "inspect source"], 0)?;
+    Ok(())
+}
+
+#[test]
+fn large_tool_results_keep_a_local_redacted_copy_and_both_ends_on_the_wire() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let cmd = if cfg!(windows) {
+        "type result.txt"
+    } else {
+        "cat result.txt"
+    };
+    fs::write(
+        root.join("result.txt"),
+        format!(
+            "start-output\n{}center-output\nTOKEN=hidden-credential\n{}last-output\n",
+            "字".repeat(10800),
+            "字".repeat(10800)
+        ),
+    )?;
+    let mut finish = message("ok");
+    finish["_required_text"] = json!("Full redacted result available locally");
+    finish["_exclude_text"] = json!("center-output");
+    let r = agent(
+        root,
+        vec![reply("run_command", json!({"command":cmd})), finish],
+        &["--allow-command", cmd, "inspect"],
+        0,
+    )?;
+    assert_eq!(r["result"]["stats"]["outputs_shortened"], 1);
+    let id = r["result"]["session_id"].as_str().context("run id")?;
+    let log = run(cli(root).args(["/log", id]), 0)?;
+    let preview = log["data"].as_str().context("log")?;
+    assert!(
+        preview.contains("start-output")
+            && preview.contains("last-output")
+            && !preview.contains("center-output")
+    );
+    let retained = run(cli(root).args(["/show-run", id, "output", "1"]), 0)?;
+    let body = retained["data"].as_str().context("output")?;
+    assert!(body.contains("center-output") && !body.contains("hidden-credential"));
     Ok(())
 }

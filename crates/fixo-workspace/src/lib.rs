@@ -29,6 +29,9 @@ pub fn allowed(path: &Path) -> bool {
                             | "target"
                             | "id_rsa"
                             | "id_ed25519"
+                            | "id_ecdsa"
+                            | "id_dsa"
+                            | "authorized_keys"
                             | "credentials"
                             | "credentials.json"
                             | "providers.json"
@@ -935,6 +938,12 @@ mod tests {
             ".git/config",
             "C:\\Users\\name",
             "key.pem",
+            ".env.local",
+            ".ssh/id_rsa",
+            "secrets/credentials",
+            "authorized_keys",
+            "private.key",
+            "providers.json",
             "foo/../../file",
         ] {
             assert!(!allowed(Path::new(p)), "{p}")

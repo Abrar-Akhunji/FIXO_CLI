@@ -45,8 +45,57 @@ pub(super) fn allowance(
         policy.soft_limit.min(policy.hard_limit) as usize
     }
 }
+/// Compare full requests and results without storing a second copy of tool text.
+/// A changing response, a file edit or polling a live job breaks the streak.
 #[derive(Default)]
-pub(super) struct Visits(VecDeque<PathBuf>);
+pub(super) struct Turns {
+    request: String,
+    outputs: Vec<String>,
+    repeats: usize,
+}
+impl Turns {
+    pub fn start(&mut self, calls: &[ToolCall]) -> Result<()> {
+        let request = fixo_workspace::digest(&serde_json::to_vec(
+            &calls.iter().map(|c| (&c.name, &c.args)).collect::<Vec<_>>(),
+        )?);
+        if request != self.request
+            || calls.iter().all(|c| {
+                matches!(
+                    c.name.as_str(),
+                    "get_command_output" | "poll_command_status"
+                )
+            })
+        {
+            self.request = request;
+            self.repeats = 0;
+            self.outputs.clear();
+        }
+        ensure!(self.repeats < 3, "repeated tool calls without progress");
+        Ok(())
+    }
+    pub fn finish(&mut self, outputs: Vec<String>, changed: bool) {
+        if changed {
+            self.repeats = 0;
+        } else if self.outputs == outputs {
+            self.repeats += 1;
+        } else {
+            self.repeats = 1;
+        }
+        self.outputs = outputs;
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct Access {
+    path: PathBuf,
+    range: Option<(u64, u64)>,
+}
+struct Visit {
+    access: Access,
+    result: Option<String>,
+}
+#[derive(Default)]
+pub(super) struct Visits(VecDeque<Visit>);
 impl Visits {
     pub fn record(&mut self, call: &ToolCall) -> Result<bool> {
         if !matches!(
@@ -75,19 +124,88 @@ impl Visits {
             .components()
             .filter(|c| !matches!(c, std::path::Component::CurDir))
             .collect::<PathBuf>();
+        // Reading successive slices of a long file is useful progress.
+        let range = if call.name == "read_file" {
+            call.args["startLine"]
+                .as_u64()
+                .zip(call.args["endLine"].as_u64())
+                .filter(|&(a, b)| a > 0 && a <= b)
+        } else {
+            None
+        };
+        let access = Access { path, range };
         if self.0.len() == 8 {
             self.0.pop_front();
         }
-        let count = self.0.iter().filter(|p| **p == path).count() + 1;
-        self.0.push_back(path);
-        ensure!(count < 6, "repeated file access without progress");
+        let count = self.0.iter().filter(|v| v.access == access).count() + 1;
+        ensure!(
+            count < 6,
+            "repeated file access without progress at {}",
+            access.path.display()
+        );
+        self.0.push_back(Visit {
+            access,
+            result: None,
+        });
         Ok(count >= 3)
+    }
+    // Only an already successful identical read can be shortened. Rechecking
+    // the file still enforces current permissions and validates edit evidence.
+    pub fn duplicate_read(&mut self, digest: &str) -> bool {
+        let Some(last) = self.0.back() else {
+            return false;
+        };
+        let count = self
+            .0
+            .iter()
+            .filter(|v| v.access == last.access && v.result.as_deref() == Some(digest))
+            .count();
+        if let Some(last) = self.0.back_mut() {
+            last.result = Some(digest.into());
+        }
+        count >= 3
     }
     pub fn progress(&mut self) {
         self.0.clear()
     }
 }
 pub const MAX_BYTES: usize = 1_000_000;
+
+/// Preserve both the beginning and the final diagnostics. File reads are
+/// exempt from the line cap because editing relies on the exact excerpt.
+pub(super) fn tool_preview(
+    store: &Store,
+    root: &Path,
+    run: &str,
+    ordinal: usize,
+    file_read: bool,
+    text: &mut String,
+) -> bool {
+    const HALF: usize = 31_000;
+    let long_lines = !file_read && text.lines().nth(2000).is_some();
+    if text.len() <= 64_000 && !long_lines {
+        return false;
+    }
+    let mut head = text.floor_char_boundary(HALF);
+    let mut tail = text.ceil_char_boundary(text.len().saturating_sub(HALF));
+    if long_lines {
+        head = head.min(text.match_indices('\n').nth(999).map_or(head, |(n, _)| n));
+        tail = tail.max(
+            text.strip_suffix('\n')
+                .unwrap_or(text)
+                .rmatch_indices('\n')
+                .nth(999)
+                .map_or(tail, |(n, _)| n + 1),
+        );
+    }
+    let note = if store.save_tool_output(root, run, ordinal, text).is_ok() {
+        format!("Full redacted result available locally with /show-run {run} output {ordinal}")
+    } else {
+        "Full result could not be retained".to_owned()
+    };
+    text.replace_range(head..tail, &format!("\n[Tool result shortened. {note}]\n"));
+    true
+}
 
 /// Prefer a bounded head and tail to dropping an entire turn. A current
 /// file read can authorize an edit, so its exact contents must stay visible.
@@ -251,6 +369,44 @@ pub(super) fn account_output(tools: &mut Tools, text: &str) {
     }
 }
 
+/// Keep only complete exchanges in a new branch. The parent remains unchanged.
+/// A legacy archive can start midway through a turn. Tool results may only
+/// follow the specific request that produced them.
+pub(super) fn resume_history(messages: Vec<Message>) -> Vec<Message> {
+    let mut result = Vec::with_capacity(messages.len());
+    let mut input = messages.into_iter().peekable();
+    while let Some(message) = input.next() {
+        match message {
+            Message::User { text } => result.push(Message::User {
+                text: display_text(&text),
+            }),
+            Message::Assistant { mut reply } if !result.is_empty() => {
+                let mut tools = Vec::new();
+                let mut seen = HashSet::new();
+                for call in &reply.calls {
+                    if !seen.insert(&call.id)
+                        || !matches!(input.peek(),Some(Message::Tool{id,..}) if *id==call.id)
+                    {
+                        break;
+                    }
+                    if let Some(Message::Tool { id, text }) = input.next() {
+                        tools.push(Message::Tool {
+                            id,
+                            text: display_text(&text),
+                        });
+                    }
+                }
+                if tools.len() == reply.calls.len() {
+                    reply.text = display_text(&reply.text);
+                    result.push(Message::Assistant { reply });
+                    result.extend(tools);
+                }
+            }
+            _ => {}
+        }
+    }
+    result
+}
 pub fn compact(store: &Store, root: &Path, id: &str) -> Result<String> {
     let (id, history) = store.session(root, id)?;
     let count = history
@@ -351,6 +507,124 @@ mod tests {
                 100
             );
         }
+    }
+    #[test]
+    fn resume_prunes_orphans_and_redacts_a_copy_without_losing_complete_groups() {
+        let assistant = |ids: &[&str]| Message::Assistant {
+            reply: fixo_core::Reply {
+                text: "prior answer".into(),
+                calls: ids
+                    .iter()
+                    .map(|id| ToolCall {
+                        id: (*id).into(),
+                        name: "read_file".into(),
+                        args: serde_json::json!({"path":"x"}),
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        };
+        let tool = |id: &str| Message::Tool {
+            id: id.into(),
+            text: "TOKEN=private".into(),
+        };
+        let input = vec![
+            assistant(&[]),
+            tool("orphan"),
+            Message::User {
+                text: "first".into(),
+            },
+            assistant(&["a", "b"]),
+            tool("a"),
+            tool("z"),
+            Message::User {
+                text: "second".into(),
+            },
+            assistant(&["c", "d"]),
+            tool("c"),
+            tool("d"),
+            assistant(&[]),
+        ];
+        let kept = resume_history(input.clone());
+        assert_eq!(input.len(), 11);
+        assert_eq!(kept.len(), 6);
+        assert!(matches!(&kept[0],Message::User{text} if text=="first"));
+        assert!(matches!(&kept[2],Message::Assistant{reply} if reply.calls.len()==2));
+        assert!(matches!(&kept[4],Message::Tool{id,text} if id=="d"&&text=="[redacted]"));
+        assert!(matches!(&input[9],Message::Tool{text,..} if text.contains("private")));
+    }
+    #[test]
+    fn tool_previews_preserve_exact_reads_and_bound_runs_of_empty_lines() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = home.path();
+        let store = Store::open(root)?;
+        let id = new_id();
+        store.begin_run(root, &id, None, "test", &[])?;
+        let mut short = String::from("one\ntwo");
+        assert!(!tool_preview(&store, root, &id, 1, false, &mut short));
+        assert_eq!(short, "one\ntwo");
+        let mut repeated = "\n".repeat(3000);
+        assert!(!tool_preview(&store, root, &id, 2, true, &mut repeated));
+        assert!(tool_preview(&store, root, &id, 3, false, &mut repeated));
+        assert!(repeated.lines().count() <= 2002);
+        assert_eq!(store.tool_output(root, &id, 3)?, "\n".repeat(3000));
+        let mut text = format!("first\n{}\nlast", "xyz\n".repeat(4000));
+        assert!(tool_preview(&store, root, &id, 4, false, &mut text));
+        assert!(text.starts_with("first") && text.ends_with("last"));
+        Ok(())
+    }
+    #[test]
+    fn turn_guard_requires_stable_requests_results_and_no_progress() -> Result<()> {
+        let mut turns = Turns::default();
+        let mut call = ToolCall {
+            id: "a".into(),
+            name: "list_dir".into(),
+            args: serde_json::json!({"path":"."}),
+        };
+        for i in 0..8 {
+            call.id = i.to_string();
+            turns.start(std::slice::from_ref(&call))?;
+            turns.finish(vec![i.to_string()], false);
+        }
+        for changed in [true, false, false, false] {
+            turns.start(std::slice::from_ref(&call))?;
+            turns.finish(vec!["stable".into()], changed);
+        }
+        assert!(turns.start(std::slice::from_ref(&call)).is_err());
+        call.args["path"] = serde_json::json!("src");
+        turns.start(std::slice::from_ref(&call))?;
+        call.name = "poll_command_status".into();
+        for _ in 0..10 {
+            turns.start(std::slice::from_ref(&call))?;
+            turns.finish(vec!["running".into()], false);
+        }
+        Ok(())
+    }
+    #[test]
+    fn repeat_suppression_is_scoped_to_unchanged_ranges_and_expires() -> Result<()> {
+        let mut visits = Visits::default();
+        let read = |file: &str, n: u64| ToolCall {
+            id: "x".into(),
+            name: "read_file".into(),
+            args: serde_json::json!({"path":file,"startLine":n,"endLine":n}),
+        };
+        for i in 1..20 {
+            assert!(!visits.record(&read("a", i))?);
+            assert!(!visits.duplicate_read("same"));
+        }
+        for i in 1..=4 {
+            assert_eq!(visits.record(&read("a", 1))?, i >= 3);
+            assert_eq!(visits.duplicate_read("text"), i >= 4);
+        }
+        assert!(visits.record(&read("./a", 1))?);
+        assert!(!visits.duplicate_read("changed"));
+        for i in 1..=8 {
+            assert!(!visits.record(&read("b", i))?);
+            assert!(!visits.duplicate_read("text"));
+        }
+        assert!(!visits.record(&read("a", 1))?);
+        assert!(!visits.duplicate_read("text"));
+        Ok(())
     }
     #[test]
     fn semantic_access_window_uses_normalized_paths_and_resets_on_progress() -> Result<()> {
