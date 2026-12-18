@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 mod overview;
-pub use overview::{language_sample, overview, project_brief};
+pub use overview::{entry_language, overview, project_brief};
 mod rules;
 mod search;
 pub use rules::Rules;

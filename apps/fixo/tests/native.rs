@@ -4240,24 +4240,26 @@ fn project_overview_can_answer_with_a_single_small_request() -> Result<()> {
 }
 
 #[test]
-fn project_language_uses_a_single_scoped_sample() -> Result<()> {
+fn project_language_needs_no_model_when_the_entry_point_is_unambiguous() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     fs::create_dir(root.join("src"))?;
     fs::write(root.join("README.md"), "Unrelated documentation")?;
     fs::write(root.join("Cargo.toml"), "[package]")?;
     fs::write(root.join("src/main.rs"), "fn main(){compare_prices()}")?;
-    let mut answer = message("The entry point in src/main.rs is Rust.");
-    answer["_tools"] = json!([]);
-    answer["_required_text"] = json!("compare_prices");
-    answer["_exclude_text"] = json!("Unrelated documentation");
-    let result = agent(
-        root,
-        vec![answer],
-        &["What language is the demo written in?"],
+    let result = run(
+        cli(root).env("FIXO_API_URL", "http://127.0.0.1:1").args([
+            "--model",
+            "test",
+            "What language is the demo written in?",
+        ]),
         0,
     )?;
-    assert_eq!(result["result"]["usage"]["requests"], 1);
+    assert_eq!(result["result"]["usage"]["requests"], 0);
+    assert_eq!(
+        result["result"]["response"],
+        "The project uses Rust, based on src/main.rs and Cargo.toml."
+    );
     fs::write(root.join("package.json"), "{}")?;
     let mut inspect = message("Mixed project.");
     inspect["_exclude_text"] = json!("compare_prices");

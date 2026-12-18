@@ -50,9 +50,9 @@ pub fn project_brief(
     inspect(root, rules, limits, false)
 }
 
-/// Only supply a sample for a single conventional entry point with a matching
+/// Identify the language of one readable conventional entry point with a matching
 /// manifest. Other projects need normal inspection. Never read the README here.
-pub fn language_sample(
+pub fn entry_language(
     root: &Path,
     rules: &Rules,
     limits: fixo_core::ReadLimits,
@@ -145,7 +145,7 @@ fn inspect(
             found.insert(name.to_owned());
         }
     }
-    if language_only {
+    let language = if language_only {
         let manifests: Vec<_> = ROOT_FILES
             .iter()
             .copied()
@@ -169,24 +169,31 @@ fn inspect(
         let entry = candidates.first().map(String::as_str).unwrap_or_default();
         let extension = Path::new(entry).extension().and_then(|v| v.to_str());
         if candidates.len() != 1
-            || !matches!(
-                (manifests.as_slice(), extension),
-                (["Cargo.toml"], Some("rs"))
-                    | (["pyproject.toml"], Some("py"))
-                    | (["go.mod"], Some("go"))
-                    | (["package.json"], Some("ts" | "js"))
-            )
+            || !entry
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
         {
             return Ok(Overview::default());
         }
-        found.retain(|name| manifests.contains(&name.as_str()));
-    }
+        let language = match (manifests.as_slice(), extension) {
+            (["Cargo.toml"], Some("rs")) => "Rust",
+            (["pyproject.toml"], Some("py")) => "Python",
+            (["go.mod"], Some("go")) => "Go",
+            (["package.json"], Some("ts")) => "TypeScript",
+            (["package.json"], Some("js")) => "JavaScript",
+            _ => return Ok(Overview::default()),
+        };
+        Some((language, manifests[0]))
+    } else {
+        None
+    };
     let mut lines = vec![];
     let mut summary = false;
     let mut source = false;
-    if let Some(name) = found
-        .iter()
-        .find(|s| s.to_ascii_lowercase().starts_with("readme"))
+    if !language_only
+        && let Some(name) = found
+            .iter()
+            .find(|s| s.to_ascii_lowercase().starts_with("readme"))
         && let Ok(text) = tools.execute(&ToolCall {
             id: "overview".into(),
             name: "read_file".into(),
@@ -247,6 +254,12 @@ fn inspect(
         }) && !sample.starts_with("[Context-Budget Guard]")
             && !sample.trim().is_empty()
         {
+            if let Some((language, manifest)) = language {
+                return Ok(Overview {
+                    text: format!("The project uses {language}, based on {name} and {manifest}."),
+                    ..Default::default()
+                });
+            }
             let sample = display_text(&sample);
             let excerpt = &sample[..sample.floor_char_boundary(640)];
             lines.push(format!(
@@ -257,7 +270,7 @@ fn inspect(
             break;
         }
     }
-    if language_only && !source {
+    if language_only {
         return Ok(Overview::default());
     }
     if !found.is_empty() {
@@ -297,7 +310,7 @@ mod tests {
                 && brief.text.contains("apps/cli/src/main.rs")
                 && !brief.text.contains("legacy entry")
         );
-        assert!(language_sample(root, &Rules::default(), Default::default())?.is_none());
+        assert!(entry_language(root, &Rules::default(), Default::default())?.is_none());
         assert!(text.contains("Demo") && text.contains("Cargo.toml") && text.len() < 1200);
         assert!(
             !text.contains("badge")
