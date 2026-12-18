@@ -150,11 +150,11 @@ impl Jobs {
             let list = json!({"type":"string","enum":self.grants});
             defs.push(definition(
                 "run_command",
-                "Run one explicitly approved command at the workspace root.",
+                "Run one explicitly approved command at the workspace root. Do not use shell commands to write project files. Use write_file, str_replace or apply_patch instead.",
                 json!({"command":list,"cwd":{"type":"string"},"background":{"type":"boolean"}}),
                 &["command"],
             ));
-            defs.push(definition("run_command_async","Start a preapproved command as a background job.",json!({"cmd":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"}}),&["cmd"]));
+            defs.push(definition("run_command_async","Start a preapproved command as a background job. Use file tools for edits, never shell redirection.",json!({"cmd":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"}}),&["cmd"]));
         }
         if !self.jobs.is_empty() {
             defs.push(definition("poll_command_status","Read a background job's status and bounded output.",json!({"jobId":{"type":"string"},"tailLines":{"type":"integer"},"sinceBytes":{"type":"integer"}}),&["jobId"]));

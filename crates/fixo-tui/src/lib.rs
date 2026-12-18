@@ -94,7 +94,7 @@ impl Editor {
     }
 }
 pub struct Screen {
-    prompts: Option<tokio::sync::mpsc::Receiver<fixo_core::EditPrompt>>,
+    prompts: Option<tokio::sync::mpsc::Receiver<fixo_core::LocalPrompt>>,
     terminal: Option<Terminal<CrosstermBackend<Stdout>>>,
     _guard: Option<Guard>,
     log: String,
@@ -187,6 +187,9 @@ impl Screen {
             .ok_or_else(|| anyhow::anyhow!("paste not found"))?;
         self.input.set(value.clone());
         Ok(())
+    }
+    pub fn prefill(&mut self, input: String) {
+        self.input.set(input);
     }
     pub fn clear(&mut self) {
         self.log.clear();
@@ -393,7 +396,7 @@ impl Screen {
             }
         }
     }
-    pub fn approvals(&mut self) -> Option<tokio::sync::mpsc::Sender<fixo_core::EditPrompt>> {
+    pub fn approvals(&mut self) -> Option<tokio::sync::mpsc::Sender<fixo_core::LocalPrompt>> {
         self.terminal.as_ref()?;
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         self.prompts = Some(rx);
@@ -417,8 +420,17 @@ impl Screen {
             _=interval.tick()=>{
             while let Ok(e)=events.try_recv(){activity.apply(e);}
             if let Some(prompt)=self.prompts.as_mut().and_then(|rx|rx.try_recv().ok()){
-            let choice=self.review(&prompt,cancel)?;
-            (prompt.decide)(choice);
+            match prompt {
+                fixo_core::LocalPrompt::Edit(edit)=>{
+                    let choice=self.review(&edit,cancel)?;
+                    (edit.decide)(choice);
+                }
+                fixo_core::LocalPrompt::Question{question,options,decide}=>{
+                    let title=format!("Question • {question}");
+                    let choice=self.choose(&title,&options)?;
+                    decide(choice);
+                }
+            }
             }
             if self.terminal.is_some(){
             if event::poll(Duration::ZERO)?&&let event::Event::Key(k)=event::read()?&&(k.code==KeyCode::Esc||(k.code==KeyCode::Char('c')&&k.modifiers.contains(KeyModifiers::CONTROL))){cancel.cancel();}

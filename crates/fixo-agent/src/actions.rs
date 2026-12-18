@@ -85,18 +85,47 @@ pub(crate) fn validate(defs: &[Value], call: &ToolCall) -> Result<()> {
     }
     Ok(())
 }
-pub(crate) fn question(a: &Value) -> Result<String> {
+pub(crate) fn question(a: &Value) -> Result<(String, Vec<String>)> {
     let q = a["question"].as_str().context("no question")?.trim();
     let choices = a["options"].as_array().context("no choices")?;
     ensure!(
         !q.is_empty() && (1..=16).contains(&choices.len()),
         "supply a question and 1 to 16 options"
     );
-    let mut prompt = q.to_owned();
-    for (i, v) in choices.iter().enumerate() {
-        let s = v.as_str().context("invalid choice")?.trim();
-        ensure!(!s.is_empty(), "empty choice");
-        prompt.push_str(&format!("\n{}. {s}", i + 1));
+    let line = |s: &str| -> Result<String> {
+        let cleaned = display_text(s)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        ensure!(
+            !cleaned.is_empty() && cleaned.chars().count() <= 500,
+            "use a short, nonempty question and options"
+        );
+        Ok(cleaned)
+    };
+    let mut options = Vec::new();
+    for v in choices {
+        let label = line(v.as_str().context("invalid choice")?)?;
+        ensure!(!options.contains(&label), "indistinguishable options");
+        options.push(label);
     }
-    Ok(display_text(&prompt))
+    Ok((line(q)?, options))
+}
+
+#[cfg(test)]
+#[test]
+fn choices_are_bounded_distinguishable_and_never_raw_credentials() -> Result<()> {
+    for bad in [
+        json!({"question":"?","options":[]}),
+        json!({"question":"?","options":["a"," a "]}),
+        json!({"question":"?","options":["x".repeat(501)]}),
+        json!({"question":"?","options":["sk-abcdefghijkl","sk-mnopqrstuvwxyz"]}),
+    ] {
+        assert!(question(&bad).is_err());
+    }
+    let (title, options) =
+        question(&json!({"question":"Choose\none","options":["plain","token=secret"]}))?;
+    assert_eq!(title, "Choose one");
+    assert_eq!(options, ["plain", "[redacted]"]);
+    Ok(())
 }

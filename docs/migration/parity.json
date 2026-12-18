@@ -1,25 +1,25 @@
 {
   "tool:read_file": {
     "owner": "fixo-tools",
-    "state": "partial",
-    "test": "crates/fixo-tools/src/lib.rs",
-    "case": "large_file_guard_requires_fresh_map_then_read"
+    "state": "corrected",
+    "test": "apps/fixo/tests/native.rs",
+    "case": "excerpt_only_task_preserves_unseen_text_and_verifies_the_change"
   },
   "tool:extract_symbols": {
     "owner": "fixo-tools",
-    "state": "partial",
-    "test": "crates/fixo-context/src/lib.rs",
-    "case": "native_grammars_load"
+    "state": "preserved",
+    "test": "crates/fixo-tools/src/lib.rs",
+    "case": "typescript_symbols_imports_and_missing_paths_are_distinct"
   },
   "tool:extract_imports": {
     "owner": "fixo-tools",
-    "state": "partial",
-    "test": "crates/fixo-context/src/lib.rs",
-    "case": "native_grammars_load"
+    "state": "preserved",
+    "test": "crates/fixo-tools/src/lib.rs",
+    "case": "typescript_symbols_imports_and_missing_paths_are_distinct"
   },
   "tool:apply_patch": {
     "owner": "fixo-tools",
-    "state": "partial",
+    "state": "corrected",
     "test": "crates/fixo-tools/src/lib.rs",
     "case": "edits_with_legacy_arguments_and_grants"
   },
@@ -43,7 +43,7 @@
   },
   "tool:write_file": {
     "owner": "fixo-tools",
-    "state": "partial",
+    "state": "corrected",
     "test": "apps/fixo/tests/native.rs",
     "case": "verification_controls_and_undo"
   },
@@ -151,7 +151,7 @@
   },
   "tool:str_replace": {
     "owner": "fixo-tools",
-    "state": "partial",
+    "state": "corrected",
     "test": "crates/fixo-tools/src/lib.rs",
     "case": "edits_with_legacy_arguments_and_grants"
   },
@@ -175,9 +175,9 @@
   },
   "tool:ask_user_question": {
     "owner": "fixo-tools",
-    "state": "partial",
-    "test": "apps/fixo/tests/native.rs",
-    "case": "state_tools_and_decision_pause"
+    "state": "replaced",
+    "test": "apps/fixo/tests/terminal.rs",
+    "case": "fullscreen_edits_require_deliberate_local_approval"
   },
   "tool:spawn_subagent": {
     "owner": "fixo-tools",
@@ -199,21 +199,21 @@
   },
   "command:/session": {
     "owner": "fixo-tui",
-    "state": "partial",
+    "state": "corrected",
     "test": "apps/fixo/tests/native.rs",
-    "case": "native_session_snapshots_and_rewind"
+    "case": "session_actions_resolve_labels_and_delete_only_confirmed_native_ids"
   },
   "command:/sessions": {
     "owner": "fixo-tui",
-    "state": "partial",
+    "state": "replaced",
     "test": "apps/fixo/tests/terminal.rs",
     "case": "fullscreen_switches_buffers_cancels_picker_and_restores_terminal"
   },
   "command:/resume": {
     "owner": "fixo-tui",
-    "state": "partial",
+    "state": "corrected",
     "test": "apps/fixo/tests/native.rs",
-    "case": "slash_session_controls_and_compaction_are_non_destructive"
+    "case": "session_actions_resolve_labels_and_delete_only_confirmed_native_ids"
   },
   "command:/continue": {
     "owner": "fixo-tui",
@@ -241,19 +241,19 @@
   },
   "command:/snapshot": {
     "owner": "fixo-tui",
-    "state": "partial",
+    "state": "replaced",
     "test": "apps/fixo/tests/native.rs",
     "case": "native_session_snapshots_and_rewind"
   },
   "command:/model": {
     "owner": "fixo-tui",
-    "state": "partial",
+    "state": "replaced",
     "test": "apps/fixo/tests/native.rs",
-    "case": "slash_session_controls_and_compaction_are_non_destructive"
+    "case": "model_discovery_and_cache_scope"
   },
   "command:/providers": {
     "owner": "fixo-tui",
-    "state": "partial",
+    "state": "replaced",
     "test": "apps/fixo/tests/native.rs",
     "case": "setup_and_session_switch_keep_provider_context_separate"
   },
@@ -637,81 +637,81 @@
   },
   "provider:openai": {
     "owner": "fixo-providers",
-    "state": "partial",
+    "state": "preserved",
     "test": "apps/fixo/tests/native.rs",
-    "case": "built_in_provider_adapters_use_the_expected_wire_protocol"
+    "case": "every_adapter_discovers_models_and_round_trips_streamed_tools"
   },
   "provider:anthropic": {
     "owner": "fixo-providers",
-    "state": "partial",
+    "state": "preserved",
     "test": "apps/fixo/tests/native.rs",
-    "case": "built_in_provider_adapters_use_the_expected_wire_protocol"
+    "case": "every_adapter_discovers_models_and_round_trips_streamed_tools"
   },
   "provider:google": {
     "owner": "fixo-providers",
-    "state": "partial",
+    "state": "preserved",
     "test": "apps/fixo/tests/native.rs",
-    "case": "built_in_provider_adapters_use_the_expected_wire_protocol"
+    "case": "every_adapter_discovers_models_and_round_trips_streamed_tools"
   },
   "provider:groq": {
     "owner": "fixo-providers",
-    "state": "partial",
+    "state": "preserved",
     "test": "apps/fixo/tests/native.rs",
-    "case": "built_in_provider_adapters_use_the_expected_wire_protocol"
+    "case": "every_adapter_discovers_models_and_round_trips_streamed_tools"
   },
   "provider:mistral": {
     "owner": "fixo-providers",
-    "state": "partial",
+    "state": "preserved",
     "test": "apps/fixo/tests/native.rs",
-    "case": "built_in_provider_adapters_use_the_expected_wire_protocol"
+    "case": "every_adapter_discovers_models_and_round_trips_streamed_tools"
   },
   "provider:cohere": {
     "owner": "fixo-providers",
-    "state": "partial",
+    "state": "preserved",
     "test": "apps/fixo/tests/native.rs",
-    "case": "built_in_provider_adapters_use_the_expected_wire_protocol"
+    "case": "every_adapter_discovers_models_and_round_trips_streamed_tools"
   },
   "provider:openrouter": {
     "owner": "fixo-providers",
-    "state": "partial",
+    "state": "corrected",
     "test": "apps/fixo/tests/native.rs",
-    "case": "built_in_provider_adapters_use_the_expected_wire_protocol"
+    "case": "every_adapter_discovers_models_and_round_trips_streamed_tools"
   },
   "provider:nvidia": {
     "owner": "fixo-providers",
-    "state": "partial",
+    "state": "corrected",
     "test": "apps/fixo/tests/native.rs",
-    "case": "built_in_provider_adapters_use_the_expected_wire_protocol"
+    "case": "every_adapter_discovers_models_and_round_trips_streamed_tools"
   },
   "provider:cerebras": {
     "owner": "fixo-providers",
-    "state": "partial",
+    "state": "corrected",
     "test": "apps/fixo/tests/native.rs",
-    "case": "built_in_provider_adapters_use_the_expected_wire_protocol"
+    "case": "every_adapter_discovers_models_and_round_trips_streamed_tools"
   },
   "provider:sambanova": {
     "owner": "fixo-providers",
-    "state": "partial",
+    "state": "preserved",
     "test": "apps/fixo/tests/native.rs",
-    "case": "built_in_provider_adapters_use_the_expected_wire_protocol"
+    "case": "every_adapter_discovers_models_and_round_trips_streamed_tools"
   },
   "provider:github": {
     "owner": "fixo-providers",
-    "state": "partial",
+    "state": "preserved",
     "test": "apps/fixo/tests/native.rs",
-    "case": "built_in_provider_adapters_use_the_expected_wire_protocol"
+    "case": "every_adapter_discovers_models_and_round_trips_streamed_tools"
   },
   "provider:xai": {
     "owner": "fixo-providers",
-    "state": "partial",
+    "state": "preserved",
     "test": "apps/fixo/tests/native.rs",
-    "case": "built_in_provider_adapters_use_the_expected_wire_protocol"
+    "case": "every_adapter_discovers_models_and_round_trips_streamed_tools"
   },
   "provider:zen": {
     "owner": "fixo-providers",
-    "state": "partial",
+    "state": "corrected",
     "test": "apps/fixo/tests/native.rs",
-    "case": "built_in_provider_adapters_use_the_expected_wire_protocol"
+    "case": "every_adapter_discovers_models_and_round_trips_streamed_tools"
   },
   "test:src/__tests__/activity-line.test.ts": {
     "owner": "parity",
@@ -913,7 +913,7 @@
   },
   "test:src/__tests__/large-file-gate.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "corrected",
     "test": "crates/fixo-tools/src/lib.rs",
     "case": "large_file_guard_requires_fresh_map_then_read"
   },
@@ -1065,7 +1065,7 @@
     "owner": "parity",
     "state": "partial",
     "test": "apps/fixo/tests/native.rs",
-    "case": "model_discovery_and_cache_scope"
+    "case": "every_adapter_discovers_models_and_round_trips_streamed_tools"
   },
   "test:src/__tests__/redaction.test.ts": {
     "owner": "parity",
@@ -1147,9 +1147,9 @@
   },
   "test:src/__tests__/session-resume.test.ts": {
     "owner": "parity",
-    "state": "partial",
-    "test": "crates/fixo-storage/src/lib.rs",
-    "case": "interrupted_session_keeps_last_complete_group"
+    "state": "preserved",
+    "test": "apps/fixo/tests/native.rs",
+    "case": "native_session_snapshots_and_rewind"
   },
   "test:src/__tests__/session-screen.test.ts": {
     "owner": "parity",
@@ -1159,9 +1159,9 @@
   },
   "test:src/__tests__/session-snapshots.test.ts": {
     "owner": "parity",
-    "state": "partial",
-    "test": "apps/fixo/tests/native.rs",
-    "case": "native_session_snapshots_and_rewind"
+    "state": "replaced",
+    "test": "crates/fixo-storage/src/lib.rs",
+    "case": "labels_and_snapshot_removal_are_confined_to_the_exact_workspace"
   },
   "test:src/__tests__/single-agent.test.ts": {
     "owner": "parity",
@@ -1197,7 +1197,7 @@
     "owner": "parity",
     "state": "partial",
     "test": "apps/fixo/tests/native.rs",
-    "case": "text_continuations_are_bounded_and_never_repeat_tools"
+    "case": "rejected_batches_and_unterminated_stream_events_cannot_edit_files"
   },
   "test:src/__tests__/subagent-isolation.test.ts": {
     "owner": "parity",
@@ -1209,7 +1209,7 @@
     "owner": "parity",
     "state": "partial",
     "test": "crates/fixo-tools/src/lib.rs",
-    "case": "edits_with_legacy_arguments_and_grants"
+    "case": "range_reads_limit_edits_to_the_returned_snapshot"
   },
   "test:src/__tests__/task-router.test.ts": {
     "owner": "parity",
@@ -1237,7 +1237,7 @@
   },
   "test:src/__tests__/tool-descriptions.test.ts": {
     "owner": "parity",
-    "state": "partial",
+    "state": "preserved",
     "test": "crates/fixo-tools/src/lib.rs",
     "case": "edit_descriptions_steer_surgical_changes"
   },

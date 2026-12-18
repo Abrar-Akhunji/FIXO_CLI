@@ -111,6 +111,14 @@ pub enum EditChoice {
     Once,
     ThisTask,
 }
+pub enum LocalPrompt {
+    Edit(EditPrompt),
+    Question {
+        question: String,
+        options: Vec<String>,
+        decide: Box<dyn FnOnce(Option<usize>) + Send>,
+    },
+}
 pub struct EditPrompt {
     pub operation: String,
     pub paths: Vec<PathBuf>,

@@ -96,10 +96,12 @@ pub struct Provider {
     url: String,
     anthropic: bool,
     model: String,
-    key: String,
+    key: Arc<zeroize::Zeroizing<String>>,
+    name: String,
 }
 impl Provider {
     pub fn new(name: &str, endpoint: Option<&str>, model: &str, key: String) -> Result<Self> {
+        let key = zeroize::Zeroizing::new(key);
         let anthropic = name == "anthropic";
         let base = endpoint
             .or_else(|| REGISTRY.iter().find(|e| e.0 == name).map(|e| e.1))
@@ -135,7 +137,8 @@ impl Provider {
             url: format!("{}/{route}", base.trim_end_matches('/')),
             anthropic,
             model: model.into(),
-            key,
+            key: Arc::new(key),
+            name: name.to_owned(),
         })
     }
     pub fn with_resume(mut self, attempts: u8) -> Self {
@@ -177,11 +180,25 @@ impl Provider {
             .map(|f| format!("{} / {}", f.name, f.client.model))
     }
     fn authenticate(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let req = match self.name.as_str() {
+            "openrouter" | "zen" | "nvidia" => {
+                let branded = req
+                    .header("HTTP-Referer", "https://github.com/Abrar-Akhunji/FIXO_CLI")
+                    .header("X-Title", "FIXO CLI");
+                if self.name == "nvidia" {
+                    branded.header("X-BILLING-INVOKE-ORIGIN", "FIXO CLI")
+                } else {
+                    branded
+                }
+            }
+            "cerebras" => req.header("X-Cerebras-3rd-Party-Integration", "fixo-cli"),
+            _ => req,
+        };
         if self.anthropic {
-            req.header("x-api-key", &self.key)
+            req.header("x-api-key", self.key.as_str())
                 .header("anthropic-version", "2023-06-01")
         } else if !self.key.is_empty() {
-            req.bearer_auth(&self.key)
+            req.bearer_auth(self.key.as_str())
         } else {
             req
         }
@@ -433,11 +450,14 @@ impl Provider {
                 .headers()
                 .get("content-type")
                 .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.starts_with("text/event-stream"));
+                .and_then(|s| s.split(';').next())
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"));
             let mut stream = response.bytes_stream();
             let mut buf = Vec::new();
             let mut total = 0;
             let mut state = StreamState::default();
+            let mut frame = String::new();
+            let mut scanned = 0;
             while let Some(chunk) = stream.next().await {
                 let chunk = match chunk {
                     Err(_)
@@ -445,6 +465,7 @@ impl Provider {
                             && !state.finished
                             && !state.text.is_empty()
                             && state.parts.is_empty()
+                            && frame.is_empty()
                             && buf.iter().all(u8::is_ascii_whitespace) =>
                     {
                         break;
@@ -456,20 +477,47 @@ impl Provider {
                 buf.extend_from_slice(&chunk);
                 if sse {
                     let mut consumed = 0;
-                    for (i, b) in buf.iter().enumerate() {
+                    for (i, b) in buf.iter().enumerate().skip(scanned) {
                         if *b == b'\n' {
-                            state.line(std::str::from_utf8(&buf[consumed..i])?, emit)?;
+                            let line =
+                                std::str::from_utf8(&buf[consumed..i])?.trim_end_matches('\r');
+                            let line = if total == buf.len() && consumed == 0 {
+                                line.trim_start_matches('\u{feff}')
+                            } else {
+                                line
+                            };
+                            if line.is_empty() && !frame.is_empty() {
+                                state.event(&frame, self.anthropic, emit)?;
+                                frame.clear();
+                            } else if let Some(data) = line.strip_prefix("data:") {
+                                if !frame.is_empty() {
+                                    frame.push('\n');
+                                }
+                                frame.push_str(data.strip_prefix(' ').unwrap_or(data));
+                            }
                             consumed = i + 1
                         }
                     }
+                    scanned = buf.len() - consumed;
                     buf.drain(..consumed);
                 }
             }
             let mut reply = if !sse {
                 parse_json(&serde_json::from_slice(&buf)?, self.anthropic)?
             } else {
+                // Some chat servers omit the last blank line after [DONE].
+                // A cut JSON event is ambiguous even when it happens to parse.
                 if !buf.is_empty() {
-                    state.line(std::str::from_utf8(&buf)?, emit)?
+                    let last = std::str::from_utf8(&buf)?.trim();
+                    ensure!(
+                        frame.is_empty() && matches!(last, "data: [DONE]" | "data:[DONE]"),
+                        "incomplete stream event"
+                    );
+                    frame.push_str("[DONE]");
+                }
+                if !frame.is_empty() {
+                    ensure!(frame.trim() == "[DONE]", "incomplete stream event");
+                    state.event(&frame, self.anthropic, emit)?;
                 }
                 if !state.finished && state.parts.is_empty() && !state.text.is_empty() {
                     state.usage.requests = 1;
@@ -482,6 +530,18 @@ impl Provider {
                 }
                 state.complete()?
             };
+            let mut ids = std::collections::HashSet::new();
+            for call in &reply.calls {
+                ensure!(
+                    !call.id.trim().is_empty()
+                        && call.id.len() <= 512
+                        && !call.id.chars().any(char::is_control)
+                        && ids.insert(&call.id)
+                        && !call.name.trim().is_empty()
+                        && call.args.is_object(),
+                    "invalid or duplicate provider tool call"
+                );
+            }
             reply.usage.requests = 1;
             reply.usage.retries = retries.into();
             Ok(reply)
@@ -579,11 +639,15 @@ fn record_usage(usage: &mut Usage, v: &Value) {
     }
 }
 fn parse_json(data: &Value, anthropic: bool) -> Result<Reply> {
+    ensure!(data["error"].is_null(), "provider error in response");
     let mut r = Reply::default();
     record_usage(&mut r.usage, data);
     if anthropic {
         ensure!(
-            data["stop_reason"] != "max_tokens",
+            !matches!(
+                data["stop_reason"].as_str(),
+                Some("max_tokens" | "refusal" | "pause_turn")
+            ),
             "provider output truncated"
         );
         for b in data["content"]
@@ -651,24 +715,40 @@ struct StreamState {
     finished: bool,
 }
 impl StreamState {
-    fn line(&mut self, line: &str, emit: &Publish<'_>) -> Result<()> {
-        let Some(payload) = line.trim().strip_prefix("data:").map(str::trim) else {
-            return Ok(());
-        };
+    fn event(&mut self, payload: &str, anthropic: bool, emit: &Publish<'_>) -> Result<()> {
+        let payload = payload.trim();
+        ensure!(!self.finished, "data after stream completion");
         if payload == "[DONE]" {
+            ensure!(!anthropic, "invalid Anthropic completion");
             self.finished = true;
             return Ok(());
         }
-        ensure!(!self.finished, "data after stream completion");
         let v: Value = serde_json::from_str(payload)?;
+        ensure!(
+            v.is_object()
+                && (if anthropic {
+                    v["choices"].is_null()
+                } else {
+                    v["content_block"].is_null()
+                        && v["delta"].is_null()
+                        && v["type"] != "message_stop"
+                }),
+            "unexpected provider stream format"
+        );
         record_usage(&mut self.usage, &v);
-        ensure!(v.get("error").is_none(), "provider error in stream");
+        ensure!(
+            v["error"].is_null() && v["type"] != "error",
+            "provider error in stream"
+        );
         let first = &v["choices"][0];
         let stop = first["finish_reason"]
             .as_str()
             .or_else(|| v["delta"]["stop_reason"].as_str());
         ensure!(
-            !matches!(stop, Some("length" | "content_filter" | "max_tokens")),
+            !matches!(
+                stop,
+                Some("length" | "content_filter" | "max_tokens" | "refusal" | "pause_turn")
+            ),
             "truncated stream"
         );
         let text = first["delta"]["content"]
@@ -693,10 +773,15 @@ impl StreamState {
         }
         if v["content_block"]["type"] == "tool_use" {
             let b = &v["content_block"];
-            self.parts.insert(
-                v["index"].as_u64().context("missing block index")?,
-                (field(b, "id")?, field(b, "name")?, String::new()),
-            );
+            let index = v["index"].as_u64().context("missing block index")?;
+            ensure!(!self.parts.contains_key(&index), "duplicate tool block");
+            let initial = match b.get("input") {
+                Some(Value::Object(fields)) if !fields.is_empty() => b["input"].to_string(),
+                None | Some(Value::Object(_)) => String::new(),
+                _ => bail!("invalid tool input"),
+            };
+            self.parts
+                .insert(index, (field(b, "id")?, field(b, "name")?, initial));
         }
         if let Some(s) = v["delta"]["partial_json"].as_str() {
             self.parts
@@ -742,7 +827,7 @@ mod tests {
     #[test]
     fn interrupted_calls_are_never_executed() -> Result<()> {
         let mut s = StreamState::default();
-        s.line(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"x","function":{"name":"read_file","arguments":"{"}}]}}]}"#,&|_|{})?;
+        s.event(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"x","function":{"name":"read_file","arguments":"{"}}]}}]}"#,false,&|_|{})?;
         assert!(s.complete().is_err());
         Ok(())
     }
@@ -775,7 +860,7 @@ mod usage_tests {
             json!({"type":"message_delta","usage":{"output_tokens":8}}),
             json!({"type":"message_stop"}),
         ] {
-            s.line(&format!("data: {event}"), &|_| {})?;
+            s.event(&event.to_string(), true, &|_| {})?;
         }
         let usage = s.complete()?.usage;
         assert_eq!(

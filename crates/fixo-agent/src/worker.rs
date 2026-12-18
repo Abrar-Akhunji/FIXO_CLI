@@ -123,14 +123,15 @@ impl Worker {
             remaining = remaining
                 .checked_sub(reply.calls.len())
                 .context("worker tool budget exhausted")?;
+            ensure!(
+                reply.calls.iter().all(|c| seen.insert(c.id.clone())),
+                "repeated worker action"
+            );
             messages.push(Message::Assistant {
                 reply: reply.clone(),
             });
             for call in reply.calls {
-                ensure!(
-                    !cancel.is_cancelled() && seen.insert(call.id.clone()),
-                    "cancelled or repeated worker action"
-                );
+                ensure!(!cancel.is_cancelled(), "cancelled worker action");
                 let mut text = display_text(
                     &execute_checked(tools, &call, &[], self.policy, self.check, cancel).await?,
                 );

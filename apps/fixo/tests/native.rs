@@ -2335,3 +2335,260 @@ fn mandatory_pre_save_rejects_unavailable_servers_for_parent_and_worker() -> Res
     }
     Ok(())
 }
+
+#[test]
+fn every_adapter_discovers_models_and_round_trips_streamed_tools() -> Result<()> {
+    let reference = include_str!("../../../src/agent/providers-manager.ts");
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::write(root.join("example.txt"), "from-native-file")?;
+    for &(name, endpoint) in fixo_providers::REGISTRY {
+        let anthropic = name == "anthropic";
+        if name != "proxy" {
+            let entry = reference
+                .split_once(&format!("    name: \"{name}\","))
+                .context("missing reference provider")?
+                .1
+                .split("\n  },")
+                .next()
+                .context("provider entry")?;
+            assert!(
+                entry.contains(&format!("baseUrl: \"{endpoint}\"")),
+                "{name} endpoint"
+            );
+            assert!(
+                entry.contains(&format!("openAICompat: {}", !anthropic)),
+                "{name} protocol"
+            );
+        }
+        let decorate = |mut v: Value| {
+            v["_provider"] = json!(name);
+            v["_auth"] = json!(if anthropic {
+                "x-api-key: fixture-key"
+            } else {
+                "authorization: bearer fixture-key"
+            });
+            v["_anthropic"] = json!(anthropic);
+            v
+        };
+        let mut stream = String::from(": keep-alive\r\n\r\n");
+        let mut push = |value: Value| {
+            stream.push_str(&format!("data: {value}\r\n\r\n"));
+        };
+        if anthropic {
+            push(json!({"type":"message_start","message":{"usage":{"input_tokens":12}}}));
+            push(
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"read1","name":"read_file","input":{}}}),
+            );
+            for fragment in [r#"{"path":"exam"#, r#"ple.txt"}"#] {
+                push(
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":fragment}}),
+                );
+            }
+            push(json!({"type":"content_block_stop","index":0}));
+            push(
+                json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":6}}),
+            );
+            push(json!({"type":"message_stop"}));
+        } else {
+            push(
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"read1","function":{"name":"read_file","arguments":"{\"path\":\"exam"}}]}}]}),
+            );
+            push(
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"ple.txt\"}"}}]},"finish_reason":"tool_calls"}]}),
+            );
+            push(json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":6}}));
+            stream.push_str("data: [DONE]\r\n\r\n");
+        }
+        let mut end = if anthropic {
+            json!({"content":[{"type":"text","text":"confirmed"}],"stop_reason":"end_turn"})
+        } else {
+            message("confirmed")
+        };
+        end["_result_id"] = json!("read1");
+        let (url, server) = serve(vec![
+            decorate(json!({"_models":true,"data":[{"id":"test"}]})),
+            decorate(json!({"_stream":stream,"_tool":"read_file"})),
+            decorate(end),
+            decorate(json!({"_http":401})),
+        ])?;
+        let invoke = |arg: &str, exit: i32| {
+            run(
+                cli(root)
+                    .env("FIXO_API_URL", &url)
+                    .env("FIXO_API_KEY", "fixture-key")
+                    .args(["--model", "test", "--provider", name, arg]),
+                exit,
+            )
+        };
+        assert_eq!(
+            invoke("models", 0)?["data"]["models"],
+            json!(["test"]),
+            "{name}"
+        );
+        let result = invoke("inspect file", 0)?;
+        assert_eq!(result["result"]["response"], "confirmed", "{name}");
+        let usage = &result["result"]["usage"];
+        assert_eq!(usage["input_tokens"], 12, "{name}");
+        assert_eq!(usage["output_tokens"], 6, "{name}");
+        assert_eq!(usage["requests"], 2, "{name}");
+        assert_eq!(
+            invoke("hello", 1)?["result"]["reason"],
+            "provider returned HTTP 401",
+            "{name}"
+        );
+        server
+            .join()
+            .map_err(|_| anyhow::anyhow!("provider fixture"))??;
+    }
+    Ok(())
+}
+
+#[test]
+fn rejected_batches_and_unterminated_stream_events_cannot_edit_files() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let write = reply(
+        "write_file",
+        json!({"path":"note","content":"should never appear"}),
+    );
+    let call = &write["choices"][0]["message"]["tool_calls"][0];
+    let duplicate = json!({"choices":[{"message":{"tool_calls":[call,call]}}]});
+    let mut invalid = duplicate.clone();
+    invalid["choices"][0]["message"]["tool_calls"][1]["id"] = json!("another");
+    invalid["choices"][0]["message"]["tool_calls"][1]["function"]["arguments"] = json!("[]");
+    let mut failed = write.clone();
+    failed["error"] = json!({"message":"rejected"});
+    let partial = json!({"_stream":"data: {\"choices\":[{\"delta\":{\"content\":\"part\"}}]}\n"});
+    for value in [duplicate, invalid, failed, partial] {
+        let result = agent(
+            root,
+            vec![value],
+            &[
+                "--stream-resume-attempts",
+                "2",
+                "--check",
+                pass(),
+                "--allow-edit",
+                "note",
+                "write the note",
+            ],
+            1,
+        )?;
+        assert!(
+            matches!(
+                result["result"]["reason"].as_str(),
+                Some(
+                    "invalid or duplicate provider tool call"
+                        | "provider error in response"
+                        | "incomplete stream event"
+                )
+            ),
+            "{result}"
+        );
+        assert!(!root.join("note").exists());
+    }
+    let multi_line = json!({"_stream":"\u{feff}: keep-alive\r\nevent: reply\r\ndata: {\"choices\":\r\ndata: [{\"delta\":{\"content\":\"こんにちは\"}}]}\r\n\r\ndata: [DONE]\r\n"});
+    let result = agent(root, vec![multi_line], &["hello"], 0)?;
+    assert_eq!(result["result"]["response"], "こんにちは");
+    Ok(())
+}
+
+#[test]
+fn session_actions_resolve_labels_and_delete_only_confirmed_native_ids() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let result = agent(root, vec![message("first answer")], &["start here"], 0)?;
+    let id = result["result"]["session_id"]
+        .as_str()
+        .context("missing id")?;
+    let text = inline(
+        root,
+        &format!(
+            "/session rename {id} Release Notes\n/session new\n/session load RELEASE NOTES\n/log\n/snapshot Hold\n/session list\n/session delete {id}\n/quit\n"
+        ),
+    )?;
+    for expected in [
+        "New conversation",
+        "Resumed",
+        "first answer",
+        "Release Notes",
+        "Hold",
+        "FULL_ID confirm",
+    ] {
+        ensure!(text.contains(expected), "{text}");
+    }
+    let mut reply = message("received");
+    reply["_required_text"] = json!("first answer");
+    agent(
+        root,
+        vec![reply],
+        &["--resume", "release notes", "follow up"],
+        0,
+    )?;
+    let db = fixo_storage::Store::open(&root.join(".state"))?;
+    let (hold, backup) = db.session(root, "Hold")?;
+    let text = inline(
+        root,
+        &format!(
+            "/session delete {} confirm\n/session load Hold\n/session delete {hold} confirm\n/session list\n/exit\n",
+            &hold[..8]
+        ),
+    )?;
+    ensure!(
+        text.contains("exact native session") && text.contains("Deleted session"),
+        "{text}"
+    );
+    assert!(db.session(root, "Hold").is_err());
+    assert_eq!(db.session(root, id)?.1.len(), backup.len());
+    Ok(())
+}
+
+#[test]
+fn excerpt_only_task_preserves_unseen_text_and_verifies_the_change() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let path = root.join("big.txt");
+    let original = format!(
+        "private-prefix\n你好\n{}private-suffix\n",
+        "other content\n".repeat(4000)
+    );
+    fs::write(&path, &original)?;
+    let mut edit = numbered(
+        2,
+        "str_replace",
+        json!({"path":"big.txt","oldString":"你好","newString":"hello"}),
+    );
+    edit["_required_text"] = json!("你好");
+    edit["_exclude_text"] = json!("private-prefix");
+    let mut final_response = message("updated");
+    final_response["_exclude_text"] = json!("private-suffix");
+    let result = agent(
+        root,
+        vec![
+            reply(
+                "read_file",
+                json!({"path":"big.txt","startLine":2,"endLine":2}),
+            ),
+            edit,
+            final_response,
+        ],
+        &[
+            "--allow-edit",
+            "big.txt",
+            "--check",
+            pass(),
+            "change the greeting in line 2",
+        ],
+        0,
+    )?;
+    assert_eq!(result["result"]["verification"], "passed");
+    assert_eq!(
+        fs::read_to_string(&path)?,
+        original.replace("你好", "hello")
+    );
+    let id = result["result"]["session_id"].as_str().context("id")?;
+    run(cli(root).args(["undo", id]), 0)?;
+    assert_eq!(fs::read_to_string(path)?, original);
+    Ok(())
+}

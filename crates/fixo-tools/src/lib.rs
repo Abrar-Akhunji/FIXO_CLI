@@ -25,7 +25,7 @@ macro_rules! entry {
 static TOOLS: &[Entry] = &[
     entry!(
         "read_file",
-        "Read a small UTF-8 source file. Read before editing.",
+        "Read UTF-8 text before editing. Use optional startLine and endLine together for an inclusive 1-based range. Only that range can be edited until the next read. Use extract_symbols or extract_imports to locate code in large files.",
         false,
         "path"
     ),
@@ -107,6 +107,7 @@ static TOOLS: &[Entry] = &[
 ];
 fn optional(name: &str) -> &'static [(&'static str, &'static str)] {
     match name {
+        "read_file" => &[("startLine", "integer"), ("endLine", "integer")],
         "list_dir" | "apply_patch" => &[("path", "string")],
         "str_replace" => &[("replaceAll", "boolean"), ("expectUnique", "boolean")],
         "search_code" => &[
@@ -276,23 +277,51 @@ impl Tools {
         match e.name {
             "read_file" => {
                 let text = self.ws.inspect(path)?;
-                if (text.len() > self.limits.large_file_gate_bytes
-                    || text.lines().count() > self.limits.large_file_gate_lines)
+                let range = match (a.get("startLine"), a.get("endLine")) {
+                    (None, None) => 0..text.len(),
+                    (Some(start), Some(end)) => {
+                        let start = usize::try_from(start.as_u64().context("invalid startLine")?)?;
+                        let end = usize::try_from(end.as_u64().context("invalid endLine")?)?;
+                        ensure!(start > 0 && start <= end, "invalid line range");
+                        let mut lo = None;
+                        let mut hi = None;
+                        let mut offset = 0;
+                        for (i, line) in text.split_inclusive('\n').enumerate() {
+                            if i + 1 == start {
+                                lo = Some(offset);
+                            }
+                            offset += line.len();
+                            if i + 1 == end {
+                                hi = Some(offset);
+                                break;
+                            }
+                        }
+                        lo.context("startLine outside file")?..hi.context("endLine outside file")?
+                    }
+                    _ => bail!("provide both startLine and endLine"),
+                };
+                let excerpt = &text[range.clone()];
+                if (excerpt.len() > self.limits.large_file_gate_bytes
+                    || excerpt.lines().count() > self.limits.large_file_gate_lines)
                     && self.maps.get(path) != Some(&fixo_workspace::digest(text.as_bytes()))
                 {
                     return Ok("[Context-Budget Guard] Call extract_symbols or extract_imports before reading this large file.".into());
                 }
+                if excerpt.len() > 32_000 {
+                    return Ok("[Context-Budget Guard] Read a smaller range using startLine and endLine to avoid truncated content.".into());
+                }
                 if let Some((model, current, limit)) = &self.conversation {
                     let cap = (*limit as f64 * self.limits.predictive_budget_pct) as usize;
-                    if text.len() + current > cap
-                        && fixo_context::tokens::count(model, &text) + current > cap
+                    if excerpt.len().saturating_add(*current) > cap
+                        && fixo_context::tokens::count(model, excerpt).saturating_add(*current)
+                            > cap
                     {
                         return Ok("[Context-Budget Guard] This file exceeds the remaining context. Use extract_symbols, extract_imports or search_code.".into());
                     }
                 }
-                let text = self.ws.read(path)?;
+                self.ws.record_read(path, &text, range)?;
                 self.inspected.insert(path.into());
-                return Ok(text);
+                return Ok(excerpt.to_owned());
             }
             "list_dir" => {
                 let mut entries = self.ws.list(path)?;
@@ -305,7 +334,16 @@ impl Tools {
                 let outline = fixo_context::outline(path, &content, e.name == "extract_imports")?;
                 self.maps
                     .insert(path.into(), fixo_workspace::digest(content.as_bytes()));
-                return Ok(outline.join("\n"));
+                let kind = if e.name == "extract_imports" {
+                    "Imports"
+                } else {
+                    "Symbols"
+                };
+                return Ok(format!(
+                    "{kind} in {}\n{}",
+                    path.display(),
+                    outline.join("\n")
+                ));
             }
             "glob_files" | "search_code" => return search::find(&self.ws, &self.rules, a),
             "delete_file" => self.ws.delete(path)?,
@@ -384,6 +422,92 @@ mod tests {
             assert!(tools.execute(&call("delete_file", args.clone())).is_err());
             assert_eq!(tools.execute(&read)?, large);
         }
+        Ok(())
+    }
+    #[test]
+    fn typescript_symbols_imports_and_missing_paths_are_distinct() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut tools = Tools::new(root.path(), AgentMode::Explore, vec![])?;
+        let args = json!({"path":"mod.ts"});
+        for name in ["read_file", "extract_symbols", "extract_imports"] {
+            assert!(tools.execute(&call(name, args.clone())).is_err());
+        }
+        let source = "import {join} from 'node:path';\nexport class Foo {}\nexport interface Bar { x: number }\nexport function baz() {}\nexport const Q = 1;\n";
+        fs::write(root.path().join("mod.ts"), source)?;
+        let symbols = tools.execute(&call("extract_symbols", args.clone()))?;
+        let imports = tools.execute(&call("extract_imports", args.clone()))?;
+        for name in ["Symbols in mod.ts", "Foo", "Bar", "baz", "Q"] {
+            assert!(symbols.contains(name), "{name} missing in {symbols}");
+            assert!(!imports.contains(name));
+        }
+        assert!(
+            imports.contains("Imports in mod.ts")
+                && imports.contains("node:path")
+                && !symbols.contains("node:path")
+        );
+        assert_eq!(tools.execute(&call("read_file", args))?, source);
+        Ok(())
+    }
+    #[test]
+    fn range_reads_limit_edits_to_the_returned_snapshot() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut t = Tools::new(dir.path(), AgentMode::Build, vec!["a".into(), "b".into()])?;
+        let path = dir.path().join("a");
+        let original = format!("top\n你好\n{}", "bottom\n".repeat(6000));
+        fs::write(&path, &original)?;
+        t.execute(&call("extract_symbols", json!({"path":"a"})))?;
+        let full = t.execute(&call("read_file", json!({"path":"a"})))?;
+        assert!(full.contains("startLine") && !t.inspected.contains(Path::new("a")));
+        for args in [
+            json!({"path":"a","startLine":1}),
+            json!({"path":"a","startLine":0,"endLine":1}),
+            json!({"path":"a","startLine":2,"endLine":9999}),
+        ] {
+            assert!(t.execute(&call("read_file", args)).is_err());
+        }
+        let read = call("read_file", json!({"path":"a","startLine":2,"endLine":2}));
+        assert_eq!(t.execute(&read)?, "你好\n");
+        for c in [
+            call("delete_file", json!({"path":"a"})),
+            call("rename_file", json!({"from":"a","to":"b"})),
+            call("write_file", json!({"path":"a","content":"new"})),
+            call(
+                "str_replace",
+                json!({"path":"a","oldString":"top","newString":"changed"}),
+            ),
+            call(
+                "replace_range",
+                json!({"path":"a","startLine":"1","endLine":"1","content":"changed"}),
+            ),
+            call(
+                "apply_patch",
+                json!({"patch":"--- a/a\n+++ b/a\n@@ -1 +1 @@\n-top\n+changed\n"}),
+            ),
+            call(
+                "str_replace",
+                json!({"path":"a","oldString":"o","newString":"x".repeat(500_000),"replaceAll":true}),
+            ),
+        ] {
+            assert!(t.execute(&c).is_err(), "{}", c.name);
+            assert_eq!(fs::read_to_string(&path)?, original);
+        }
+        let edit = call(
+            "str_replace",
+            json!({"path":"a","oldString":"你好","newString":"hello"}),
+        );
+        assert!(t.draft(&edit, &[])?.is_some());
+        assert_eq!(fs::read_to_string(&path)?, original);
+        t.execute(&edit)?;
+        assert_eq!(
+            fs::read_to_string(&path)?,
+            original.replace("你好", "hello")
+        );
+        assert!(
+            t.execute(&call("delete_file", json!({"path":"a"})))
+                .is_err()
+        );
+        t.ws.undo()?;
+        assert_eq!(fs::read_to_string(&path)?, original);
         Ok(())
     }
     #[test]

@@ -40,22 +40,21 @@ impl Screen {
         let mut picker = Picker::default();
         loop {
             let found = picker.matching(rows);
-            let visible = found
-                .iter()
-                .map(|&i| ListItem::new(fixo_telemetry::display_text(&rows[i])))
-                .collect::<Vec<_>>();
             let mut state =
                 ListState::default().with_selected((!found.is_empty()).then_some(picker.at));
             t.draw(|f| {
+                let area = f.area();
+                let header = format!(" {title}   Search   {}▏", picker.query);
+                let lines = wrap(&header, usize::from(area.width.max(1)));
+                let height = (lines.len() as u16).clamp(1, (area.height / 3).max(1));
                 let [bar, body, help] = Layout::vertical([
-                    Constraint::Length(1),
+                    Constraint::Length(height),
                     Constraint::Min(1),
                     Constraint::Length(1),
                 ])
                 .areas(f.area());
                 f.render_widget(
-                    Paragraph::new(format!(" {title}   Search   {}▏", picker.query))
-                        .style(Style::default().fg(Color::Cyan)),
+                    Paragraph::new(lines.join("\n")).style(Style::default().fg(Color::Cyan)),
                     bar,
                 );
                 let block = Block::default()
@@ -64,6 +63,11 @@ impl Screen {
                 if found.is_empty() {
                     f.render_widget(Paragraph::new("No matches").block(block), body)
                 } else {
+                    let width = usize::from(body.width.saturating_sub(4).max(1));
+                    let visible = found.iter().map(|&i| {
+                        let text = fixo_telemetry::display_text(&rows[i]);
+                        ListItem::new(wrap(&text, width).join("\n"))
+                    });
                     let list = List::new(visible)
                         .block(block)
                         .highlight_symbol("› ")

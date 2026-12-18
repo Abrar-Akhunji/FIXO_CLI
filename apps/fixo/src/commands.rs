@@ -1,7 +1,7 @@
 //! Local commands never send their arguments or session data to a provider.
 use super::*;
 use fixo_core::Message;
-pub const HELP: &str = "Sessions   /new  /sessions  /resume [ID]  /continue  /rename NAME  /snapshot [NAME]  /rewind TURN  /log  /stats  /runs  /jobs [ID]  /show-run [ID]  /usage  /compact  /context  /context-window\nWorkspace  /diff [ID]  /undo [ID]  /view PATH  /index  /map [QUERY]  /find QUERY  /explain QUERY  /select PATH  /unselect  /memory  /remember NOTE  /forget confirm  /todo help  /skills [use ID|show ID|clear]  /mcp list  /trust  /test  /review  /fix-tests  /fix-ci\nAgent      /model NAME  /model-routing [TIER MODEL]  /providers [use ID MODEL]  /image PATH  /loop 30s PROMPT  /mode PLAN|BUILD|EXPLORE|SCOUT  /plan TASK  /view-plan  /run-plan REVISION\nTerminal   /history clear  /theme  /variant  /pastes  /edit ID  /telemetry [on|off]  /clear  /doctor  /help  /exit";
+pub const HELP: &str = "Sessions   /new  /session [list|load ID|new|rename ID NAME|delete ID confirm]  /sessions  /resume [ID or label]  /continue  /rename NAME  /snapshot [NAME]  /rewind TURN  /log  /stats  /runs  /jobs [ID]  /show-run [ID]  /usage  /compact  /context  /context-window\nWorkspace  /diff [ID]  /undo [ID]  /view PATH  /index  /map [QUERY]  /find QUERY  /explain QUERY  /select PATH  /unselect  /memory  /remember NOTE  /forget confirm  /todo help  /skills [use ID|show ID|clear]  /mcp list  /trust  /test  /review  /fix-tests  /fix-ci\nAgent      /model NAME  /model-routing [TIER MODEL]  /providers [use ID MODEL]  /image PATH  /loop 30s PROMPT  /mode PLAN|BUILD|EXPLORE|SCOUT  /plan TASK  /view-plan  /run-plan REVISION\nTerminal   /history clear  /theme  /variant  /pastes  /edit ID  /telemetry [on|off]  /clear  /doctor  /help  /exit";
 impl Client<'_> {
     pub(super) fn complete_paths(&self, prefix: &str) -> Vec<String> {
         let directory = prefix.rsplit_once('/').map_or(".", |(folder, _)| folder);
@@ -211,6 +211,43 @@ impl Client<'_> {
         }
         Ok(self.store.session(self.root, arg)?.0)
     }
+    pub(super) fn display_session(row: &Value) -> String {
+        let title = row["label"]
+            .as_str()
+            .or_else(|| row["title"].as_str().filter(|s| !s.is_empty()))
+            .unwrap_or("Untitled");
+        let kind = row["outcome"]
+            .as_str()
+            .unwrap_or(if row["imported"] == true {
+                "imported"
+            } else {
+                "snapshot"
+            });
+        display_text(&format!(
+            "{title}   {}   {} messages   {kind}   {}",
+            row["model"].as_str().unwrap_or_default(),
+            row["messages"],
+            row["id"].as_str().unwrap_or_default()
+        ))
+    }
+    pub(super) fn restore_screen(&self, screen: &mut fixo_tui::Screen, id: &str) -> Result<()> {
+        let (id, history) = self.store.session(self.root, id)?;
+        screen.clear();
+        screen.push(&display_text(&format!(
+            "Resumed {id} · {} messages",
+            history.len()
+        )));
+        for m in history.iter().rev().take(40).rev() {
+            match m {
+                Message::User { text } => screen.push(&display_text(&format!("› {text}"))),
+                Message::Assistant { reply } if !reply.text.is_empty() => {
+                    screen.push(&display_text(&reply.text))
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
     pub(super) fn session_command(
         &self,
         cmd: &str,
@@ -219,19 +256,47 @@ impl Client<'_> {
     ) -> Result<String> {
         let db = &self.store;
         let root = self.root;
+        if cmd == "/session" {
+            let (action, value) = arg.split_once(' ').unwrap_or((arg, ""));
+            let value = value.trim();
+            match action {
+                "" | "list" if value.is_empty() => {}
+                "new" if value.is_empty() => {
+                    *resume = None;
+                    return Ok("New conversation".into());
+                }
+                "load" if !value.is_empty() => {
+                    return self.session_command("/resume", value, resume);
+                }
+                "rename" => {
+                    let (target, label) = value
+                        .split_once(' ')
+                        .context("use /session rename ID NAME")?;
+                    db.label(root, target, label)?;
+                    return Ok(format!("Renamed {target}"));
+                }
+                "delete" => {
+                    let id = value
+                        .strip_suffix(" confirm")
+                        .context("use /session delete FULL_ID confirm")?;
+                    db.delete_session(root, id)?;
+                    if resume.as_deref() == Some(id) {
+                        *resume = None;
+                    }
+                    return Ok(format!("Deleted session {id}"));
+                }
+                _ => bail!(
+                    "use /session list, load ID, new, rename ID NAME or delete FULL_ID confirm"
+                ),
+            }
+        }
         if matches!(cmd, "/sessions" | "/session" | "/runs") {
             let mut lines = vec![];
             for row in db.sessions(root)? {
                 if cmd == "/runs" && row["outcome"].is_null() {
                     continue;
                 }
-                lines.push(format!(
-                    "{}   {}   {}   {}",
-                    row["id"].as_str().unwrap_or_default(),
-                    row["model"].as_str().unwrap_or_default(),
-                    row["outcome"].as_str().unwrap_or("snapshot"),
-                    row["label"].as_str().unwrap_or_default()
-                ));
+                lines.push(Self::display_session(&row));
             }
             return Ok(if lines.is_empty() {
                 "No sessions".into()

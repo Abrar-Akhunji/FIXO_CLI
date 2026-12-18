@@ -54,6 +54,19 @@ fn receive(master: &mut File, expected: &str) -> Result<String> {
 fn fullscreen_switches_buffers_cancels_picker_and_restores_terminal() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
+    let backup = {
+        let db = fixo_storage::Store::open(&root.join(".state"))?;
+        db.begin_run(
+            root,
+            "fixture-parent",
+            None,
+            "test",
+            &[fixo_core::Message::User {
+                text: "remembered-content".into(),
+            }],
+        )?;
+        db.snapshot(root, "fixture-parent", None, "Saved topic")?
+    };
     let mut master = File::from(openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)?);
     grantpt(&master)?;
     unlockpt(&master)?;
@@ -96,6 +109,24 @@ fn fullscreen_switches_buffers_cancels_picker_and_restores_terminal() -> Result<
     );
     master.write_all(b"\x1b")?;
     receive(&mut master, "Alt+Enter")?;
+    // A differential terminal renderer may emit a label in multiple cursor
+    // moves. Synchronize on the picker footer, then check state in storage.
+    master.write_all(b"/session\r")?;
+    receive(&mut master, "close")?;
+    master.write_all(b"\rsaved\r")?;
+    receive(&mut master, "Alt+Enter")?;
+    master.write_all(b"/session\r")?;
+    receive(&mut master, "close")?;
+    master.write_all(b"rename\r")?;
+    receive(&mut master, "/rename")?;
+    master.write_all(b"Revised\r")?;
+    receive(&mut master, "Renamed")?;
+    master.write_all(b"/session\r")?;
+    receive(&mut master, "close")?;
+    master.write_all(b"delete\rrevised\r")?;
+    receive(&mut master, "permanently")?;
+    master.write_all(b"\r")?;
+    receive(&mut master, "Alt+Enter")?;
     master.write_all(b"/sessions\r")?;
     receive(&mut master, "close")?;
     master.write_all(b"\x1b")?;
@@ -124,6 +155,7 @@ fn fullscreen_switches_buffers_cancels_picker_and_restores_terminal() -> Result<
         "history-{}",
         fixo_workspace::digest(root.canonicalize()?.as_os_str().as_encoded_bytes())
     );
+    assert_eq!(db.session(root, "Revised")?.0, backup);
     let history = db.preference(&key)?.to_string();
     ensure!(
         history.contains("/providers")
@@ -148,11 +180,18 @@ fn fullscreen_edits_require_deliberate_local_approval() -> Result<()> {
     ] {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path();
+        let mut edit = reply(
+            "write_file",
+            json!({"path":"review.txt","content":"controlled"}),
+        );
+        edit["choices"][0]["message"]["tool_calls"][0]["id"] = json!("edit2");
+        edit["_required_text"] = json!("User selected option 2: Plain text");
         let (endpoint, server) = serve(vec![
             reply(
-                "write_file",
-                json!({"path":"review.txt","content":"controlled"}),
+                "ask_user_question",
+                json!({"question":"Choose the format","options":["Markdown","Plain text"]}),
             ),
+            edit,
             message("finished"),
         ])?;
         let mut master = File::from(openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)?);
@@ -189,6 +228,8 @@ fn fullscreen_edits_require_deliberate_local_approval() -> Result<()> {
         );
         receive(&mut master, "Alt+Enter")?;
         master.write_all(b"create a note\r")?;
+        receive(&mut master, "Markdown")?;
+        master.write_all(b"\x1b[B\r")?;
         receive(&mut master, "review.txt")?;
         ensure!(!root.join("review.txt").exists());
         master.write_all(keys)?;

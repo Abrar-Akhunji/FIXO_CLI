@@ -15,6 +15,15 @@ pub fn new_id() -> String {
     Uuid::new_v4().to_string()
 }
 
+fn valid_label(text: &str) -> bool {
+    let text = text.trim();
+    !text.is_empty()
+        && text.encode_utf16().count() <= 64
+        && text
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'))
+}
+
 pub struct Store {
     db: Connection,
 }
@@ -209,6 +218,30 @@ impl Store {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        // Exact IDs and unambiguous prefixes take priority over labels.
+        if matches.is_empty() && valid_label(prefix) {
+            let mut labels=self.db.prepare("SELECT s.id,l.label FROM sessions s JOIN labels l ON l.id=s.id WHERE s.workspace=?")?;
+            let folded = prefix.trim().to_lowercase();
+            let mut candidate = None;
+            let mut rows = labels.query([workspace(cwd)?])?;
+            while let Some(row) = rows.next()? {
+                if row.get::<_, String>(1)?.to_lowercase() == folded {
+                    ensure!(
+                        candidate.is_none(),
+                        "ambiguous session label, use the session ID"
+                    );
+                    candidate = Some(row.get::<_, String>(0)?);
+                }
+            }
+            if let Some(id) = candidate {
+                let history: String = self.db.query_row(
+                    "SELECT history FROM sessions WHERE workspace=? AND id=?",
+                    params![workspace(cwd)?, id],
+                    |r| r.get(0),
+                )?;
+                return Ok((id, serde_json::from_str(&history)?));
+            }
+        }
         let (id, data) = matches
             .first()
             .context("session not found in this workspace")?;
@@ -227,9 +260,44 @@ impl Store {
             .collect::<rusqlite::Result<Vec<String>>>()?)
     }
     pub fn sessions(&self, cwd: &Path) -> Result<Vec<Value>> {
-        let mut stmt=self.db.prepare("SELECT s.id,s.parent,s.model,s.updated,l.label,json_extract(s.outcome,'$.outcome') FROM sessions s LEFT JOIN labels l ON l.id=s.id WHERE workspace=? ORDER BY updated DESC,s.rowid DESC LIMIT 100")?;
-        let rows=stmt.query_map([workspace(cwd)?],|r|Ok(json!({"id":r.get::<_,String>(0)?,"parent":r.get::<_,Option<String>>(1)?,"model":r.get::<_,Option<String>>(2)?,"updated":r.get::<_,i64>(3)?,"label":r.get::<_,Option<String>>(4)?,"outcome":r.get::<_,Option<String>>(5)?})))?;
+        let mut stmt=self.db.prepare(
+            "SELECT s.id,s.parent,s.model,s.updated,l.label,json_extract(s.outcome,'$.outcome'),
+             json_array_length(s.history), s.original IS NOT NULL,
+             CASE WHEN s.original IS NULL THEN substr(json_extract(s.history,'$[0].text'),1,128) END
+             FROM sessions s LEFT JOIN labels l ON l.id=s.id WHERE workspace=? ORDER BY updated DESC,s.rowid DESC LIMIT 100"
+        )?;
+        let rows=stmt.query_map([workspace(cwd)?],|r|{
+            let title=r.get::<_,Option<String>>(8)?.map(|s|s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(64).collect::<String>());
+            Ok(json!({"id":r.get::<_,String>(0)?,"parent":r.get::<_,Option<String>>(1)?,"model":r.get::<_,Option<String>>(2)?,"updated":r.get::<_,i64>(3)?,"label":r.get::<_,Option<String>>(4)?,"outcome":r.get::<_,Option<String>>(5)?, "messages":r.get::<_,i64>(6)?,"imported":r.get::<_,bool>(7)?,"title":title}))
+        })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+    /// Delete one explicitly named native record. Keep independent descendants
+    /// and never discard an outstanding undo journal or an imported original.
+    pub fn delete_session(&self, cwd: &Path, id: &str) -> Result<()> {
+        let project = workspace(cwd)?;
+        let tx = self.db.unchecked_transaction()?;
+        let count = tx.execute(
+            "DELETE FROM sessions WHERE id=?1 AND workspace=?2 AND original IS NULL
+             AND json_extract(outcome,'$.reason') IS NOT 'unfinished run'
+             AND NOT EXISTS (SELECT 1 FROM changes WHERE id=?1 AND body!='{}')",
+            params![id, project],
+        )?;
+        ensure!(
+            count == 1,
+            "use an exact native session ID in this workspace with no unfinished run or outstanding undo data"
+        );
+        tx.execute("DELETE FROM labels WHERE id=?", [id])?;
+        tx.execute(
+            "DELETE FROM changes WHERE id=? AND workspace=?",
+            params![id, project],
+        )?;
+        tx.execute(
+            "UPDATE sessions SET parent=NULL WHERE parent=? AND workspace=?",
+            params![id, project],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
     pub fn report(&self, cwd: &Path, prefix: &str) -> Result<RunResult> {
         let (id, _) = self.session(cwd, prefix)?;
@@ -244,8 +312,8 @@ impl Store {
     }
     pub fn label(&self, cwd: &Path, prefix: &str, label: &str) -> Result<()> {
         ensure!(
-            !label.trim().is_empty() && label.len() <= 160,
-            "supply a label up to 160 bytes"
+            valid_label(label),
+            "use 1 to 64 letters, numbers, spaces, dots, dashes or underscores"
         );
         let (id, _) = self.session(cwd, prefix)?;
         self.db.execute(
@@ -282,7 +350,10 @@ impl Store {
         history: &[Message],
         label: &str,
     ) -> Result<String> {
-        ensure!(label.len() <= 160, "label too long");
+        ensure!(
+            label.is_empty() || valid_label(label),
+            "invalid snapshot label"
+        );
         let tx = self.db.unchecked_transaction()?;
         let id = new_id();
         let count=tx.execute("INSERT INTO sessions(id,workspace,parent,model,history) SELECT ?,workspace,id,model,? FROM sessions WHERE id=? AND workspace=?",params![id,serde_json::to_string(history)?,parent,workspace(cwd)?])?;
@@ -397,6 +468,17 @@ impl Store {
                     "conflicting session id, import rolled back"
                 );
             }
+            if inserted == 1
+                && let Some(label) = row.original["label"]
+                    .as_str()
+                    .or_else(|| row.original["snapshot"]["label"].as_str())
+                    .filter(|s| valid_label(s))
+            {
+                tx.execute(
+                    "INSERT INTO labels VALUES(?,?)",
+                    params![row.id, label.trim()],
+                )?;
+            }
             added += inserted;
         }
         tx.execute(
@@ -445,6 +527,14 @@ fn discover(home: &Path) -> Result<Vec<Legacy>> {
         let original: Value = serde_json::from_slice(&fs::read(&path)?)
             .with_context(|| format!("invalid session {}", path.display()))?;
         let snapshot = original["kind"] == "fixo-cli-session";
+        ensure!(
+            original.get("kind").is_none() || snapshot,
+            "wrong legacy snapshot kind"
+        );
+        ensure!(
+            !snapshot || original.get("version").is_none_or(|v| v == 1),
+            "unsupported snapshot version"
+        );
         let id = original[if snapshot { "id" } else { "sessionId" }]
             .as_str()
             .filter(|id| !id.is_empty())
@@ -555,6 +645,8 @@ mod tests {
             "paired"
         );
         assert_eq!(store.session(root, "abc")?.1.len(), 1);
+        assert_eq!(store.session(root, "PAIRED")?.0, "abc");
+        assert!(store.delete_session(root, "abc").is_err());
         store.rollback()?;
         store.import_once(root)?;
         assert_eq!(store.imported()?, 0);
@@ -625,5 +717,74 @@ fn interrupted_session_keeps_last_complete_group() -> Result<()> {
     assert!(db.checkpoint(root, &id, &messages).is_err());
     assert!(db.finish(root, &id, &messages, &result).is_err());
     assert_eq!(db.report(root, &id)?.exit_code(), 130);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn labels_and_snapshot_removal_are_confined_to_the_exact_workspace() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let other = tempfile::tempdir()?;
+    let dir = root.path();
+    let store = Store::open(dir)?;
+    let messages = vec![Message::User {
+        text: "First topic".into(),
+    }];
+    store.begin_run(dir, "parent", None, "model", &messages)?;
+    let a = store.snapshot(dir, "parent", None, "One")?;
+    let b = store.snapshot(dir, &a, None, "Two")?;
+    assert_eq!(store.sessions(dir)?[0]["id"], b);
+    assert_eq!(store.sessions(dir)?[0]["messages"], 1);
+    assert_eq!(store.sessions(dir)?[0]["title"], "First topic");
+    assert!(store.session(other.path(), "one").is_err());
+    for name in [
+        "",
+        "x/y",
+        "x\\y",
+        "x; command",
+        "x$y",
+        "name\nhint",
+        "x\u{1b}",
+        "x@y",
+        &"z".repeat(65),
+    ] {
+        assert!(store.label(dir, &a, name).is_err());
+    }
+    store.label(dir, &a, "  Résumé 事务-1.2_a  ")?;
+    assert_eq!(store.session(dir, "résumé 事务-1.2_a")?.0, a);
+    store.label(dir, &b, "résumé 事务-1.2_a")?;
+    assert!(store.session(dir, "RÉSUMÉ 事务-1.2_a").is_err());
+    assert!(store.delete_session(other.path(), &a).is_err());
+    assert!(store.delete_session(dir, &a[..8]).is_err());
+    assert!(store.delete_session(dir, "parent").is_err());
+    store.save_changes(dir, &a, &json!({"file":"undo data"}))?;
+    assert!(store.delete_session(dir, &a).is_err());
+    store.save_changes(dir, &a, &json!({}))?;
+    store.delete_session(dir, &a)?;
+    assert!(store.session(dir, &a).is_err());
+    assert_eq!(store.session(dir, "résumé 事务-1.2_a")?.0, b);
+    assert!(store.sessions(dir)?[0]["parent"].is_null());
+    assert_eq!(store.session(dir, &b)?.1.len(), 1);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn invalid_snapshot_version_or_kind_cannot_enter_native_history() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::create_dir(root.join("sessions"))?;
+    let file = root.join("sessions/saved.json");
+    let mut store = Store::open(root)?;
+    for (kind, version) in [
+        ("different", 1),
+        ("fixo-cli-session", 2),
+        ("fixo-cli-session", 1),
+    ] {
+        fs::write(&file,json!({"kind":kind,"version":version,"id":"example","cwd":root,"conversation":[{"role":"user","content":"test"}],"label":"Label"}).to_string())?;
+        let ok = kind == "fixo-cli-session" && version == 1;
+        assert_eq!(store.import(root).is_ok(), ok);
+        assert_eq!(store.session(root, "Label").is_ok(), ok);
+    }
     Ok(())
 }

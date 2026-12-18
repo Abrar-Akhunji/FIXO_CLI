@@ -311,7 +311,7 @@ impl Client<'_> {
         mode: AgentMode,
         cancel: &CancellationToken,
         emit: &fixo_core::Publish<'_>,
-        approvals: Option<tokio::sync::mpsc::Sender<fixo_core::EditPrompt>>,
+        approvals: Option<tokio::sync::mpsc::Sender<fixo_core::LocalPrompt>>,
     ) -> Result<RunResult> {
         let routes = self.routes()?;
         let tier = self.args.tier.as_deref().unwrap_or("default");
@@ -470,7 +470,11 @@ impl Client<'_> {
         let mut resume = self.args.resume.clone();
         if let Some(id) = &resume {
             let (id, history) = self.store.session(self.root, id)?;
-            screen.push(&format!("Resumed {id} · {} messages", history.len()));
+            if inline {
+                screen.push(&format!("Resumed {id} · {} messages", history.len()));
+            } else {
+                self.restore_screen(&mut screen, &id)?;
+            }
             resume = Some(id);
         }
         let mut mode = self.args.mode;
@@ -506,36 +510,65 @@ impl Client<'_> {
             }
             let (cmd, arg) = input.split_once(' ').unwrap_or((input, ""));
             if !inline && matches!(cmd, "/sessions" | "/session" | "/resume") && arg.is_empty() {
-                let items = self.store.sessions(self.root)?;
-                let rows = items
-                    .iter()
-                    .map(|v| {
-                        format!(
-                            "{}  {}  {}  {}",
-                            v["label"].as_str().unwrap_or("Untitled"),
-                            v["model"].as_str().unwrap_or_default(),
-                            v["outcome"].as_str().unwrap_or("snapshot"),
-                            v["id"].as_str().unwrap_or_default()
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                if let Some(i) = screen.choose("Resume session", &rows)? {
-                    let id = items[i]["id"].as_str().context("missing id")?;
-                    let (_, history) = self.store.session(self.root, id)?;
-                    screen.clear();
-                    screen.push(&format!("Resumed {id}"));
-                    for m in history.iter().rev().take(40).rev() {
-                        match m {
-                            fixo_core::Message::User { text } => {
-                                screen.push(&display_text(&format!("› {text}")))
-                            }
-                            fixo_core::Message::Assistant { reply } if !reply.text.is_empty() => {
-                                screen.push(&display_text(&reply.text))
-                            }
-                            _ => {}
+                let mut deleting = false;
+                if cmd == "/session" {
+                    let actions = [
+                        "Resume session",
+                        "New conversation",
+                        "Rename current session",
+                        "Delete saved session",
+                    ]
+                    .map(str::to_owned);
+                    match screen.choose("Sessions", &actions)? {
+                        None => continue,
+                        Some(1) => {
+                            resume = None;
+                            screen.clear();
+                            screen.push("New conversation");
+                            continue;
                         }
+                        Some(2) => {
+                            if resume.is_some() {
+                                screen.prefill("/rename ".into())
+                            } else {
+                                screen.push("Resume a conversation first")
+                            }
+                            continue;
+                        }
+                        Some(3) => deleting = true,
+                        _ => {}
                     }
-                    resume = Some(id.to_owned());
+                }
+                let items = self.store.sessions(self.root)?;
+                let rows = items.iter().map(Self::display_session).collect::<Vec<_>>();
+                let label = if deleting {
+                    "Delete saved session"
+                } else {
+                    "Resume session"
+                };
+                if let Some(i) = screen.choose(label, &rows)? {
+                    let id = items[i]["id"].as_str().context("missing id")?;
+                    if deleting {
+                        let options = [
+                            "Keep session".to_owned(),
+                            format!("Delete {id} permanently"),
+                        ];
+                        if screen.choose("Confirm deletion", &options)? == Some(1) {
+                            match self.store.delete_session(self.root, id) {
+                                Err(e) => screen.push(&display_text(&e.to_string())),
+                                Ok(()) => {
+                                    if resume.as_deref() == Some(id) {
+                                        resume = None;
+                                        screen.clear();
+                                    }
+                                    screen.push("Deleted session");
+                                }
+                            }
+                        }
+                    } else {
+                        self.restore_screen(&mut screen, id)?;
+                        resume = Some(id.to_owned());
+                    }
                 }
                 continue;
             }
@@ -631,7 +664,17 @@ impl Client<'_> {
                     "/sessions" | "/session" | "/resume" | "/continue" | "/runs" | "/show-run"
                     | "/jobs" | "/log" | "/usage" | "/stats" | "/snapshot" | "/rewind"
                     | "/rename" | "/diff" | "/undo" | "/context" | "/context-window" => {
-                        self.session_command(cmd, arg, &mut resume)?
+                        let response = self.session_command(cmd, arg, &mut resume)?;
+                        if !inline
+                            && (matches!(cmd, "/resume" | "/continue")
+                                || cmd == "/session" && arg.starts_with("load "))
+                            && let Some(id) = &resume
+                        {
+                            self.restore_screen(&mut screen, id)?;
+                            String::new()
+                        } else {
+                            response
+                        }
                     }
                     "/mcp" => {
                         ensure!(
@@ -768,7 +811,9 @@ impl Client<'_> {
             })();
             match local {
                 Ok(Some(s)) => {
-                    screen.push(&display_text(&s));
+                    if !s.is_empty() {
+                        screen.push(&display_text(&s));
+                    }
                     continue;
                 }
                 Err(e) => {
@@ -787,12 +832,7 @@ impl Client<'_> {
             } else {
                 vec![]
             };
-            let prompts = if timer || self.policy.isolate && self.policy.profile != Profile::Devbox
-            {
-                None
-            } else {
-                screen.approvals()
-            };
+            let prompts = if timer { None } else { screen.approvals() };
             let work = self.task(
                 repair.as_deref().unwrap_or(input),
                 if timer { None } else { resume.as_deref() },

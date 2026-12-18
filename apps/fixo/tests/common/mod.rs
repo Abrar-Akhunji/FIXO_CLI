@@ -54,12 +54,14 @@ pub fn serve(responses: Vec<Value>) -> Result<(String, thread::JoinHandle<Result
                 );
             }
             let mut auth = vec![];
+            let mut headers = vec![];
             loop {
                 line.clear();
                 ensure!(reader.read_line(&mut line)? > 0, "unexpected eof");
                 if line.trim().is_empty() {
                     break;
                 }
+                headers.push(line.trim().to_ascii_lowercase());
                 if line.to_ascii_lowercase().starts_with("authorization:")
                     || line.to_ascii_lowercase().starts_with("x-api-key:")
                 {
@@ -80,6 +82,55 @@ pub fn serve(responses: Vec<Value>) -> Result<(String, thread::JoinHandle<Result
             };
             if let Some(expected) = response["_auth"].as_str() {
                 ensure!(auth == [expected], "unexpected credential");
+            }
+            if let Some(name) = response["_provider"].as_str() {
+                let has = |s: &str| headers.iter().any(|item| item == s);
+                ensure!(
+                    has("anthropic-version: 2023-06-01") == (name == "anthropic"),
+                    "wrong protocol version for {name}"
+                );
+                let branded = matches!(name, "zen" | "openrouter" | "nvidia");
+                ensure!(
+                    has("x-title: fixo cli") == branded
+                        && has("http-referer: https://github.com/abrar-akhunji/fixo_cli")
+                            == branded,
+                    "incorrect client identity"
+                );
+                ensure!(
+                    has("x-billing-invoke-origin: fixo cli") == (name == "nvidia"),
+                    "incorrect provider origin"
+                );
+                ensure!(
+                    has("x-cerebras-3rd-party-integration: fixo-cli") == (name == "cerebras"),
+                    "incorrect integration header"
+                );
+            }
+            if let Some(id) = response["_result_id"].as_str() {
+                let last = req["messages"]
+                    .as_array()
+                    .and_then(|rows| rows.last())
+                    .ok_or_else(|| anyhow::anyhow!("no tool results"))?;
+                let text = if response["_anthropic"] == true {
+                    let block = &last["content"][0];
+                    ensure!(
+                        last["role"] == "user"
+                            && block["type"] == "tool_result"
+                            && block["tool_use_id"] == id,
+                        "invalid messages tool result"
+                    );
+                    &block["content"]
+                } else {
+                    ensure!(
+                        last["role"] == "tool" && last["tool_call_id"] == id,
+                        "invalid chat tool result"
+                    );
+                    &last["content"]
+                };
+                ensure!(
+                    text.as_str()
+                        .is_some_and(|s| s.contains("from-native-file")),
+                    "tool did not return file content"
+                );
             }
             if let Some(expected) = response["_tool"].as_str() {
                 if response["_anthropic"] == true {

@@ -83,6 +83,7 @@ pub struct Workspace {
     pub warning: Option<String>,
     root: PathBuf,
     reads: HashMap<PathBuf, String>,
+    read_ranges: HashMap<PathBuf, std::ops::Range<usize>>,
     pub changes: BTreeMap<PathBuf, Change>,
 }
 fn mode(file: &Path) -> Result<Option<u32>> {
@@ -113,6 +114,7 @@ impl Workspace {
             warning: None,
             root,
             reads: HashMap::new(),
+            read_ranges: HashMap::new(),
             changes: BTreeMap::new(),
         })
     }
@@ -255,6 +257,18 @@ impl Workspace {
     }
     pub fn read(&mut self, path: &Path) -> Result<String> {
         let s = self.inspect(path)?;
+        self.record_read(path, &s, 0..s.len())?;
+        Ok(s)
+    }
+    /// Record exactly the snapshot used for the tool result. The full digest
+    /// protects against stale writes even when only a few lines were shown.
+    pub fn record_read(
+        &mut self,
+        path: &Path,
+        s: &str,
+        range: std::ops::Range<usize>,
+    ) -> Result<()> {
+        ensure!(s.get(range.clone()).is_some(), "invalid read range");
         let hash = digest(s.as_bytes());
         if let Some(old) = self.changes.get(path) {
             ensure!(
@@ -263,7 +277,12 @@ impl Workspace {
             );
         }
         self.reads.insert(path.into(), hash);
-        Ok(s)
+        if range == (0..s.len()) {
+            self.read_ranges.remove(path);
+        } else {
+            self.read_ranges.insert(path.to_owned(), range);
+        }
+        Ok(())
     }
     pub fn list(&self, path: &Path) -> Result<Vec<PathBuf>> {
         let mut items = vec![];
@@ -310,6 +329,16 @@ impl Workspace {
             );
             let s = fs::read_to_string(&file)?;
             ensure!(&digest(s.as_bytes()) == seen, "stale edit, read again");
+            if let Some(range) = self.read_ranges.get(path) {
+                let prefix = s.get(..range.start).context("invalid read prefix")?;
+                let suffix = s.get(range.end..).context("invalid read suffix")?;
+                ensure!(
+                    content.len() >= prefix.len() + suffix.len()
+                        && content.starts_with(prefix)
+                        && content.ends_with(suffix),
+                    "edit outside the last read range, read the affected lines first"
+                );
+            }
             if s == content {
                 return Ok(());
             }
@@ -361,7 +390,13 @@ impl Workspace {
             tmp.persist_noclobber(&file)?;
         }
         let hash = digest(content.as_bytes());
-        self.reads.insert(path.into(), hash.clone());
+        // A successful edit can shift line numbers. Require another range
+        // read before making a second edit to a partially inspected file.
+        if self.read_ranges.remove(path).is_some() {
+            self.reads.remove(path);
+        } else {
+            self.reads.insert(path.into(), hash.clone());
+        }
         let record = self.changes.entry(path.into()).or_insert(Change {
             before,
             original_mode,
@@ -379,6 +414,10 @@ impl Workspace {
             "cannot delete while drafting"
         );
         self.ensure_editable(path)?;
+        ensure!(
+            !self.read_ranges.contains_key(path),
+            "read the whole file before deleting it"
+        );
         let before = self.current(path)?;
         let file = self.resolve(path)?;
         let original_mode = mode(&file)?;
@@ -407,6 +446,10 @@ impl Workspace {
         );
         self.ensure_editable(from)?;
         self.ensure_editable(to)?;
+        ensure!(
+            !self.read_ranges.contains_key(from),
+            "read the whole file before renaming it"
+        );
         let source = self.resolve(from)?;
         let target = self.resolve(to)?;
         ensure!(!target.try_exists()?, "rename destination exists");
@@ -442,9 +485,20 @@ impl Workspace {
     }
     pub fn replace(&mut self, path: &Path, old: &str, new: &str, all: bool) -> Result<()> {
         let s = self.current(path)?;
+        ensure!(!old.is_empty(), "empty replacement target");
+        let occurrences = s.matches(old).count();
         ensure!(
-            !old.is_empty() && s.contains(old) && (all || s.matches(old).count() == 1),
+            occurrences > 0 && (all || occurrences == 1),
             "replacement target is absent or ambiguous"
+        );
+        let expanded = s.len().saturating_add(
+            new.len()
+                .saturating_sub(old.len())
+                .saturating_mul(occurrences),
+        );
+        ensure!(
+            expanded <= 500_000,
+            "replacement exceeds the text file limit"
         );
         self.write(
             path,
@@ -603,6 +657,7 @@ impl Workspace {
         }
         self.changes.clear();
         self.reads.clear();
+        self.read_ranges.clear();
         Ok(())
     }
 }
