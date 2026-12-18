@@ -48,7 +48,15 @@ fixo-rs --resume SESSION_ID "Which paths did you inspect?"
 fixo-rs undo SESSION_ID
 ```
 
-Use the full executable path if it is outside PATH. Supply the actual revision returned by the plan viewer. You can start the terminal with no arguments or request scrolling mode with `--inline`.
+Use the full executable path if it is outside PATH. Supply the actual revision returned by the plan viewer. After installing, open a terminal in a project directory and run `fixo-rs`. Running `doctor` or `--version` prints information and exits.
+
+### Open the interactive terminal
+
+- Run `fixo-rs -i` to request the full-screen UI explicitly. Add a quoted task to open it as an editable draft. Even a draft like `/exit` waits for Enter. A task without `-i` runs once.
+- With an empty prompt, press F1 or type `/` and Enter to search commands. Use the arrow keys and Enter to insert a command, add any arguments and press Enter to run it. Tab completes commands and `@` paths. Alt+Enter inserts a newline.
+- F2 or `/providers use` opens the provider picker. Enter a model ID after the provider name. Applying the change starts a new conversation. For persistent defaults use `fixo-rs setup` in your shell. Use `fixo-rs provider login ID` for credentials. Keep keys out of chat.
+- F3 or `/sessions` opens saved sessions. F4 or `/mode` selects the agent mode. Press Esc to close a picker. `/clear` clears the display and paste attachments. `/new` also starts a fresh conversation.
+- Use `--inline`, `FIXO_UI=inline` or `FIXO_UI=readline` for a scrolling prompt. Redirected input or output selects inline mode automatically. The `-i` flag overrides the environment preference and requires a terminal on both stdin and stdout. It cannot be combined with `--inline`, `--json`, `--jsonl`, `--diagnose` or `--task`.
 
 - The model can read ordinary project files and send their content to the chosen provider. Hidden files and selected sensitive names are filtered. Treat the preview as suitable only for trusted test projects.
 - Use `--allow-edit` for each exact relative filename you authorize for the invocation. A rename needs both paths. In full-screen BUILD, an edit without a grant opens a review with Deny selected. You can approve once or allow the same operation on the displayed paths for this task. Use Page Up and Page Down for the bounded preview. Scheduled tasks, workers, pipelines and inline mode cannot prompt. Executing a saved plan still requires explicit file grants. Use `--syntax-check block` to reject parser errors before writing. The default warns. `--yes` does not expand access.

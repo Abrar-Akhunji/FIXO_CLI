@@ -213,8 +213,12 @@ struct Args {
     /// Store recent single-line prompts for this workspace for Ctrl+R.
     #[arg(long)]
     save_history: bool,
+    /// Use a scrolling prompt instead of the full-screen terminal.
     #[arg(long)]
     inline: bool,
+    /// Open the full-screen editor with an optional draft. Press Enter to submit.
+    #[arg(short, long, conflicts_with_all = ["inline", "json", "jsonl", "diagnose", "task"])]
+    interactive: bool,
     #[arg(value_name = "TASK")]
     words: Vec<String>,
 }
@@ -604,7 +608,7 @@ impl Client<'_> {
             .save_changes(self.root, id, &serde_json::to_value(&ws.changes)?)?;
         Ok(paths)
     }
-    async fn interactive(&mut self) -> Result<u8> {
+    async fn interactive(&mut self, draft: &[String]) -> Result<u8> {
         ensure!(
             !self.args.machine(),
             "provide a task when using JSON output"
@@ -612,7 +616,8 @@ impl Client<'_> {
         let inline = self.args.inline
             || !io::stdin().is_terminal()
             || !io::stdout().is_terminal()
-            || matches!(env::var("FIXO_UI").as_deref(), Ok("inline" | "readline"));
+            || (!self.args.interactive
+                && matches!(env::var("FIXO_UI").as_deref(), Ok("inline" | "readline")));
         let mut screen = fixo_tui::Screen::open(inline)?;
         let history_key = format!(
             "history-{}",
@@ -624,15 +629,17 @@ impl Client<'_> {
                 screen.set_history(serde_json::from_value(history)?);
             }
         }
-        screen.push(if inline {
-            "FIXO Rust preview · /help for commands · edits require --allow-edit"
-        } else {
-            "FIXO Rust preview · /help for commands · review file edits before applying"
-        });
-        if self.settings.provider.is_none() && self.settings.endpoint.is_none() {
-            screen.push("Choose a provider and model with /providers use ID MODEL. Use setup to save defaults.");
-        } else if self.selected_model(&self.routes()?).is_none() {
-            screen.push("Choose a model with /model ID or /providers use ID MODEL. Use setup to save defaults.");
+        screen.set_workspace(self.root);
+        if !draft.is_empty() {
+            screen.prefill(draft.join(" "));
+        }
+        if inline {
+            screen.push("FIXO Rust preview · /help for commands · edits require --allow-edit");
+            if self.settings.provider.is_none() && self.settings.endpoint.is_none() {
+                screen.push("Choose a provider and model with /providers use ID MODEL. Use setup to save defaults.");
+            } else if self.selected_model(&self.routes()?).is_none() {
+                screen.push("Choose a model with /model ID or /providers use ID MODEL. Use setup to save defaults.");
+            }
         }
         let mut resume = self.args.resume.clone();
         if let Some(id) = &resume {
@@ -716,7 +723,26 @@ impl Client<'_> {
                 self.store
                     .set_preference(&history_key, &json!(screen.history()))?;
             }
-            let (cmd, arg) = input.split_once(' ').unwrap_or((input, ""));
+            let (cmd, mut arg) = input.split_once(' ').unwrap_or((input, ""));
+            if !inline && cmd == "/providers" && arg == "use" {
+                if let Err(err) = self.check_provider_switch() {
+                    screen.push(&display_text(&err.to_string()));
+                    continue;
+                }
+                let choices = providers::names(self.home)?;
+                if let Some(i) = screen.choose("Provider · new conversation", &choices)? {
+                    screen.prefill(format!("/providers use {} ", choices[i]));
+                }
+                continue;
+            }
+            let modes;
+            if !inline && cmd == "/mode" && arg.is_empty() {
+                modes = ["Build", "Plan", "Explore", "Scout"].map(String::from);
+                let Some(i) = screen.choose("Mode", &modes)? else {
+                    continue;
+                };
+                arg = &modes[i];
+            }
             if !inline && matches!(cmd, "/sessions" | "/session" | "/resume") && arg.is_empty() {
                 let mut deleting = false;
                 if cmd == "/session" {
@@ -732,7 +758,6 @@ impl Client<'_> {
                         Some(1) => {
                             resume = None;
                             screen.clear();
-                            screen.push("New conversation");
                             continue;
                         }
                         Some(2) => {
@@ -930,14 +955,19 @@ impl Client<'_> {
                         self.selected.clear();
                         "Cleared pinned files".into()
                     }
-                    "/new" => {
-                        screen.clear_pastes();
-                        resume = None;
-                        "New conversation".into()
-                    }
-                    "/clear" => {
+                    "/new" | "/clear" => {
+                        let message = if cmd == "/new" {
+                            resume = None;
+                            "New conversation"
+                        } else {
+                            "Cleared display"
+                        };
                         screen.clear();
-                        "Cleared display".into()
+                        if inline {
+                            message.into()
+                        } else {
+                            String::new()
+                        }
                     }
                     "/providers" => {
                         let message = self.switch_provider(arg)?;
@@ -1082,7 +1112,13 @@ fn select_sandbox(args: &Args, settings: &Settings, available: bool) -> Result<P
     Ok(policy)
 }
 
-async fn start(args: &Args) -> Result<u8> {
+async fn start(args: &Args, draft: &[String]) -> Result<u8> {
+    if args.interactive {
+        ensure!(
+            io::stdin().is_terminal() && io::stdout().is_terminal(),
+            "--interactive requires a terminal on stdin and stdout. Run fixo-rs -i in a terminal or use --inline for pipes."
+        );
+    }
     ensure!(
         args.words.is_empty() || args.task.is_empty(),
         "choose one task"
@@ -1418,7 +1454,7 @@ async fn start(args: &Args) -> Result<u8> {
         ));
     }
     if input.is_empty() {
-        return c.interactive().await;
+        return c.interactive(draft).await;
     }
     ensure!(
         !matches!(input.as_str(), "/plan" | "/run-plan"),
@@ -1430,7 +1466,13 @@ async fn start(args: &Args) -> Result<u8> {
     Ok(args.output(&r))
 }
 fn main() -> ExitCode {
-    let args = Args::parse();
+    let mut args = Args::parse();
+    // Remove the draft before dispatch so even local commands require Enter.
+    let draft = if args.interactive {
+        std::mem::take(&mut args.words)
+    } else {
+        Vec::new()
+    };
     if args.diagnose || (args.task.is_empty() && args.words == ["doctor"]) {
         return ExitCode::from(args.info(doctor()));
     }
@@ -1440,7 +1482,7 @@ fn main() -> ExitCode {
         .build();
     match runtime
         .map_err(anyhow::Error::from)
-        .and_then(|rt| rt.block_on(Box::pin(start(&args))))
+        .and_then(|rt| rt.block_on(Box::pin(start(&args, &draft))))
     {
         Ok(code) => ExitCode::from(code),
         Err(e) => ExitCode::from(args.output(&RunResult::new(

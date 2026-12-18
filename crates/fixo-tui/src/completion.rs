@@ -15,7 +15,7 @@ fn distance(a: &str, b: &str) -> usize {
     }
     row[b.len()]
 }
-fn ranked<'a>(value: &str, help: &'a str) -> Vec<&'a str> {
+pub(super) fn ranked<'a>(value: &str, help: &'a str) -> Vec<&'a str> {
     if !value.starts_with('/')
         || !value.is_ascii()
         || value.len() > 64
@@ -132,8 +132,21 @@ impl Screen {
         Ok(())
     }
     pub(super) fn suggest(&self, help: &str) -> String {
-        let default = "/help    Alt+Enter newline    ↑ history    Ctrl+R search    Tab complete";
+        if help.is_empty() {
+            return "Enter submit   Ctrl+C cancel".into();
+        }
         let value = &self.input.value;
+        if value == "/" && !self.input.pasted {
+            return "Enter browse commands   Type to filter   Tab complete   Esc clear".into();
+        }
+        if value.starts_with("/providers use ") && value.split_whitespace().count() >= 3 {
+            return "Type the model ID   Enter switch provider   Esc cancel".into();
+        }
+        let default = if value.is_empty() {
+            "F1 commands   Alt+Enter newline   Ctrl+R history   Tab complete   Ctrl+D quit"
+        } else {
+            "Enter send   Alt+Enter newline   Tab complete   Esc clear"
+        };
         if value.len() > 1
             && let Some(command) = ranked(value, help).first()
             && *command != value

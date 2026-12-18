@@ -72,7 +72,13 @@ Use `fixo-rs undo RUN_ID` to restore tracked edits. Shell side effects fall outs
 
 ## Work interactively
 
-Launch `fixo-rs` for the full-screen terminal or `fixo-rs --inline` for a scrolling session. Use `/help` to discover commands.
+Open a terminal in your project folder and run **`fixo-rs`**. The npm command `fixo` still launches TypeScript v1. To try the interface without an API key, type `/index` and press Enter.
+
+![FIXO Rust home screen showing the workspace, provider, mode and command shortcuts](docs/terminal.png)
+
+With an empty prompt, press **F1** to search commands, **F2** to choose a provider for this session, **F3** to resume a session or **F4** to change mode. If your keyboard reserves those keys, use `/` followed by Enter, `/providers use`, `/sessions` or `/mode`. Press Esc to cancel a selection.
+
+Run `fixo-rs -i "Explain the test failures"` to edit a draft before submitting it. A task supplied without `-i` runs once. Use `--inline` for a scrolling session or `/exit` to quit.
 
 | Goal | Commands |
 | --- | --- |

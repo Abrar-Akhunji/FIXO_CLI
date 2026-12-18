@@ -37,6 +37,15 @@ impl Header {
             ..Self::new(fixo_core::AgentMode::Build, provider, "", None)
         }
     }
+    pub(super) fn home_hint(&self) -> &'static str {
+        if self.provider == "no provider" {
+            "Choose a provider with F2 or explore with /index"
+        } else if self.model == "no model" {
+            "Choose a model with /model ID or /model list"
+        } else {
+            "Ask about your code or start with /plan"
+        }
+    }
     pub(super) fn line(&self, width: usize) -> Line<'static> {
         let bold = Style::default().add_modifier(Modifier::BOLD);
         let name = match self.provider.as_str() {

@@ -4,6 +4,7 @@ pub use activity::{Dashboard, DashboardSnapshot, activity_channel};
 mod completion;
 mod dialog;
 mod header;
+mod home;
 pub use header::Header;
 mod markdown;
 mod scroll;
@@ -148,7 +149,9 @@ fn screen_areas(area: ratatui::layout::Rect) -> [ratatui::layout::Rect; 4] {
     use ratatui::layout::Rect;
     let head = u16::from(area.height >= 4);
     let footer = u16::from(area.height >= 3);
-    let prompt = if area.height >= 6 {
+    let prompt = if area.height >= 14 && area.width >= 30 {
+        5
+    } else if area.height >= 6 {
         3
     } else {
         area.height.min(1)
@@ -185,6 +188,7 @@ pub struct Screen {
     prompts: Option<tokio::sync::mpsc::Receiver<fixo_core::LocalPrompt>>,
     terminal: Option<Terminal<CrosstermBackend<Stdout>>>,
     _guard: Option<Guard>,
+    workspace: String,
     log: String,
     transcript: markdown::Transcript,
     input: Editor,
@@ -202,6 +206,7 @@ impl Screen {
             prompts: None,
             terminal: None,
             _guard: None,
+            workspace: String::new(),
             log: String::new(),
             transcript: Default::default(),
             input: Editor::default(),
@@ -300,7 +305,7 @@ impl Screen {
         Ok(())
     }
     pub fn prefill(&mut self, input: String) {
-        self.input.set(input);
+        self.input.set(completion::paste_text(&input));
     }
     pub fn clear(&mut self) {
         self.clear_pastes();
@@ -331,6 +336,7 @@ impl Screen {
         title: &Header,
         status: &str,
         progress: Option<&DashboardSnapshot>,
+        suggestions: Vec<String>,
     ) -> Result<()> {
         let Some(t) = self.terminal.as_mut() else {
             return Ok(());
@@ -361,7 +367,24 @@ impl Screen {
                 })
                 .cloned()
                 .collect::<Vec<_>>();
-            f.render_widget(Paragraph::new(visible), body);
+            if self.log.is_empty() && progress.is_none() {
+                let home_area = if suggestions.is_empty() || body.height < 3 {
+                    body
+                } else {
+                    ratatui::layout::Rect {
+                        height: body.height.saturating_sub(suggestions.len() as u16 + 2),
+                        ..body
+                    }
+                };
+                let hint = if self.input.value.is_empty() {
+                    title.home_hint()
+                } else {
+                    ""
+                };
+                home::render(f, home_area, &self.workspace, hint);
+            } else {
+                f.render_widget(Paragraph::new(visible), body);
+            }
             if total > body.height as usize && body.width > 1 {
                 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
                 let mut rail = ScrollbarState::new(total.saturating_sub(body.height as usize) + 1)
@@ -373,14 +396,76 @@ impl Screen {
                     &mut rail,
                 )
             }
-            f.render_widget(Paragraph::new(format!(" {status}")).style(accent), footer);
+            if !suggestions.is_empty() && body.height >= 3 {
+                use ratatui::widgets::{Block, Clear};
+                let height = body.height.min(suggestions.len() as u16 + 2);
+                let panel =
+                    ratatui::layout::Rect::new(body.x, body.bottom() - height, body.width, height);
+                let block = Block::bordered()
+                    .border_style(accent)
+                    .title(format!(" {} ", suggestions[0]));
+                let rows = suggestions[1..]
+                    .iter()
+                    .map(|s| ratatui::text::Line::from(format!(" {s}")))
+                    .collect::<Vec<_>>();
+                f.render_widget(Clear, panel);
+                f.render_widget(Paragraph::new(rows).block(block), panel);
+            }
+            let footer_style = if progress.is_some() {
+                accent
+                    .add_modifier(ratatui::style::Modifier::BOLD)
+                    .fg(Color::LightYellow)
+            } else {
+                accent
+            };
             f.render_widget(
-                Paragraph::new(match progress {
-                    Some(snapshot) => snapshot.details(prompt.width.into(), prompt.height.into()),
-                    None => composer_view(&self.input, prompt.width.into(), prompt.height.into()),
-                }),
-                prompt,
+                Paragraph::new(format!(" {status}")).style(footer_style),
+                footer,
             );
+            let mut area = prompt;
+            if prompt.height == 5 {
+                use ratatui::widgets::{Block, Padding};
+                let label = match progress {
+                    Some(_) => " Activity ",
+                    None if self.input.value.starts_with("/providers use ") => " Enter model ID ",
+                    None => " Message ",
+                };
+                let border = Block::bordered()
+                    .border_type(ratatui::widgets::BorderType::Rounded)
+                    .border_style(accent)
+                    .padding(Padding::horizontal(1))
+                    .title(label);
+                area = border.inner(prompt);
+                f.render_widget(border, prompt);
+            }
+            if let Some(snapshot) = progress {
+                f.render_widget(
+                    Paragraph::new(snapshot.details(area.width.into(), area.height.into())),
+                    area,
+                );
+            } else if self.input.value.is_empty() && area.width >= 44 && !self.workspace.is_empty()
+            {
+                use ratatui::text::{Line, Span};
+                f.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled("› ▏", accent),
+                        Span::styled(
+                            "Ask a question or type / for commands",
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                    ])),
+                    area,
+                );
+            } else {
+                f.render_widget(
+                    Paragraph::new(composer_view(
+                        &self.input,
+                        area.width.into(),
+                        area.height.into(),
+                    )),
+                    area,
+                );
+            }
             contrast(f, self.inverted);
         })?;
         Ok(())
@@ -410,7 +495,7 @@ impl Screen {
             return Ok(Input::Line(line));
         }
         loop {
-            self.draw(title, &self.suggest(help), None)?;
+            self.draw(title, &self.suggest(help), None, self.suggestions(help))?;
             if let Some(end) = deadline
                 && !event::poll(end.saturating_duration_since(std::time::Instant::now()))?
             {
@@ -436,6 +521,27 @@ impl Screen {
                         KeyCode::Char(c) if k.modifiers == KeyModifiers::CONTROL => {
                             self.input.control(c)
                         }
+                        KeyCode::F(1) if !help.is_empty() && self.input.value.is_empty() => {
+                            self.commands(help)?
+                        }
+                        KeyCode::F(n @ 2..=4)
+                            if !help.is_empty() && self.input.value.is_empty() =>
+                        {
+                            let shortcut = match n {
+                                2 => "/providers use",
+                                3 => "/sessions",
+                                _ => "/mode",
+                            };
+                            return Ok(Input::Line(shortcut.into()));
+                        }
+                        KeyCode::Tab | KeyCode::Enter
+                            if !help.is_empty()
+                                && self.input.value == "/"
+                                && !self.input.pasted
+                                && k.modifiers.is_empty() =>
+                        {
+                            self.commands(help)?;
+                        }
                         KeyCode::Tab => self.complete(help, &paths)?,
                         KeyCode::Left => self.input.left(),
                         KeyCode::Right => self.input.right(),
@@ -449,6 +555,11 @@ impl Screen {
                                 .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
                         {
                             self.input.insert("\n")
+                        }
+                        KeyCode::Enter
+                            if self.input.value.trim().is_empty() && !help.is_empty() =>
+                        {
+                            self.input = Editor::default();
                         }
                         KeyCode::Enter => {
                             let submitted = std::mem::take(&mut self.input);
@@ -529,7 +640,7 @@ impl Screen {
                 }
             }
             let width=self.terminal.as_ref().and_then(|t|t.size().ok()).map_or(80,|s|s.width as usize);
-            let frame=events.snapshot(started.elapsed(),cancel.is_cancelled(),width);self.draw(title,&frame.status,Some(&frame))?;
+            let frame=events.snapshot(started.elapsed(),cancel.is_cancelled(),width);self.draw(title,&frame.status,Some(&frame), vec![])?;
             }
             }
             }

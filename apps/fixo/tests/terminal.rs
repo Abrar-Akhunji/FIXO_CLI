@@ -50,6 +50,80 @@ fn receive(master: &mut File, expected: &str) -> Result<String> {
         String::from_utf8_lossy(&seen[seen.len().saturating_sub(450)..])
     )
 }
+fn terminal_pair() -> Result<(File, File)> {
+    let master = File::from(openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)?);
+    grantpt(&master)?;
+    unlockpt(&master)?;
+    let path = ptsname(&master, Vec::new())?;
+    let slave = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path.to_str()?)?;
+    tcsetwinsize(
+        &slave,
+        Winsize {
+            ws_row: 26,
+            ws_col: 100,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        },
+    )?;
+    Ok((master, slave))
+}
+
+#[test]
+fn interactive_draft_and_home_shortcuts_require_deliberate_input() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut master, slave) = terminal_pair()?;
+    let mut child = Process(
+        Command::new(env!("CARGO_BIN_EXE_fixo-rs"))
+            .current_dir(tmp.path())
+            .env("FIXO_HOME", tmp.path().join(".state"))
+            .env_remove("FIXO_API_URL")
+            .env_remove("FIXO_API_KEY")
+            .env_remove("FIXO_PROVIDER")
+            .env_remove("FIXO_MODEL")
+            .env("TERM", "xterm-256color")
+            .env("FIXO_UI", "inline")
+            .args(["-i", "/exit"])
+            .stdin(slave.try_clone()?)
+            .stdout(slave.try_clone()?)
+            .stderr(slave)
+            .spawn()?,
+    );
+    let draft = receive(&mut master, "/exit▏")?;
+    ensure!(draft.contains("\x1b[?1049h"));
+    master.write_all(b"\x15")?;
+    // Synchronize on a changed cell. Alt+Enter is already visible with a draft.
+    receive(&mut master, "Sessions")?;
+    master.write_all(b"\x1bOP")?;
+    receive(&mut master, "close")?;
+    master.write_all(b"/exit\r")?;
+    receive(&mut master, "/exit")?;
+    master.write_all(b"\x15\x1bOQ")?;
+    receive(&mut master, "close")?;
+    master.write_all(b"openai\r")?;
+    receive(&mut master, "Enter model ID")?;
+    master.write_all(b"demo-model\r")?;
+    receive(&mut master, "demo-model")?;
+    master.write_all(b"\x1bOR")?;
+    receive(&mut master, "close")?;
+    master.write_all(b"\x1b")?;
+    receive(&mut master, "Alt+Enter")?;
+    master.write_all(b"\x1bOS")?;
+    receive(&mut master, "close")?;
+    master.write_all(b"plan\r")?;
+    receive(&mut master, "PLAN")?;
+    master.write_all(b"/clear\r")?;
+    receive(&mut master, "Sessions")?;
+    master.write_all(b"/\r")?;
+    receive(&mut master, "close")?;
+    master.write_all(b"/exit\r\r")?;
+    receive(&mut master, "\x1b[?1049l")?;
+    ensure!(child.0.wait()?.success());
+    Ok(())
+}
+
 #[test]
 fn fullscreen_switches_buffers_cancels_picker_and_restores_terminal() -> Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -67,24 +141,8 @@ fn fullscreen_switches_buffers_cancels_picker_and_restores_terminal() -> Result<
         )?;
         db.snapshot(root, "fixture-parent", None, "Saved topic")?
     };
-    let mut master = File::from(openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)?);
-    grantpt(&master)?;
-    unlockpt(&master)?;
-    let path = ptsname(&master, Vec::new())?;
-    let slave = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path.to_str()?)?;
+    let (mut master, slave) = terminal_pair()?;
     let before = tcgetattr(&slave)?;
-    tcsetwinsize(
-        &slave,
-        Winsize {
-            ws_row: 26,
-            ws_col: 100,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        },
-    )?;
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_fixo-rs"));
     let mut child = Process(
         cmd.current_dir(root)
@@ -99,6 +157,9 @@ fn fullscreen_switches_buffers_cancels_picker_and_restores_terminal() -> Result<
     );
     let opening = receive(&mut master, "Alt+Enter")?;
     ensure!(opening.contains("\x1b[?1049h"), "missing alternate buffer");
+    ensure!(
+        opening.contains("Commands") && opening.contains("Sessions") && opening.contains("██████")
+    );
     master.write_all(b"/provi\t\r")?;
     receive(&mut master, "openai")?;
     master.write_all(b"\x12")?;

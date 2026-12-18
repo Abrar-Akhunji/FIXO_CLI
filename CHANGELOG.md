@@ -11,6 +11,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ### Rust preview · 2.0.0-alpha.1
 
 - Added the standalone `fixo-rs` executable for Linux, macOS and Windows on x64 and ARM64. The npm commands remain on v1.
+- Added a full-screen workspace home, searchable command menu, provider and mode pickers, and `fixo-rs -i "task"` for editing a draft before submission.
 - Added explicit edit and command grants, verification reports, SQLite-backed undo, terminal and JSON interfaces, and opt-in OS isolation.
 - Added a [migration and rollback guide](docs/migration/README.md#migration-and-rollback), a [compatibility inventory](docs/migration/parity.json) and a [live inference benchmark](docs/migration/live-baseline.md).
 - Added repeatable installation checks and GitHub-signed provenance for six portable archives. Native publisher signatures and account-backed inference validation remain open.

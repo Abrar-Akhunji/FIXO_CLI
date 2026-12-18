@@ -77,6 +77,31 @@ fn pass() -> &'static str {
     if cfg!(windows) { "exit /b 0" } else { "exit 0" }
 }
 #[test]
+fn explicit_interactive_mode_refuses_pipes_before_dispatch() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let out = cli(root.path()).args(["-i", "doctor"]).output()?;
+    ensure!(!out.status.success());
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    ensure!(text.contains("requires a terminal") && !text.contains('\x1b'));
+    for flag in ["--inline", "--json", "--jsonl"] {
+        ensure!(
+            cli(root.path())
+                .args(["--interactive", flag])
+                .output()?
+                .status
+                .code()
+                == Some(2)
+        );
+    }
+    ensure!(!root.path().join(".state").exists());
+    Ok(())
+}
+
+#[test]
 fn native_startup_does_not_write_state() -> Result<()> {
     let root = tempfile::tempdir()?;
     for flag in ["--help", "--version", "doctor"] {

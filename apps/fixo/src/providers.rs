@@ -238,11 +238,7 @@ pub fn credential(home: &Path, args: &Args) -> Result<Value> {
     Ok(json!({"provider":name,"stored":stored}))
 }
 impl Client<'_> {
-    pub(super) fn switch_provider(&mut self, arg: &str) -> Result<String> {
-        let (name, model) = arg
-            .strip_prefix("use ")
-            .and_then(|s| s.split_once(' '))
-            .context("use /providers use ID MODEL")?;
+    pub(super) fn check_provider_switch(&self) -> Result<()> {
         ensure!(
             self.settings.endpoint.is_none() && env::var_os("FIXO_API_KEY").is_none(),
             "remove endpoint and generic API key overrides before switching providers"
@@ -251,6 +247,15 @@ impl Client<'_> {
             self.args.tier.is_none() && self.args.fallback_provider.is_none(),
             "restart without routing or fallback flags to switch providers"
         );
+        Ok(())
+    }
+
+    pub(super) fn switch_provider(&mut self, arg: &str) -> Result<String> {
+        let (name, model) = arg
+            .strip_prefix("use ")
+            .and_then(|s| s.split_once(' '))
+            .context("use /providers use ID MODEL")?;
+        self.check_provider_switch()?;
         selection(self.home, name, model)?;
         self.settings.legacy_custom_proxy = false;
         self.settings.provider = Some(name.into());
