@@ -45,12 +45,19 @@ jobs:
         run: |
           binary=target/release/fixo-rs
           if [[ "$RUNNER_OS" = "Windows" ]]; then binary="$binary.exe"; fi
-          "$binary" doctor sandbox --json | tee target/sandbox.json
           cargo run --locked -p xtask -- startup "$binary"
       - name: Package and verify unsigned host preview
         run: cargo run --locked --offline -p xtask -- package-preview
       - name: Verify the staged host package
         run: cargo run --locked --offline -p xtask -- verify-preview
+      - name: Probe the packaged binary on this runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target/sandbox
+          files=(target/preview/*/fixo-rs*)
+          test "${#files[@]}" -eq 1
+          "${files[0]}" doctor sandbox --json | tee "target/sandbox/$GITHUB_SHA.json"
       - name: Archive, unpack and start the packaged binary
         run: cargo run --locked --offline -p xtask -- archive-preview
       - uses: actions/upload-artifact@v4
@@ -59,8 +66,20 @@ jobs:
           if-no-files-found: error
           path: target/artifacts/
       - uses: actions/upload-artifact@v4
-        if: always() && hashFiles('target/sandbox.json') != ''
+        if: always() && hashFiles('target/sandbox/*.json') != ''
         with:
           name: sandbox-${{ matrix.runner }}
           if-no-files-found: error
-          path: target/sandbox.json
+          path: target/sandbox/*.json
+
+  sandbox-matrix:
+    needs: rust
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sandbox-*
+          path: target/reports
+      - name: Check the six native reports for this commit
+        run: cargo run --locked -p xtask -- verify-sandboxes target/reports

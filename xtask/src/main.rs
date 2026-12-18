@@ -1,5 +1,6 @@
 //! Reproducible v1 surface inventory and release audit. Read-only by default.
 mod dist;
+mod platforms;
 use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
 use serde_json::{Value, json};
@@ -221,6 +222,12 @@ fn main() -> Result<()> {
         Some("inventory") => println!("{}", serde_json::to_string_pretty(&inventory()?)?),
         Some("parity") => audit(false)?,
         Some("release-gate") => audit(true)?,
+        Some("verify-sandboxes") => {
+            let dir = env::args()
+                .nth(2)
+                .context("supply a directory of sandbox-* artifacts")?;
+            platforms::verify(Path::new(&dir))?;
+        }
         Some("package-preview") => dist::build()?,
         Some("verify-preview") => dist::verify()?,
         Some("archive-preview") => dist::archive()?,
@@ -245,7 +252,7 @@ fn main() -> Result<()> {
             }
         }
         _ => bail!(
-            "expected inventory, contracts, provider-contracts, parity, release-gate, package-preview, verify-preview, archive-preview or startup <binary>"
+            "expected inventory, contracts, provider-contracts, parity, release-gate, verify-sandboxes <directory>, package-preview, verify-preview, archive-preview or startup <binary>"
         ),
     }
     Ok(())

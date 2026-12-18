@@ -206,6 +206,9 @@ struct Args {
     /// Copy one provider key to the OS store. With --dry-run only validate the source.
     #[arg(long)]
     credentials: Option<String>,
+    // For the temporary client spawned by doctor sandbox only.
+    #[arg(long,hide=true,value_parser=clap::value_parser!(u16).range(1024..))]
+    internal_loopback: Option<u16>,
     /// Store recent single-line prompts for this workspace for Ctrl+R.
     #[arg(long)]
     save_history: bool,
@@ -1101,6 +1104,10 @@ async fn start(args: &Args) -> Result<u8> {
                 || args.custom_provider.is_some()),
         "migration flags require migrate"
     );
+    if let Some(port) = args.internal_loopback {
+        ensure!(local == "doctor sandbox", "invalid internal probe request");
+        return probe::connect(port);
+    }
     if local == "doctor sandbox" {
         let result = probe::sandbox().await?;
         let success = result["ok"] == true;

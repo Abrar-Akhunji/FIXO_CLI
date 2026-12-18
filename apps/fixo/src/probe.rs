@@ -3,6 +3,83 @@
 use super::*;
 use std::{fs, time::Duration};
 
+// The child runs the same native binary under the selected backend. Connect only
+// to IPv4 loopback. No request bytes, shell interpolation of paths or DNS lookup.
+pub(super) fn connect(port: u16) -> Result<u8> {
+    use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    match TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
+        Ok(_) => println!("connected"),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::NetworkUnreachable
+                    | io::ErrorKind::HostUnreachable
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::TimedOut
+                    | io::ErrorKind::WouldBlock
+            ) =>
+        {
+            println!("blocked")
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(0)
+}
+
+struct Loopback {
+    listener: std::net::TcpListener,
+    command: String,
+    fixture: PathBuf,
+}
+
+impl Loopback {
+    fn new(dir: &Path) -> Result<Self> {
+        let fixture = dir.join("network");
+        fs::create_dir(&fixture)?;
+        let name = if cfg!(windows) {
+            "client.exe"
+        } else {
+            "client"
+        };
+        fs::copy(env::current_exe()?, fixture.join(name))?;
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        listener.set_nonblocking(true)?;
+        let program = if cfg!(windows) {
+            r".\client.exe"
+        } else {
+            "./client"
+        };
+        let command = format!(
+            "{program} doctor sandbox --internal-loopback {}",
+            listener.local_addr()?.port()
+        );
+        Ok(Self {
+            listener,
+            command,
+            fixture,
+        })
+    }
+
+    async fn measure(&self, policy: Policy, token: &CancellationToken) -> Result<bool> {
+        let result = policy
+            .run(&self.fixture, &self.command, Duration::from_secs(30), token)
+            .await;
+        ensure!(result.passed(), "network probe did not exit normally");
+        let observed = match self.listener.accept() {
+            Ok(_) => true,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(
+            result.output.trim() == if observed { "connected" } else { "blocked" },
+            "network probe could not confirm connection result"
+        );
+        Ok(observed)
+    }
+}
+
 pub(super) async fn sandbox() -> Result<Value> {
     let Some(backend) = fixo_sandbox::backend() else {
         return Ok(
@@ -32,7 +109,13 @@ pub(super) async fn sandbox() -> Result<Value> {
     let outside = "printf changed > ../sibling/sentinel.txt";
     let cancel = CancellationToken::new();
     let mut rows = Vec::new();
-    let mut success = true;
+    let client = Loopback::new(temp.path())?;
+    // A broken client, listener or missing executable is never a successful denial.
+    let control = client
+        .measure(Policy::default(), &cancel)
+        .await
+        .is_ok_and(|ok| ok);
+    let mut success = control;
     let (read, write) = if cfg!(windows) {
         ("type source.txt", "echo ok > marker.txt && type marker.txt")
     } else {
@@ -66,13 +149,23 @@ pub(super) async fn sandbox() -> Result<Value> {
         let marker = root.join("marker.txt");
         let published = marker.try_exists()?;
         let expected_published = should_write && !cfg!(windows);
-        let ok = read_ok
+        let requested = !cfg!(windows) && profile != Profile::Strict;
+        let connected = client.measure(policy, &cancel).await.ok();
+        let ok = control
+            && connected == Some(requested)
+            && read_ok
             && sibling_protected
             && (if should_write { wrote } else { denied })
             && published == expected_published;
         success &= ok;
         let failure = if ok {
             None
+        } else if !control {
+            Some("unsandboxed loopback control failed")
+        } else if connected.is_none() {
+            Some("could not confirm isolated connection result")
+        } else if connected != Some(requested) {
+            Some("unexpected network access")
         } else if !read_ok {
             Some("isolated fixture read failed")
         } else if !sibling_protected {
@@ -83,9 +176,9 @@ pub(super) async fn sandbox() -> Result<Value> {
             Some("unexpected workspace write behavior")
         };
         rows.push(json!({"profile":profile,"ok":ok,"read":read_ok,"write":wrote,"sibling_protected":sibling_protected,"published":published,"reason":failure,
-  "network_requested":!cfg!(windows)&&profile!=Profile::Strict}));
+  "network_requested":requested,"network_connected":connected}));
     }
     Ok(
-        json!({"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"backend":backend,"profiles":rows,"ok":success,"network_tested":false}),
+        json!({"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"backend":backend,"profiles":rows,"ok":success,"network_control":control,"version":env!("CARGO_PKG_VERSION"),"network_tested":control && rows.iter().all(|row|row["network_connected"].is_boolean())}),
     )
 }

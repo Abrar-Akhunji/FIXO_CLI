@@ -5099,12 +5099,15 @@ fn explicit_sandbox_probe_measures_all_profiles_without_touching_the_checkout() 
     if supported {
         assert_eq!(data["os"], std::env::consts::OS);
         assert_eq!(data["arch"], std::env::consts::ARCH);
-        assert_eq!(data["network_tested"], false);
+        assert_eq!(data["network_control"], true);
+        assert_eq!(data["network_tested"], true);
+        assert_eq!(data["version"], env!("CARGO_PKG_VERSION"));
         let rows = data["profiles"].as_array().context("profiles")?;
         assert_eq!(rows.len(), 3);
         for row in rows {
             assert_eq!(row["read"], true);
             assert_eq!(row["sibling_protected"], true);
+            assert_eq!(row["network_connected"], row["network_requested"]);
             assert_eq!(row["write"], row["profile"] == "devbox");
             assert_eq!(
                 row["published"],
