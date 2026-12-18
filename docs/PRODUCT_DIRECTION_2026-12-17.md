@@ -1,5 +1,7 @@
 # FIXO CLI | Product direction and restart plan
 
+> Historical planning memo. The Rust rewrite has since landed as a separate preview. See the [native guide](migration/README.md) and [measured baseline](migration/live-baseline.md) for current status.
+
 **17 December 2026 · Decision memo · Based on v1.1.1 plus the local work in progress**
 
 For the next six weeks, **keep TypeScript**. Make FIXO the tool a maintainer opens when an agent leaves a patch they cannot confidently merge. Start with one reproducible failure in a JavaScript or TypeScript repository. Preserve the developer’s existing edits, isolate the remaining fix, and show the smallest patch you could verify within the agreed budget. Let developers try this alongside their existing assistant, with no account or model key for the first check.
@@ -23,7 +25,7 @@ The [July stabilization plan](STABILIZATION_PLAN.md) flags itself as historical.
 
 - **A working agent.** The [CLI](../src/index.ts) and [interactive prompt](../src/ui/prompt.ts) route tasks through [task-router](../src/agent/task-router.ts). The current branch keeps research and approved plans on the conversational path. Complex builds can use [workers](../src/agent/agent-pool.ts). Direct model choice, optional proxy routing and interruption handling already exist.
 - **Repository context.** [Repository maps](../src/agent/repo-map.ts), [parsers](../src/agent/parser-adapter.ts), [project memory](../src/project-memory.ts), workspace controls and project rules are useful for selecting likely files and tests. Reading a file is evidence of inspection only.
-- **Recovery primitives.** [TaskSession](../src/runtime/task-session.ts) records runs, changes and file hashes. Its undo path already refuses a changed file. [Session snapshots](../src/runtime/session-snapshots.ts) and [the CLI's resume and rewind semantics](../README.md#headless-completion) give a starting point. A saved transcript alone cannot establish whether the checked patch is still on disk.
+- **Recovery primitives.** [TaskSession](../src/runtime/task-session.ts) records runs, changes and file hashes. Its undo path already refuses a changed file. [Session snapshots](../src/runtime/session-snapshots.ts) and [the CLI's resume and rewind semantics](v1.md#headless-completion) give a starting point. A saved transcript alone cannot establish whether the checked patch is still on disk.
 - **A distinction worth keeping.** User approval, a successful process exit, a completed task and a validated change are four distinct events. FIXO already records parts of all four. Make them visible together.
 
 ## 2. The release blocker I reproduced
@@ -149,7 +151,7 @@ The schedule assumes a small team. Adjust it to actual capacity. Each milestone 
 
 Proposed pilot thresholds, chosen for a decision and subject to revision before the trial, are **8 of 12** getting a useful result, **5 of 12** returning independently in week two and a **25% median reduction** in paired review time with no observed increase in regressions. Report the raw pairs. This small pilot cannot establish statistical equivalence. If people value checking but decline repair, ship a verifier that works with their chosen assistant. If a simple test script performs as well, stop expanding the product and investigate the remaining friction.
 
-**Distribution and revenue.** Replace the [README comparison table](../README.md#L15) and “free autonomous” lead with a recorded, reproducible demo of FIXO catching its own false pass. Publish the fixture and timing. Make the local check free, BYOK repair optional, and the model destination visible. Test paid shared policy and CI history only with teams requesting them. Seek two actual paid pilot commitments before building a hosted service. No evidence yet supports a price or a claim of market fit.
+**Distribution and revenue.** Replace the [README comparison table](https://github.com/Abrar-Akhunji/FIXO_CLI/blob/62a9c30/README.md#L15) and “free autonomous” lead with a recorded, reproducible demo of FIXO catching its own false pass. Publish the fixture and timing. Make the local check free, BYOK repair optional, and the model destination visible. Test paid shared policy and CI history only with teams requesting them. Seek two actual paid pilot commitments before building a hosted service. No evidence yet supports a price or a claim of market fit.
 
 ## 7. Rust decision
 

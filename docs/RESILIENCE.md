@@ -1,7 +1,6 @@
-# Resilience Architecture
+# Resilience architecture · TypeScript v1
 
-> Pillar-by-pillar design notes for the FixO CLI resilience stack.
-> See [README § Resilience](../README.md#-resilience) for the user-facing overview and config schema.
+> See the [v1 configuration reference](v1.md#resilience). For Rust use [provider configuration and retries](migration/README.md#provider-configuration).
 
 The FixO CLI is built for hostile environments. The free multi-provider proxy fronts twenty-plus providers, each with its own rate limits, quirks, and outage patterns. Streams get cut when the underlying TCP connection dies. Context windows are smaller than the codebases users want to apply the agent to. Models hallucinate tool calls. The resilience stack is the answer to all of these.
 

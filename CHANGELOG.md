@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to FixO CLI will be documented in this file.
+All notable changes to FIXO CLI will be documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/).
 
@@ -8,7 +8,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
-### Fixed
+### Rust preview · 2.0.0-alpha.1
+
+- Added the standalone `fixo-rs` executable for Linux, macOS and Windows on x64 and ARM64. The npm commands remain on v1.
+- Added explicit edit and command grants, verification reports, SQLite-backed undo, terminal and JSON interfaces, and opt-in OS isolation.
+- Added a [migration and rollback guide](docs/migration/README.md#migration-and-rollback), a [compatibility inventory](docs/migration/parity.json) and a [live inference benchmark](docs/migration/live-baseline.md).
+- Added repeatable installation checks and GitHub-signed provenance for six portable archives. Native publisher signatures and account-backed inference validation remain open.
+- Fixed lock release across concurrent process starts, Windows output offsets and duplicate text on interrupted streams.
+
+### TypeScript v1 fixes
 
 - PLAN is now a capability restriction, not a forced response format. Questions about findings and inspection coverage retain the current conversation instead of creating another plan.
 - Explicit planning requests use the normal tool-enabled agent, usage counters, cancellation, and session persistence. Audit plans require source-reading evidence; unsuccessful research does not become a fabricated fallback plan.

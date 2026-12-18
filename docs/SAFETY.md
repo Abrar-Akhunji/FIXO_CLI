@@ -1,6 +1,6 @@
-# Operational Safety & Enterprise Hardening
+# Operational safety · TypeScript v1
 
-> **Status:** Beta. Pillar 1–4 are in the tree. A fixed test count is omitted here because it goes stale; run `npm test` on the tree you have. CI on the last published main commit was not green.
+> This document describes v1. For Rust see [permissions and isolation](migration/README.md#explicit-grants). Run `npm test` for v1 and `cargo test --locked --workspace` for Rust.
 
 This document specifies the **threat model** and **safety
 architecture** of the four independent safety layers that ship

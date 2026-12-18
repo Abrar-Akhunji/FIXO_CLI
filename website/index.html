@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>FIXO CLI · A Rust coding assistant for your terminal</title>
+  <meta name="description" content="Repair failing tests, review tracked changes and undo edits with FIXO CLI. Try the Rust preview for macOS, Linux and Windows.">
+  <link rel="canonical" href="https://fixo.firehox.com/">
+  <meta name="theme-color" content="#090a0d">
+  <meta property="og:title" content="FIXO CLI · From failing test to reviewed patch">
+  <meta property="og:description" content="A terminal coding assistant with explicit edit permissions, verification reports and undo.">
+  <meta property="og:url" content="https://fixo.firehox.com/">
+  <link rel="icon" href="favicon.svg">
+  <link rel="stylesheet" href="site.css">
+  <script src="site.js" defer></script>
+</head>
+<body>
+<header class="wrap">
+  <a href="#top" class="logo"><img src="favicon.svg" width="32" height="32" alt="">FIXO <small>CLI</small></a>
+  <nav aria-label="Main"><a href="#workflow">Workflow</a><a href="#results">Benchmarks</a><a href="https://github.com/Abrar-Akhunji/FIXO_CLI/blob/main/docs/migration/README.md">Docs ↗</a></nav>
+  <div class="right"><button id="theme" aria-label="Change accent color" title="Change accent color"><span></span></button><a href="https://github.com/Abrar-Akhunji/FIXO_CLI" class="github">GitHub ↗</a></div>
+</header>
+<main id="top">
+  <section class="hero">
+    <video loop muted playsinline preload="none" aria-hidden="true" src="hero-bg.mp4"></video>
+    <div class="wrap">
+      <a class="badge" href="https://github.com/Abrar-Akhunji/FIXO_CLI/blob/main/CHANGELOG.md"><i></i> Rust preview &nbsp;·&nbsp; 2.0.0-alpha.1</a>
+      <h1>Fix the failure.<br><em>Review the patch.</em></h1>
+      <p>Give FIXO a failing test and choose the files it can edit. See what changed and whether the fix passed, right in your terminal.</p>
+      <div class="actions"><a class="primary" href="#install">Get FIXO CLI <span>↓</span></a><a class="secondary" href="https://github.com/Abrar-Akhunji/FIXO_CLI/blob/main/docs/migration/README.md">Read the guide ↗</a></div>
+      <small>macOS &nbsp; / &nbsp; Linux &nbsp; / &nbsp; Windows &nbsp; · &nbsp; x64 + ARM64</small>
+    </div>
+    <button id="motion" hidden>Pause background</button>
+  </section>
+
+  <section id="workflow" class="wrap split">
+    <div>
+      <div class="label">01 / Workflow</div>
+      <h2>Start with a check.</h2>
+      <p>Run a local test without an API key. Connect a model when you want help with the repair.</p>
+      <div id="steps" class="choices" role="group" aria-label="Example step">
+        <button aria-pressed="true">01 &nbsp; Verify</button>
+        <button aria-pressed="false">02 &nbsp; Repair</button>
+        <button aria-pressed="false">03 &nbsp; Review</button>
+      </div>
+    </div>
+    <div class="terminal">
+      <div class="bar"><span>● ● ●</span> sample project / illustrative session</div>
+      <div class="pane" aria-live="polite">
+        <code id="cmd">fixo-rs verify --check "cargo test"</code>
+        <pre id="out">running 1 test
+test adds_two_numbers ... <b class="fail">FAILED</b>
+
+  left: 2
+ right: 8</pre>
+        <p id="explain">The check runs in your project with your permissions. Only run commands you trust.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="wrap features" aria-label="Controls">
+    <article><h3>Choose the model</h3><p>Use a supported provider or a compatible local endpoint. Hosted requests can include source code and may incur charges.</p><a href="https://github.com/Abrar-Akhunji/FIXO_CLI/blob/main/docs/migration/README.md#provider-configuration">Connect a provider ↗</a></article>
+    <article><h3>Limit the changes</h3><p>Grant edits by path. In the full-screen terminal, review new requests before accepting them. Shell commands need separate permission.</p><a href="https://github.com/Abrar-Akhunji/FIXO_CLI/blob/main/docs/migration/README.md#explicit-grants">Review permissions ↗</a></article>
+    <article><h3>Keep a way back</h3><p>Inspect a run, resume a conversation or undo tracked edits. Undo cannot reverse side effects of shell commands.</p><a href="https://github.com/Abrar-Akhunji/FIXO_CLI/blob/main/docs/migration/README.md#native-workflows">Explore commands ↗</a></article>
+  </section>
+
+  <section class="wrap block" id="results">
+    <div class="label">02 / Measured results</div>
+    <h2>What the tests cover</h2>
+    <div class="split data">
+      <div>
+        <h3>Six platforms · 1,768 test executions</h3>
+        <p>These totals include repeated tests across hosts. Startup is the median of 20 launches of <code>fixo-rs --version</code> after warm-up.</p>
+        <table><caption>GitHub Actions · a280cee</caption>
+        <thead><tr><th>Runner</th><th>Passed</th><th>Startup</th></tr></thead>
+        <tbody>
+        <tr><th>Linux x64</th><td>302</td><td>1.17 ms</td></tr>
+        <tr><th>Linux ARM64</th><td>302</td><td>1.42 ms</td></tr>
+        <tr><th>macOS x64</th><td>303</td><td>11.48 ms</td></tr>
+        <tr><th>macOS ARM64</th><td>303</td><td>4.88 ms</td></tr>
+        <tr><th>Windows x64</th><td>279</td><td>10.90 ms</td></tr>
+        <tr><th>Windows ARM64</th><td>279</td><td>13.95 ms</td></tr>
+        </tbody></table>
+        <a href="https://github.com/Abrar-Akhunji/FIXO_CLI/actions/runs/50280427277">Inspect the CI run ↗</a>
+      </div>
+      <div>
+        <h3>Local model accuracy</h3>
+        <p>Three runs of four small Rust tasks per model. An edit had to match the expected bytes and pass a check. The read-only answer had to match exactly.</p>
+        <div class="score">Qwen3 0.6B <strong>6 / 12</strong></div><meter min="0" max="12" value="6" aria-label="Qwen3 0.6B passed attempts"></meter>
+        <div class="score">Qwen3 1.7B <strong>3 / 12</strong></div><meter min="0" max="12" value="3" aria-label="Qwen3 1.7B passed attempts"></meter>
+        <p>These results apply to the tested models and prompts. They do not predict success on your codebase. Review the diff and run your own tests.</p>
+        <a href="https://github.com/Abrar-Akhunji/FIXO_CLI/blob/main/docs/migration/live-baseline.md">Reproduce the benchmark ↗</a>
+      </div>
+    </div>
+  </section>
+
+  <section class="wrap block split" id="install">
+    <div><div class="label">03 / Installation</div>
+      <h2>Run the Rust preview.</h2>
+      <p>Pick a successful push run with a green <code>sign-installers</code> job. Sign in to GitHub, download the artifact for your platform and unzip it. Verify the enclosed archive before unpacking it.</p>
+      <div class="choices" id="platforms" role="group" aria-label="Operating system"><button aria-pressed="true">macOS</button><button aria-pressed="false">Linux</button><button aria-pressed="false">Windows</button></div>
+      <p id="artifacts" aria-live="polite">macos-15 (ARM64) · macos-15-intel (x64)</p>
+      <a href="https://github.com/Abrar-Akhunji/FIXO_CLI/actions/workflows/rust-preview.yml?query=branch%3Amain+event%3Apush" class="primary">Open builds ↗</a>
+    </div>
+    <div class="terminal">
+      <div class="bar">From the verified platform directory <button id="copy">Copy</button></div>
+      <div class="pane">
+        <pre id="installCmd">./fixo-rs --version
+./fixo-rs doctor
+./fixo-rs self-install "$HOME/.local/bin"</pre>
+        <p>GitHub signs the archive digest. Native Apple notarization and Windows publisher signing are still pending. The installer refuses to overwrite files and leaves PATH unchanged.</p>
+        <a href="https://github.com/Abrar-Akhunji/FIXO_CLI/blob/main/docs/migration/README.md#try-it">Verify signatures and install ↗</a>
+      </div>
+    </div>
+  </section>
+</main>
+<footer class="wrap"><span>FIXO CLI &nbsp;·&nbsp; Apache 2.0</span><a href="https://github.com/Abrar-Akhunji/FIXO_CLI/blob/main/docs/v1.md">npm v1 guide</a><a href="https://github.com/Abrar-Akhunji/FIXO_CLI/blob/main/docs/migration/README.md#migration-and-rollback">Migration</a><a href="https://github.com/Abrar-Akhunji/FIXO_CLI/issues">Report an issue ↗</a></footer>
+</body>
+</html>

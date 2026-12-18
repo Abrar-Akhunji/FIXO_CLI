@@ -1,6 +1,6 @@
-# FIXO native preview
+# FIXO native guide · 2.0.0-alpha.1
 
-This branch builds FIXO as a Rust workspace. It preserves the TypeScript reference at `62a9c30`. The npm CLI stays on v1. The Rust executable is a separate preview. Use a disposable repository without private content for initial evaluation. Choose a successful [Native preview run](https://github.com/Abrar-Akhunji/FIXO_CLI/actions/workflows/rust-preview.yml?query=branch%3Acodex%2Frust-rewrite) and download the `fixo-rs-preview-*` artifact that matches your OS and architecture.
+The Rust workspace builds `fixo-rs`. The npm commands `fixo` and `fixo-cli` still use TypeScript. Commit `62a9c30` preserves the pre-migration reference. Use a disposable repository without private content for initial evaluation. Choose a successful [Native preview run](https://github.com/Abrar-Akhunji/FIXO_CLI/actions/workflows/rust-preview.yml?query=branch%3Amain+event%3Apush) and download the `fixo-rs-preview-*` artifact that matches your OS and architecture.
 
 ## Try it
 
@@ -33,7 +33,7 @@ target/release/fixo-rs verify --check "cargo check --workspace --locked" --json
 target/release/fixo-rs migrate --dry-run
 ```
 
-On Windows the output filename ends in `.exe`. The host build has been exercised on Apple Silicon. The sandbox crate, including its tests, has been compile-checked for Windows x64, Windows ARM64, Linux x64 and Linux ARM64. Native Windows and Linux testing remains outstanding.
+On Windows the output filename ends in `.exe`. The [six-platform run for a280cee](https://github.com/Abrar-Akhunji/FIXO_CLI/actions/runs/50280427277) built, tested, installed and verified the packages on macOS, Linux and Windows, each on ARM64 and x64. Test totals vary because some cases use platform-specific APIs.
 
 For a model-backed experiment, set `FIXO_PROVIDER`, `FIXO_MODEL` and `FIXO_API_KEY` in your environment. Use a separate `FIXO_HOME` for experiments. A custom OpenAI-compatible endpoint can be selected with `FIXO_API_URL`. Requests use HTTPS except for loopback servers. Selecting an endpoint override disables automatic provider credential lookup.
 
@@ -41,7 +41,7 @@ For a model-backed experiment, set `FIXO_PROVIDER`, `FIXO_MODEL` and `FIXO_API_K
 fixo-rs "/plan review the input parser"
 fixo-rs /view-plan
 fixo-rs --allow-edit src/parser.rs --check "cargo test" "/run-plan 1"
-fixo-rs sessions
+fixo-rs /sessions
 fixo-rs --resume SESSION_ID /usage
 fixo-rs --resume SESSION_ID /context-window
 fixo-rs --resume SESSION_ID "Which paths did you inspect?"
@@ -147,6 +147,8 @@ Imported bash and edit denials plus restrictive .fixo/permissions.json and v2/pe
 
 ## Migration and rollback
 
+`FIXO_HOME` overrides the profile root. By default macOS uses `~/Library/Application Support/FixO CLI`, Windows uses the roaming data directory under `FixO CLI`, and Linux uses `$XDG_DATA_HOME/fixo-cli` when set or `~/.fixocli` otherwise. Native state lives under `v2/` in the profile. Back up the old profile before importing.
+
 Run `migrate --dry-run --trust-project` to include legacy plugin declarations from the project YAML. The report lists relative script names and project allowlist membership without loading the scripts or importing execution approvals. Omit `--trust-project` to skip the manifest. Port reviewed tools to stdio MCP servers or trusted hooks. There is no automatic JavaScript conversion.
 
 The first session-backed invocation imports both session formats, Markdown, JSON and SQLite project memory, and todo lists. Original `memory.md` files stay in place. Workspaces already imported before Markdown support can run `migrate` to include them. Legacy sessions without an absolute workspace path remain archived but unavailable for automatic resume. The conversation projection contains user and assistant text. Valid legacy labels are preserved, including labels found on a paired snapshot. An explicit unsupported snapshot version or incompatible record kind stops the import. The archive retains original records, including snapshots paired to the same ID. Prior approvals are never replayed.
@@ -173,6 +175,8 @@ The first session-backed invocation imports both session formats, Markdown, JSON
 ```
 
 ## Live coding benchmark
+
+See [the measured baseline](https://github.com/Abrar-Akhunji/FIXO_CLI/blob/main/docs/migration/live-baseline.md) for the two local models, task results and limitations. Hosted discovery and inference are separate checks. The initial Zen inference requests returned HTTP 429.
 
 Run only with an explicitly chosen model. The following example expects a running OpenAI-compatible server on loopback. For hosted access use a provider ID, model and a dedicated `FIXO_API_KEY` supplied by your environment. Unset endpoint overrides when using a built-in hosted provider. The benchmark sends synthetic prompts and file contents. Each task permits four tool calls. Model requests, including retries, can incur fees. It never runs in normal CI.
 
