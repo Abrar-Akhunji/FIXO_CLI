@@ -98,7 +98,20 @@ mod tests {
     use super::*;
     #[test]
     fn parse_units_and_stop_loops() -> Result<()> {
-        for (s, n) in [("1.5m", 90), ("30", 30), ("2 hours", 7200), ("5SEC", 5)] {
+        for (s, n) in [
+            ("10s", 10),
+            ("45sec", 45),
+            ("60seconds", 60),
+            ("1m", 60),
+            ("2.5min", 150),
+            ("5minutes", 300),
+            ("1h", 3600),
+            ("2hours", 7200),
+            ("1.5m", 90),
+            ("30", 30),
+            ("2 hours", 7200),
+            ("5SEC", 5),
+        ] {
             assert_eq!(parse_interval(s), Some(Duration::from_secs(n)));
         }
         let mut l = Loops::default();
@@ -112,6 +125,12 @@ mod tests {
         assert!(l.due(next).is_none());
         l.command("stop loop-1")?;
         assert!(l.deadline().is_none());
+        l.command("10s task 1")?;
+        l.command("20s task 2")?;
+        let both = l.command("list")?;
+        assert!(both.contains("task 1") && both.contains("task 2"));
+        l.command("stop all")?;
+        assert!(l.deadline().is_none() && l.command("stop loop-2").is_err());
         Ok(())
     }
 }

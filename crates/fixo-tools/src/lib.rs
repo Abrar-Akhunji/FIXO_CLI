@@ -22,6 +22,7 @@ struct Entry {
 macro_rules! entry {
  ($name:literal,$about:literal,$writes:literal, $($key:literal),*)=>{Entry{name:$name,about:$about,writes:$writes,fields:&[$($key),*]}};
 }
+pub const MAX_EXCERPT_BYTES: usize = 32_000;
 static TOOLS: &[Entry] = &[
     entry!(
         "read_file",
@@ -307,7 +308,7 @@ impl Tools {
                 {
                     return Ok("[Context-Budget Guard] Call extract_symbols or extract_imports before reading this large file.".into());
                 }
-                if excerpt.len() > 32_000 {
+                if excerpt.len() > MAX_EXCERPT_BYTES {
                     return Ok("[Context-Budget Guard] Read a smaller range using startLine and endLine to avoid truncated content.".into());
                 }
                 if let Some((model, current, limit)) = &self.conversation {

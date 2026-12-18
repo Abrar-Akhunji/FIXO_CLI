@@ -158,6 +158,8 @@ pub struct RunResult {
     pub rollback_error: Option<String>,
     #[serde(default)]
     pub usage: Usage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<RunStats>,
     #[serde(default)]
     pub previous_checks: Vec<Vec<CheckResult>>,
     pub checks: Vec<CheckResult>,
@@ -181,6 +183,7 @@ impl RunResult {
             rolled_back: vec![],
             rollback_error: None,
             usage: Usage::default(),
+            stats: None,
             previous_checks: vec![],
             checks: vec![],
             evidence_id: None,
@@ -240,8 +243,24 @@ pub struct ToolCall {
     pub name: String,
     pub args: Value,
 }
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RunStats {
+    #[serde(default)]
+    pub tool_failures: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
+    pub history_shortened: bool,
+    pub routes: std::collections::BTreeMap<String, Usage>,
+    pub duration_ms: u64,
+    pub system_estimate: usize,
+    pub schema_estimate: usize,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct Usage {
+    #[serde(default)]
+    pub input_reports: u64,
+    #[serde(default)]
+    pub output_reports: u64,
     #[serde(default)]
     pub fallback_requests: u64,
     pub input_tokens: u64,
@@ -252,6 +271,8 @@ pub struct Usage {
 }
 impl Usage {
     pub fn add(&mut self, other: Self) {
+        self.input_reports = self.input_reports.saturating_add(other.input_reports);
+        self.output_reports = self.output_reports.saturating_add(other.output_reports);
         self.fallback_requests = self
             .fallback_requests
             .saturating_add(other.fallback_requests);

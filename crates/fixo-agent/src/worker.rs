@@ -1,7 +1,7 @@
 //! Workers get a fresh transcript and the parent's provider. Only the parent
 //! may start processes, delegate again or decide whether changes are verified.
 use super::*;
-use fixo_core::{ToolCall, Usage};
+use fixo_core::ToolCall;
 use serde_json::{Value, json};
 
 pub fn definition() -> Value {
@@ -19,6 +19,8 @@ pub(super) struct Worker {
     pub mode: AgentMode,
     pub background: bool,
     provider: Provider,
+    model: String,
+    context_tokens: usize,
     system: String,
     task: String,
     pub allowance: usize,
@@ -75,6 +77,8 @@ impl Worker {
             background,
             policy: req.policy,
             provider: provider.clone().with_images(vec![]),
+            model: req.model.to_owned(),
+            context_tokens: req.context_tokens,
             system,
             task: display_text(&task),
             allowance,
@@ -90,14 +94,9 @@ impl Worker {
     }
     /// Each child gets a fresh read set. Stage writable work in a private
     /// snapshot, then re-enter the parent's validated write path at collection.
-    pub async fn isolated(
-        self,
-        req: &Request<'_>,
-        parent: &mut Tools,
-        usage: &mut Usage,
-    ) -> Result<String> {
+    pub async fn isolated(self, req: &Request<'_>, parent: &mut Tools) -> Result<String> {
         let (mut tools, scratch) = self.prepare(req)?;
-        let text = self.work(&mut tools, req.cancel, usage).await?;
+        let text = self.work(&mut tools, req.cancel).await?;
         if scratch.is_some() {
             let proposal = Proposal::capture(&tools)?;
             drop(scratch);
@@ -131,23 +130,18 @@ impl Worker {
         // parent has checked all proposed paths for conflicts.
         Ok((tools, scratch))
     }
-    pub async fn work(
-        self,
-        tools: &mut Tools,
-        cancel: &CancellationToken,
-        usage: &mut Usage,
-    ) -> Result<String> {
+    pub async fn work(self, tools: &mut Tools, cancel: &CancellationToken) -> Result<String> {
         let mut messages = vec![Message::User { text: self.task }];
         let defs = tools.definitions();
         let mut remaining = self.allowance;
         let mut seen = HashSet::new();
         loop {
-            let projected = budget::project(&messages, 256_000)?;
+            let projected =
+                budget::for_request(&messages, &self.model, self.context_tokens, 0, 256_000)?;
             let reply = self
                 .provider
                 .chat(&self.system, &projected, &defs, cancel, &|_| {})
                 .await?;
-            usage.add(reply.usage);
             if reply.calls.is_empty() {
                 let mut text = display_text(&reply.text);
                 text.truncate(text.floor_char_boundary(16_000));
@@ -163,12 +157,21 @@ impl Worker {
             messages.push(Message::Assistant {
                 reply: reply.clone(),
             });
+            budget::account_reads(
+                tools,
+                &self.model,
+                self.context_tokens,
+                0,
+                &projected,
+                messages.last().context("missing reply")?,
+            );
             for call in reply.calls {
                 ensure!(!cancel.is_cancelled(), "cancelled worker action");
                 let mut text = display_text(
                     &execute_checked(tools, &call, &[], self.policy, PreSave::Off, cancel).await?,
                 );
                 text.truncate(text.floor_char_boundary(32_000));
+                budget::account_output(tools, &text);
                 messages.push(Message::Tool { id: call.id, text });
             }
         }

@@ -237,12 +237,7 @@ impl Jobs {
         }
         Ok(text)
     }
-    pub fn delegate(
-        &mut self,
-        req: &Request<'_>,
-        child: worker::Worker,
-        usage: std::sync::Arc<std::sync::Mutex<fixo_core::Usage>>,
-    ) -> Result<String> {
+    pub fn delegate(&mut self, req: &Request<'_>, child: worker::Worker) -> Result<String> {
         ensure!(self.jobs.len() < 16, "background job limit reached");
         ensure!(
             self.jobs
@@ -263,19 +258,14 @@ impl Jobs {
         let token = cancel.clone();
         let worker = tokio::spawn(async move {
             let start = std::time::Instant::now();
-            let mut used = fixo_core::Usage::default();
-            let result = child
-                .work(&mut tools, &token, &mut used)
-                .await
-                .and_then(|output| {
-                    if writable && !token.is_cancelled() {
-                        send.send(worker::Proposal::capture(&tools)?)
-                            .map_err(|_| anyhow::anyhow!("worker collection cancelled"))?;
-                    }
-                    Ok(output)
-                });
+            let result = child.work(&mut tools, &token).await.and_then(|output| {
+                if writable && !token.is_cancelled() {
+                    send.send(worker::Proposal::capture(&tools)?)
+                        .map_err(|_| anyhow::anyhow!("worker collection cancelled"))?;
+                }
+                Ok(output)
+            });
             drop(scratch);
-            usage.lock().unwrap_or_else(|e| e.into_inner()).add(used);
             CheckResult {
                 command: "spawn_subagent".into(),
                 exit_code: Some(if result.is_ok() { 0 } else { 1 }),
@@ -636,6 +626,7 @@ mod tests {
             approvals: None,
             root: &root,
             context: "",
+            guidance: None,
             grants: &Default::default(),
             rules: &Default::default(),
             git: &Default::default(),
@@ -649,6 +640,7 @@ mod tests {
             policy: Policy::default(),
             workers: 0,
             repairs: 0,
+            repair_from: &[],
             rollback_on_failure: false,
             syntax_check: "warn",
             context_tokens: 64000,
@@ -707,6 +699,7 @@ mod tests {
             approvals: None,
             root: &root,
             context: "",
+            guidance: None,
             grants: &Default::default(),
             rules: &Default::default(),
             git: &Default::default(),
@@ -720,6 +713,7 @@ mod tests {
             policy: Policy::default(),
             workers: 0,
             repairs: 0,
+            repair_from: &[],
             rollback_on_failure: false,
             syntax_check: "warn",
             context_tokens: 64000,
@@ -752,6 +746,7 @@ mod tests {
             approvals: None,
             root: &root,
             context: "",
+            guidance: None,
             grants: &Default::default(),
             rules: &Default::default(),
             git: &Default::default(),
@@ -765,6 +760,7 @@ mod tests {
             policy: Policy::default(),
             workers: 0,
             repairs: 0,
+            repair_from: &[],
             rollback_on_failure: false,
             syntax_check: "warn",
             context_tokens: 64000,

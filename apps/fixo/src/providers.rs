@@ -262,7 +262,10 @@ impl Client<'_> {
             } else {
                 "anthropic"
             };
-            return Provider::new(protocol, profile["baseUrl"].as_str(), model, key);
+            return Ok(
+                Provider::new(protocol, profile["baseUrl"].as_str(), model, key)?
+                    .with_profile(name),
+            );
         }
         let key = if let Some(key) = env_key {
             key

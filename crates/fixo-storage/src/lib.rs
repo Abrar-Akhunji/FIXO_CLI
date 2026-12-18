@@ -1,6 +1,7 @@
 //! Imported records are immutable. Resuming creates a new session linked to its parent.
 pub mod credentials;
 mod memory;
+mod metrics;
 use anyhow::{Context, Result, ensure};
 use fixo_core::{Message, Reply, RunResult};
 use rusqlite::{Connection, params};
@@ -63,6 +64,8 @@ impl Store {
  CREATE TABLE IF NOT EXISTS labels(id TEXT PRIMARY KEY,label TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS preferences(name TEXT PRIMARY KEY, value TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS metrics(id INTEGER PRIMARY KEY, happened INTEGER DEFAULT (unixepoch()),outcome TEXT NOT NULL, calls INTEGER NOT NULL, checks INTEGER NOT NULL);
+ CREATE TABLE IF NOT EXISTS metric_details(sample INTEGER PRIMARY KEY,detail TEXT NOT NULL);
+ CREATE TRIGGER IF NOT EXISTS clean_metric_detail AFTER DELETE ON metrics BEGIN DELETE FROM metric_details WHERE sample=OLD.id; END;
  PRAGMA user_version=3; COMMIT;")?;
         Ok(Self { db })
     }
@@ -159,21 +162,10 @@ impl Store {
         let tx = self.db.unchecked_transaction()?;
         let changed=tx.execute("UPDATE sessions SET history=?,outcome=?,updated=unixepoch() WHERE workspace=? AND id=? AND original IS NULL AND json_extract(outcome,'$.reason')='unfinished run'",params![serde_json::to_string(history)?,serde_json::to_string(result)?,workspace(cwd)?,id])?;
         ensure!(changed == 1, "run journal already closed");
-        if self.preference("telemetry")? == true {
-            tx.execute(
-                "INSERT INTO metrics(outcome,calls,checks) VALUES(?,?,?)",
-                params![
-                    serde_json::to_string(&result.outcome)?,
-                    result.usage.requests,
-                    result.checks.len()
-                ],
-            )?;
-            tx.execute(
-                "DELETE FROM metrics WHERE id<=(SELECT max(id)-1000 FROM metrics)",
-                [],
-            )?;
-        }
         tx.commit()?;
+        // Diagnostic writes are optional. A full metrics table must not turn
+        // a completed session into an unfinished one.
+        let _ = self.record_metrics(result);
         Ok(())
     }
     /// A separate connection lets a synchronous worker journal its changes
@@ -299,6 +291,36 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+    /// Aggregate completed runs in this branch, including pre-compaction
+    /// ancestors. A snapshot carries history, but never incurs a second bill.
+    pub fn run_stats(&self, cwd: &Path, id: &str) -> Result<Vec<fixo_core::RunStats>> {
+        let mut statement=self.db.prepare(
+            "WITH RECURSIVE chain(id,parent) AS (
+                SELECT id,parent FROM sessions WHERE workspace=?1 AND id=?2
+                UNION
+                SELECT s.id,s.parent FROM sessions s JOIN chain c ON c.parent=s.id WHERE s.workspace=?1
+            )
+            SELECT json_extract(s.outcome,'$.stats'),json_extract(s.outcome,'$.usage'),s.model
+            FROM sessions s JOIN chain c ON c.id=s.id WHERE s.workspace=?1 AND s.outcome IS NOT NULL
+            AND s.original IS NULL AND json_extract(s.outcome,'$.reason') IS NOT 'unfinished run'
+            ORDER BY s.rowid DESC")?;
+        let mut rows = statement.query(params![workspace(cwd)?, id])?;
+        let mut runs = Vec::new();
+        while let Some(row) = rows.next()? {
+            if let Some(json) = row.get::<_, Option<String>>(0)? {
+                runs.push(serde_json::from_str(&json)?);
+            } else if let Some(json) = row.get::<_, Option<String>>(1)? {
+                let mut stats = fixo_core::RunStats::default();
+                let model = row.get::<_, Option<String>>(2)?.unwrap_or_default();
+                stats
+                    .routes
+                    .insert(format!("unknown/{model}"), serde_json::from_str(&json)?);
+                runs.push(stats);
+            }
+        }
+        Ok(runs)
+    }
+
     pub fn report(&self, cwd: &Path, prefix: &str) -> Result<RunResult> {
         let (id, _) = self.session(cwd, prefix)?;
         let text: Option<String> = self.db.query_row(

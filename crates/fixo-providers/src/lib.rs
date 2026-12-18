@@ -88,6 +88,8 @@ struct Fallback {
 }
 #[derive(Clone)]
 pub struct Provider {
+    route: String,
+    usage: Arc<Mutex<Usage>>,
     resume_attempts: u8,
     fallback: Option<Fallback>,
     models_url: String,
@@ -129,6 +131,8 @@ impl Provider {
             "chat/completions"
         };
         Ok(Self {
+            route: format!("{name}/{model}"),
+            usage: Default::default(),
             resume_attempts: 0,
             fallback: None,
             models_url: format!("{}/models", base.trim_end_matches('/')),
@@ -141,6 +145,34 @@ impl Provider {
             name: name.to_owned(),
         })
     }
+    /// A custom adapter can speak the OpenAI protocol at a different rate.
+    pub fn with_profile(mut self, profile: &str) -> Self {
+        self.route = format!("{profile}/{}", self.model);
+        self
+    }
+
+    /// Workers share counters with their parent. Independent runs must not
+    /// inherit either usage or the previous run's fallback state.
+    pub fn for_run(&self) -> Self {
+        let mut run = self.clone();
+        run.usage = Default::default();
+        if let Some(other) = &mut run.fallback {
+            other.client.usage = Default::default();
+            other.active = Arc::new(AtomicBool::new(false));
+        }
+        run
+    }
+    pub fn usage_by_route(&self) -> BTreeMap<String, Usage> {
+        let mut result = BTreeMap::<String, Usage>::new();
+        for client in std::iter::once(self).chain(self.fallback.iter().map(|f| f.client.as_ref())) {
+            let usage = *client.usage.lock().unwrap_or_else(|e| e.into_inner());
+            if usage.requests > 0 {
+                result.entry(client.route.clone()).or_default().add(usage);
+            }
+        }
+        result
+    }
+
     pub fn with_resume(mut self, attempts: u8) -> Self {
         self.resume_attempts = attempts.min(3);
         if let Some(other) = &mut self.fallback {
@@ -254,6 +286,34 @@ impl Provider {
         tokio::select! {biased;_=cancel.cancelled()=>bail!("cancelled"),r=work=>r}
     }
     pub async fn chat(
+        &self,
+        system: &str,
+        messages: &[Message],
+        tools: &[Value],
+        cancel: &CancellationToken,
+        emit: &Publish<'_>,
+    ) -> Result<Reply> {
+        let reply = self
+            .route_chat(system, messages, tools, cancel, emit)
+            .await?;
+        let target = if reply.usage.fallback_requests > 0 {
+            self.fallback
+                .as_ref()
+                .context("missing fallback")?
+                .client
+                .as_ref()
+        } else {
+            self
+        };
+        target
+            .usage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .add(reply.usage);
+        Ok(reply)
+    }
+
+    async fn route_chat(
         &self,
         system: &str,
         messages: &[Message],
@@ -627,6 +687,7 @@ fn record_usage(usage: &mut Usage, v: &Value) {
         .as_u64()
         .or_else(|| data["prompt_tokens"].as_u64())
     {
+        usage.input_reports = 1;
         usage.input_tokens = n;
         usage.reported_requests = 1;
     }
@@ -634,6 +695,7 @@ fn record_usage(usage: &mut Usage, v: &Value) {
         .as_u64()
         .or_else(|| data["completion_tokens"].as_u64())
     {
+        usage.output_reports = 1;
         usage.output_tokens = n;
         usage.reported_requests = 1;
     }

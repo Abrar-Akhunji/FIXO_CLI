@@ -1,6 +1,8 @@
 //! v2 state is separate from every v1 file, even during a preview.
+mod instructions;
 use anyhow::{Context, Result, ensure};
 use fixo_core::Profile;
+pub use instructions::guidance;
 use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
@@ -26,9 +28,17 @@ pub fn state_root() -> Result<PathBuf> {
     Ok(home.join(".fixocli"))
 }
 
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Rates {
+    pub input: f64,
+    pub output: f64,
+}
+
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
+    pub usd_per_million: std::collections::BTreeMap<String, Rates>,
     pub model: Option<String>,
     pub provider: Option<String>,
     pub endpoint: Option<String>,
@@ -223,6 +233,17 @@ impl Settings {
             ),
             "invalid syntax check setting"
         );
+        for (route, rates) in &config.usd_per_million {
+            ensure!(
+                route
+                    .split_once('/')
+                    .is_some_and(|(p, m)| !p.trim().is_empty() && !m.trim().is_empty())
+                    && [rates.input, rates.output]
+                        .iter()
+                        .all(|rate| rate.is_finite() && *rate >= 0.0),
+                "invalid usd_per_million rate, use provider/model and nonnegative input/output values"
+            );
+        }
         Ok(config)
     }
 }
@@ -295,27 +316,7 @@ mod tests {
 /// Project-supplied instructions participate only after explicit trust. Re-read
 /// each turn so edits and deletions take effect without a background watcher.
 pub fn project_instructions(home: &Path, cwd: &Path, trusted: bool) -> String {
-    let mut paths = vec![];
-    if trusted {
-        let hidden = cwd.join(".fixo");
-        if !hidden.is_symlink() {
-            paths.push((hidden.join("FIXO.md"), "project-fixo"));
-        }
-        paths.push((cwd.join("FIXO.md"), "project-cwd"));
-    }
-    paths.push((home.join("FIXO.md"), "user"));
-    for (p, source) in paths {
-        if p.symlink_metadata()
-            .is_ok_and(|m| m.is_file() && m.len() <= 64 * 1024)
-            && let Ok(s) = fs::read_to_string(&p)
-            && !s.trim().is_empty()
-        {
-            return format!(
-                "<project-instructions source=\"{source}\">\n{s}\n</project-instructions>"
-            );
-        }
-    }
-    String::new()
+    guidance(home, cwd, trusted, |_| true)
 }
 #[cfg(test)]
 #[test]

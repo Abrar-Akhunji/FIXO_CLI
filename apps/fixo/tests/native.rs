@@ -57,6 +57,12 @@ fn native_startup_does_not_write_state() -> Result<()> {
         let out = cli(root.path()).env("PATH", "").arg(flag).output()?;
         assert!(out.status.success());
     }
+    let report = run(cli(root.path()).env("PATH", "").arg("doctor"), 0)?;
+    assert_eq!(
+        report["data"]["path_candidates"],
+        json!({"git":false,"gh":false})
+    );
+    assert_eq!(report["data"]["requires_node"], false);
     assert!(!root.path().join(".state").exists());
     Ok(())
 }
@@ -188,8 +194,12 @@ fn numbered(n: u32, name: &str, args: Value) -> Value {
     response
 }
 fn inline(root: &Path, lines: &str) -> Result<String> {
+    conversation(cli(root), lines)
+}
+
+fn conversation(mut command: Command, input: &str) -> Result<String> {
     use std::process::Stdio;
-    let mut child = cli(root)
+    let mut child = command
         .arg("--inline")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -198,11 +208,12 @@ fn inline(root: &Path, lines: &str) -> Result<String> {
         .stdin
         .take()
         .context("stdin")?
-        .write_all(lines.as_bytes())?;
-    let result = child.wait_with_output()?;
-    ensure!(result.status.success(), "terminal failed");
-    Ok(String::from_utf8(result.stdout)?)
+        .write_all(input.as_bytes())?;
+    let out = child.wait_with_output()?;
+    ensure!(out.status.success(), "terminal failed");
+    Ok(String::from_utf8(out.stdout)?)
 }
+
 #[test]
 fn native_todo_and_memory_commands() -> Result<()> {
     let t = tempfile::tempdir()?;
@@ -1508,6 +1519,9 @@ fn fallback_is_explicit_sticky_and_never_replays_ambiguous_calls() -> Result<()>
     assert_eq!(result["result"]["response"], "recovered");
     assert_eq!(result["result"]["usage"]["retries"], 2);
     assert_eq!(result["result"]["usage"]["fallback_requests"], 2);
+    let routes = &result["result"]["stats"]["routes"];
+    assert_eq!(routes["backup/test"]["requests"], 2);
+    assert!(routes["openai/test"].is_null());
     Ok(())
 }
 
@@ -1625,8 +1639,11 @@ fn review_views_and_skills_stay_within_the_profile() -> Result<()> {
     };
     git(&["init"])?;
     fs::write(root.join("lib.rs"), "pub fn original() {}\n")?;
-    git(&["add", "lib.rs"])?;
+    fs::write(root.join("private.rs"), "pub fn old_private() {}")?;
+    fs::write(root.join(".env"), "private config")?;
+    git(&["add", "lib.rs", "private.rs", ".env"])?;
     git(&["commit", "-m", "base"])?;
+    fs::write(root.join(".env"), "new-private-config")?;
     fs::write(root.join("lib.rs"), "pub fn visible_symbol() {} // TODO\n")?;
     fs::create_dir_all(root.join(".state/skills/check"))?;
     fs::write(root.join(".state/skills/check/SKILL.md"), "use a fixture")?;
@@ -1643,7 +1660,7 @@ fn review_views_and_skills_stay_within_the_profile() -> Result<()> {
     )?;
     let text = inline(
         root,
-        "/review\n/view lib.rs\n/view private.rs\n/select private.rs\n/find disallowed_symbol\n/map visible_symbol\n/skills use check\n/skills\n/skills show check\n/skills show hidden\n/skills clear\n/exit\n",
+        "/review\n/diff\n/view lib.rs\n/view private.rs\n/select private.rs\n/find disallowed_symbol\n/map visible_symbol\n/skills use check\n/skills\n/skills show check\n/skills show hidden\n/skills clear\n/exit\n",
     )?;
     for expected in [
         "Unfinished work",
@@ -1658,6 +1675,22 @@ fn review_views_and_skills_stay_within_the_profile() -> Result<()> {
         ensure!(text.contains(expected), "missing {expected}: {text}");
     }
     ensure!(!text.contains("disallowed_symbol()") && !text.contains("untrusted-instruction"));
+    let diff = run(cli(root).arg("/diff"), 0)?["data"]
+        .as_str()
+        .context("diff")?
+        .to_owned();
+    assert!(
+        diff.contains("+pub fn visible_symbol") && diff.contains("2 protected"),
+        "{diff}"
+    );
+    for denied in [
+        "old_private",
+        "private.rs",
+        "new-private-config",
+        "disallowed_symbol",
+    ] {
+        assert!(!diff.contains(denied), "{diff}");
+    }
     let mut ok = message("ready");
     ok["_context"] = json!(true);
     agent(
@@ -3028,5 +3061,504 @@ fn draft_pull_request_requires_stable_refs_remotes_and_passing_checks() -> Resul
         fs::read_to_string(output)?,
         "pr\ncreate\n--draft\n--fill\n--head\ncodex/fixture\n--base\nmain\n"
     );
+    Ok(())
+}
+
+#[test]
+fn usage_and_context_include_workers_and_survive_compaction_without_duplicate_charges() -> Result<()>
+{
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let empty = inline(root, "/usage\n/context\n/quit\n")?;
+    assert!(
+        empty.contains("0 of 0 replies") && empty.contains("2 used / 64,000 limit"),
+        "{empty}"
+    );
+    let settings = root.join(".state/v2/settings.json");
+    fs::write(
+        &settings,
+        json!({"usd_per_million":{"openai/test":{"input":2.0,"output":8}}}).to_string(),
+    )?;
+    let meter = |mut value: Value| {
+        value["usage"] = json!({"prompt_tokens":2500,"completion_tokens":500});
+        value
+    };
+    let first = agent(
+        root,
+        vec![
+            meter(reply(
+                "spawn_subagent",
+                json!({"type":"Explore","task":"look"}),
+            )),
+            meter(message("worker answer")),
+            meter(message("parent answer")),
+        ],
+        &["--workers", "1", "look"],
+        0,
+    )?;
+    let id = first["result"]["session_id"]
+        .as_str()
+        .context("missing session")?;
+    assert_eq!(first["result"]["usage"]["requests"], 3);
+    // An unrelated run in the same workspace must not affect totals.
+    agent(
+        root,
+        vec![meter(message("unrelated"))],
+        &["separate topic"],
+        0,
+    )?;
+    let second = agent(
+        root,
+        vec![meter(message("resumed"))],
+        &["--resume", id, "next question"],
+        0,
+    )?;
+    let latest = second["result"]["session_id"]
+        .as_str()
+        .context("missing session")?;
+    let one = run(cli(root).args(["--resume", latest, "/usage"]), 0)?;
+    assert!(
+        one["data"]
+            .as_str()
+            .is_some_and(|v| v.contains("$0.036000"))
+    );
+    let text = inline(
+        root,
+        &format!(
+            "/resume {latest}\n/usage\n/context-window\n/compact\n/model changed\n/usage\n/stats\n/quit\n"
+        ),
+    )?;
+    for part in [
+        "Input 10,000 · output 2,000",
+        "4 of 4 replies",
+        "openai/test · 10,000 in / 2,000 out",
+        "Estimated Cost (USD) · $0.036000",
+        "Context Window Utilization",
+        "Context Breakdown",
+        "System & instructions · ~",
+        "remaining",
+    ] {
+        assert_eq!(text.matches(part).count(), 2, "{part} in {text}");
+    }
+    assert!(
+        text.contains("2 completed runs") && text.contains("1 turns"),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn estimates_require_complete_reports_and_explicit_nonnegative_rates() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let mut partial = message("answer");
+    partial["usage"] = json!({"prompt_tokens":2500});
+    let result = agent(root, vec![partial], &["hi"], 0)?;
+    let id = result["result"]["session_id"]
+        .as_str()
+        .context("missing session")?;
+    let settings = root.join(".state/v2/settings.json");
+    let rate = |input: f64| {
+        json!({"usd_per_million":{"openai/test":{"input":input,"output":8}}}).to_string()
+    };
+    fs::write(&settings, rate(2.0))?;
+    let text = inline(root, &format!("/resume {id}\n/usage\n/quit\n"))?;
+    assert!(
+        text.contains("incomplete token counts")
+            && text.contains("Estimated Cost (USD) · unavailable"),
+        "{text}"
+    );
+    fs::write(&settings, rate(-1.0))?;
+    let out = run(cli(root).args(["--model", "test", "hi"]), 1)?;
+    assert!(
+        out["result"]["response"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("usd_per_million")),
+        "{out}"
+    );
+    Ok(())
+}
+
+#[test]
+fn inline_repairs_require_grants_and_rerun_real_checks() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::write(root.join("note"), "bad\n")?;
+    let check = if cfg!(windows) {
+        "findstr /x good note"
+    } else {
+        "grep -qx good note"
+    };
+    let mut cmd = cli(root);
+    cmd.args(["--check", check]);
+    let failed = conversation(cmd, "/test\n/fix-tests\n/exit\n")?;
+    assert!(
+        failed.contains("FAIL") && failed.contains("--allow-edit"),
+        "{failed}"
+    );
+    assert_eq!(fs::read_to_string(root.join("note"))?, "bad\n");
+    let mut read = reply("read_file", json!({"path":"note"}));
+    read["_required_text"] = json!("Repair these failed tests");
+    let (url, server) = serve(vec![
+        read,
+        numbered(
+            2,
+            "str_replace",
+            json!({"path":"note","oldString":"bad","newString":"good"}),
+        ),
+        message("repaired"),
+    ])?;
+    let mut cmd = cli(root);
+    cmd.env("FIXO_API_URL", url).args([
+        "--model",
+        "test",
+        "--check",
+        check,
+        "--allow-edit",
+        "note",
+    ]);
+    let result = conversation(cmd, "/fix-tests\n/test\n/show-run\n/exit\n")?;
+    server.join().map_err(|_| anyhow::anyhow!("fixture"))??;
+    assert!(
+        result.contains("FAIL")
+            && result.contains("PASS")
+            && result.contains("repaired")
+            && result.contains("\"previous_checks\"")
+            && result.contains("\"exit_code\": 1")
+            && result.contains("\"verification\": \"passed\""),
+        "{result}"
+    );
+    assert_eq!(fs::read_to_string(root.join("note"))?, "good\n");
+    Ok(())
+}
+
+#[test]
+fn loop_executes_read_only_without_changing_the_active_conversation() -> Result<()> {
+    use std::process::Stdio;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let first = agent(root, vec![message("manual-only")], &["hi"], 0)?;
+    let id = first["result"]["session_id"].as_str().context("session")?;
+    let mut scheduled = message("timer finished");
+    scheduled["_exclude_text"] = json!("manual-only");
+    scheduled["_required_text"] = json!("inspect once");
+    scheduled["_tools"] = json!([
+        "read_file",
+        "list_dir",
+        "glob_files",
+        "search_code",
+        "extract_imports",
+        "extract_symbols",
+        "todo_read",
+        "ask_user_question"
+    ]);
+    let (url, server) = serve(vec![scheduled])?;
+    let mut child = cli(root)
+        .args([
+            "--model",
+            "test",
+            "--inline",
+            "--allow-edit",
+            "note",
+            "--allow-command",
+            pass(),
+        ])
+        .env("FIXO_API_URL", url)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut input = child.stdin.take().context("stdin")?;
+    writeln!(input, "/resume {id}\n/loop 5s inspect once")?;
+    let request = server.join().map_err(|_| anyhow::anyhow!("fixture"))?;
+    writeln!(input, "/loop stop loop-1\n/loop list\n/log\n/quit")?;
+    drop(input);
+    let output = child.wait_with_output()?;
+    request?;
+    let text = String::from_utf8(output.stdout)?;
+    ensure!(
+        output.status.success()
+            && text.contains("timer finished")
+            && text.contains("No active loops")
+            && text.contains("manual-only"),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn profile_diagnostics_exclude_prompt_details_and_respect_opt_out() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let fail_read = || {
+        agent(
+            root,
+            vec![
+                reply("read_file", json!({"path":"private-file"})),
+                message("ignored"),
+            ],
+            &["private-question"],
+            1,
+        )
+    };
+    fail_read()?;
+    assert!(inline(root, "/telemetry\n/telemetry on\n/exit\n")?.contains("0 samples"));
+    for _ in 0..3 {
+        fail_read()?;
+    }
+    let text = inline(
+        root,
+        "/doctor\n/telemetry report\n/telemetry recent\n/telemetry off\n/exit\n",
+    )?;
+    assert!(
+        text.contains("diagnostics_last_24h")
+            && text.contains("read_file failed 3")
+            && text.contains("3 samples"),
+        "{text}"
+    );
+    assert!(!text.contains("private-question") && !text.contains("private-file"));
+    fail_read()?;
+    let one = run(cli(root).arg("/telemetry report"), 0)?;
+    assert!(
+        one["data"]
+            .as_str()
+            .is_some_and(|s| s.contains("read_file failed 3"))
+    );
+    let cleared = inline(
+        root,
+        "/telemetry clear\n/telemetry\n/telemetry clear confirm\n/telemetry report\n/telemetry\n/exit\n",
+    )?;
+    assert!(
+        cleared.contains("3 samples")
+            && cleared.contains("No recorded issues")
+            && cleared.contains("0 samples"),
+        "{cleared}"
+    );
+    Ok(())
+}
+
+#[test]
+fn single_invocation_repair_preserves_first_failure_and_does_not_run_on_green() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let check = if cfg!(windows) {
+        "findstr /x good note"
+    } else {
+        "grep -qx good note"
+    };
+    fs::write(root.join("note"), "bad\n")?;
+    let before = run(cli(root).args(["--check", check, "/test"]), 1)?;
+    assert_eq!(before["result"]["verification"], "failed");
+    let fixed = agent(
+        root,
+        vec![
+            reply("read_file", json!({"path":"note"})),
+            numbered(
+                2,
+                "str_replace",
+                json!({"path":"note","oldString":"bad","newString":"good"}),
+            ),
+            message("fixed"),
+        ],
+        &["--check", check, "--allow-edit", "note", "/fix-tests"],
+        0,
+    )?;
+    assert_eq!(fixed["result"]["previous_checks"][0][0]["exit_code"], 1);
+    assert_eq!(fixed["result"]["checks"][0]["exit_code"], 0);
+    let id = fixed["result"]["session_id"].as_str().context("run id")?;
+    let report = run(cli(root).args(["show-run", id]), 0)?;
+    assert_eq!(report["data"], fixed["result"]);
+    let again = run(cli(root).args(["--check", check, "/fix-tests"]), 0)?;
+    assert_eq!(again["result"]["usage"]["requests"], 0);
+    Ok(())
+}
+
+#[test]
+fn local_slash_commands_never_fall_through_to_a_provider() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    fs::write(
+        root.join("lib.rs"),
+        "use std::io;\npub fn visible_name() {}\n",
+    )?;
+    fs::create_dir_all(root.join(".state/skills/local"))?;
+    fs::write(root.join(".state/skills/local/SKILL.md"), "local-skill")?;
+    for (command, expected) in [
+        ("/help", "/usage"),
+        ("/trust", "Project configuration false"),
+        ("/doctor", "model_selected"),
+        ("/index", "Indexed 1 files"),
+        ("/find visible_name", "lib.rs"),
+        ("/explain lib.rs", "std::io"),
+        ("/view lib.rs", "pub fn visible_name"),
+        ("/map visible_name", "lib.rs"),
+        ("/todo add check", "check"),
+        ("/remember workspace note", "Note saved locally"),
+        ("/memory", "workspace note"),
+        ("/skills show local", "local-skill"),
+        ("/mcp list", "Configured servers"),
+        ("/telemetry on", "telemetry ON"),
+        ("/telemetry off", "telemetry OFF"),
+    ] {
+        let data = run(cli(root).arg(command), 0)?;
+        assert!(
+            data["data"].as_str().is_some_and(|s| s.contains(expected)),
+            "{command} -> {data}"
+        );
+    }
+    for command in [
+        "/view-plan extra",
+        "/nonsense private-note",
+        "/edit 1",
+        "/skills use local",
+        "/view ../private",
+    ] {
+        let error = run(cli(root).arg(command), 1)?;
+        assert!(!error.to_string().contains("set FIXO_MODEL"));
+    }
+    let out = agent(root, vec![message("literal")], &["--task", "/literal"], 0)?;
+    assert_eq!(out["result"]["response"], "literal");
+    Ok(())
+}
+
+#[test]
+fn worker_and_parent_read_batches_share_the_configured_token_ceiling() -> Result<()> {
+    for worker in [false, true] {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        fs::write(root.join("first"), "alpha ".repeat(500))?;
+        fs::write(root.join("second"), "beta ".repeat(500))?;
+        let mut batch = reply("read_file", json!({"path":"first"}));
+        let next = numbered(2, "read_file", json!({"path":"second"}));
+        batch["choices"][0]["message"]["tool_calls"]
+            .as_array_mut()
+            .context("tool calls")?
+            .push(next["choices"][0]["message"]["tool_calls"][0].clone());
+        let mut finish = message("done");
+        finish["_required_text"] = json!("Context-Budget Guard");
+        finish["_exclude_text"] = json!("beta beta");
+        let mut responses = vec![];
+        if worker {
+            responses.push(reply(
+                "spawn_subagent",
+                json!({"type":"Explore","task":"read both"}),
+            ));
+        }
+        responses.extend([batch, finish]);
+        if worker {
+            responses.push(message("parent"));
+        }
+        let run = agent(
+            root,
+            responses,
+            &["--context-tokens", "1024", "--workers", "1", "look"],
+            0,
+        )?;
+        assert_eq!(
+            run["result"]["usage"]["requests"],
+            if worker { 4 } else { 2 }
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn worker_context_files_cannot_bypass_the_model_token_limit() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    fs::write(root.join("large"), "private ".repeat(3000))?;
+    let mut done = message("blocked");
+    done["_exclude_text"] = json!("private private");
+    done["_required_text"] = json!("active turn exceeds");
+    let run = agent(
+        root,
+        vec![
+            reply(
+                "spawn_subagent",
+                json!({"type":"Explore","task":"check","contextFiles":["large"]}),
+            ),
+            done,
+        ],
+        &["--context-tokens", "1024", "--workers", "1", "look"],
+        1,
+    )?;
+    assert_eq!(run["result"]["usage"]["requests"], 2);
+    Ok(())
+}
+
+#[test]
+fn rule_trust_persists_only_for_the_selected_project_and_never_grants_checks() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let other = root.join("nested");
+    fs::create_dir_all(root.join(".fixo/rules"))?;
+    fs::create_dir_all(&other)?;
+    fs::write(root.join("AGENTS.md"), "scoped-agent-rule")?;
+    fs::write(root.join("CLAUDE.md"), "blocked-rule")?;
+    fs::write(root.join(".fixo/rules/test.md"), "trusted-nested-rule")?;
+    fs::write(
+        root.join(".fixo/permissions.json"),
+        json!({"rules":[{"pattern":"Read(CLAUDE.md)","decision":"deny"}]}).to_string(),
+    )?;
+    fs::write(
+        root.join(".freellmapi.yml"),
+        "checkCommand: echo not-authorized\n",
+    )?;
+    let ask = |expected: bool, mode: &str| -> Result<()> {
+        let mut answer = message("ok");
+        answer["_guidance"] = if expected {
+            json!({"include":["scoped-agent-rule","trusted-nested-rule"],"exclude":["blocked-rule"]})
+        } else {
+            json!({"exclude":["scoped-agent-rule","blocked-rule","trusted-nested-rule"]})
+        };
+        agent(root, vec![answer], &["--mode", mode, "hello"], 0)?;
+        Ok(())
+    };
+    ask(false, "build")?;
+    run(cli(root).arg("/trust yes"), 0)?;
+    ask(true, "build")?;
+    ask(false, "scout")?;
+    let denied = run(cli(root).arg("/test"), 1)?;
+    assert_eq!(denied["result"]["checks"], json!([]));
+    let trust = run(
+        cli(&other)
+            .env("FIXO_HOME", root.join(".state"))
+            .arg("/trust"),
+        0,
+    )?;
+    assert!(
+        trust["data"]
+            .as_str()
+            .is_some_and(|s| s.contains("Saved instruction trust false"))
+    );
+    run(cli(root).arg("/trust revoke"), 0)?;
+    ask(false, "build")?;
+    Ok(())
+}
+
+#[test]
+fn instruction_changes_reach_the_next_provider_request_once() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    run(cli(root).arg("/trust yes"), 0)?;
+    let mut turns = vec![];
+    for (n,expect) in [
+        json!({"exclude":["Repository guidance created","first-rule"],"next":{"root":root,"body":"first-rule"}}),
+        json!({"include":["Repository guidance created","first-rule"],"next":{"root":root,"body":"second-rule"}}),
+        json!({"include":["Repository guidance updated","second-rule"],"exclude":["first-rule"]}),
+        json!({"include":["second-rule"],"exclude":["Repository guidance updated"],"next":{"root":root}}),
+        json!({"include":["Repository guidance removed"],"exclude":["first-rule","second-rule"]}),
+    ].into_iter().enumerate(){
+        let mut answer=if n==4{message("ok")}else{
+            let file=format!("file-{n}");
+            fs::write(root.join(&file),"fixture")?;
+            numbered((n+1) as u32,"read_file",json!({"path":file}))
+        };
+        answer["_guidance"]=expect;
+        turns.push(answer);
+    }
+    let result = agent(root, turns, &["look"], 0)?;
+    let id = result["result"]["session_id"].as_str().context("session")?;
+    let log = run(cli(root).args(["--resume", id, "/log"]), 0)?.to_string();
+    assert!(!log.contains("first-rule") && !log.contains("second-rule"));
     Ok(())
 }

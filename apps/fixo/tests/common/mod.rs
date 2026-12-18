@@ -96,6 +96,43 @@ pub fn serve(responses: Vec<Value>) -> Result<(String, thread::JoinHandle<Result
                 0
             };
             let response = queued.remove(index);
+            if let Some(fixture) = response["_guidance"].as_object() {
+                let system = req["messages"][0]["content"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("system"))?;
+                for (name, value) in fixture {
+                    match name.as_str() {
+                        "include" | "exclude" => {
+                            for word in value
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str)
+                            {
+                                ensure!(
+                                    system.contains(word) == (name == "include"),
+                                    "instruction mismatch {name} {word}"
+                                );
+                            }
+                        }
+                        "next" => {
+                            let dir = value["root"]
+                                .as_str()
+                                .ok_or_else(|| anyhow::anyhow!("missing workspace"))?;
+                            let file = std::path::Path::new(dir).join("FIXO.md");
+                            if let Some(body) = value["body"].as_str() {
+                                std::fs::write(file, body)?;
+                            } else {
+                                std::fs::rename(
+                                    file,
+                                    std::path::Path::new(dir).join("retired-guidance.txt"),
+                                )?;
+                            }
+                        }
+                        _ => anyhow::bail!("invalid guidance fixture"),
+                    }
+                }
+            }
             if let Some(path) = response["_unchanged"].as_str() {
                 ensure!(
                     std::fs::read_to_string(path)? == "original",

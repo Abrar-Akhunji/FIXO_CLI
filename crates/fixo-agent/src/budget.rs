@@ -89,20 +89,47 @@ impl Visits {
 }
 pub const MAX_BYTES: usize = 1_000_000;
 
+/// Prefer a bounded head and tail to dropping an entire turn. A current
+/// file read can authorize an edit, so its exact contents must stay visible.
+fn shorten_outputs(messages: &mut [Message], cap: usize) -> bool {
+    let active = messages
+        .iter()
+        .rposition(|m| matches!(m, Message::User { .. }))
+        .unwrap_or(0);
+    let mut protected = HashSet::new();
+    let mut changed = false;
+    for (i, message) in messages.iter_mut().enumerate() {
+        match message {
+            Message::Assistant { reply } if i >= active => {
+                protected.extend(
+                    reply
+                        .calls
+                        .iter()
+                        .filter(|call| call.name == "read_file")
+                        .map(|call| call.id.clone()),
+                );
+            }
+            Message::Tool { id, text } if text.len() > cap + 96 && !protected.contains(id) => {
+                let head = text.floor_char_boundary(cap / 2);
+                let tail = text.ceil_char_boundary(text.len() - cap / 2);
+                text.replace_range(
+                    head..tail,
+                    "\n[Tool output shortened for context. Recheck omitted details before use.]\n",
+                );
+                changed = true;
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
 pub fn project(history: &[Message], limit: usize) -> Result<Vec<Message>> {
     if serde_json::to_vec(history)?.len() <= limit {
         return Ok(history.to_vec());
     }
     let mut reduced = history.to_vec();
-    let last = reduced.len().saturating_sub(4);
-    for m in &mut reduced[..last] {
-        if let Message::Tool { text, .. } = m
-            && text.len() > 2048
-        {
-            text.truncate(text.floor_char_boundary(2048));
-            text.push_str("\n[older output truncated, read the file again if needed]");
-        }
-    }
+    shorten_outputs(&mut reduced, 2048);
     if serde_json::to_vec(&reduced)?.len() <= limit {
         return Ok(reduced);
     }
@@ -137,16 +164,31 @@ pub fn for_model(
     limit: usize,
     images: usize,
 ) -> Result<Vec<Message>> {
+    for_request(history, model, limit, images, MAX_BYTES)
+}
+
+pub(super) fn for_request(
+    history: &[Message],
+    model: &str,
+    limit: usize,
+    images: usize,
+    byte_limit: usize,
+) -> Result<Vec<Message>> {
     ensure!(
         limit > images * 1500,
         "image attachments exceed the context budget"
     );
-    let mut projection = project(history, MAX_BYTES)?;
+    let mut projection = project(history, byte_limit)?;
     // For small prompts the encoded text cannot have more tokens than bytes.
     if serde_json::to_vec(&projection)?.len() * 2 + images * 1500 + 2 <= limit {
         return Ok(projection);
     }
     if fixo_context::tokens::estimate(model, &projection, images) <= limit {
+        return Ok(projection);
+    }
+    if shorten_outputs(&mut projection, (limit / 4).clamp(160, 2048))
+        && fixo_context::tokens::estimate(model, &projection, images) <= limit
+    {
         return Ok(projection);
     }
     let mut remaining = limit.saturating_sub(2 + images * 1500 + 64);
@@ -172,6 +214,43 @@ pub fn for_model(
     );
     Ok(keep)
 }
+/// Charge the assistant invocation and earlier results in the same batch
+/// before allowing another read. Avoid loading the tokenizer for non-read turns.
+pub(super) fn account_reads(
+    tools: &mut Tools,
+    model: &str,
+    limit: usize,
+    images: usize,
+    projection: &[Message],
+    assistant: &Message,
+) {
+    tools.conversation = None;
+    if !matches!(assistant,Message::Assistant{reply} if reply.calls.iter().any(|c|c.name=="read_file"))
+    {
+        return;
+    }
+    // A small projected conversation and the largest single permitted
+    // excerpt often fit using bytes alone as a conservative upper bound.
+    let cap = (limit as f64 * tools.limits.predictive_budget_pct) as usize;
+    if matches!(assistant,Message::Assistant{reply} if reply.calls.len()==1)
+        && cap > fixo_tools::MAX_EXCERPT_BYTES
+        && serde_json::to_vec(&(projection, assistant)).is_ok_and(|encoded| {
+            encoded.len() * 2 + images * 1500 + fixo_tools::MAX_EXCERPT_BYTES + 6 <= cap
+        })
+    {
+        return;
+    }
+    let used = fixo_context::tokens::estimate(model, projection, images).saturating_add(
+        fixo_context::tokens::estimate(model, std::slice::from_ref(assistant), 0) - 2,
+    );
+    tools.conversation = Some((model.to_owned(), used.saturating_add(4), limit));
+}
+pub(super) fn account_output(tools: &mut Tools, text: &str) {
+    if let Some((model, current, _)) = &mut tools.conversation {
+        *current = current.saturating_add(4 + fixo_context::tokens::count(model, text));
+    }
+}
+
 pub fn compact(store: &Store, root: &Path, id: &str) -> Result<String> {
     let (id, history) = store.session(root, id)?;
     let count = history
@@ -291,6 +370,61 @@ mod tests {
             assert!(!visits.record(&make(&format!("f{i}")))?)
         }
         assert!(!visits.record(&make("a"))?);
+        Ok(())
+    }
+    #[test]
+    fn token_pressure_shortens_tool_output_without_fabricating_calls_or_partial_active_reads()
+    -> Result<()> {
+        let turn = |name: &str, body: &str| {
+            vec![
+                Message::User {
+                    text: "Inspect".into(),
+                },
+                Message::Assistant {
+                    reply: Reply {
+                        calls: vec![ToolCall {
+                            id: "t".into(),
+                            name: name.into(),
+                            args: serde_json::json!({"path":"a"}),
+                        }],
+                        ..Default::default()
+                    },
+                },
+                Message::Tool {
+                    id: "t".into(),
+                    text: body.into(),
+                },
+            ]
+        };
+        let huge = format!("first {} last", "图λ🥝".repeat(3000));
+        let mut old = turn("read_file", &huge);
+        assert!(for_model(&old, "test", 1024, 0).is_err());
+        old.push(Message::User {
+            text: "next".into(),
+        });
+        for source in [&old, &turn("search_code", &huge)] {
+            let original = serde_json::to_vec(source)?;
+            let output = for_model(source, "test", 1024, 0)?;
+            assert_eq!(source.len(), output.len());
+            assert_eq!(
+                serde_json::to_vec(&output[..2])?,
+                serde_json::to_vec(&source[..2])?
+            );
+            assert!(
+                matches!(&output[2],Message::Tool{id,text}if id=="t" && text.starts_with("first") && text.ends_with("last") && text.contains("shortened"))
+            );
+            assert!(fixo_context::tokens::estimate("test", &output, 0) <= 1024);
+            assert_eq!(original, serde_json::to_vec(source)?);
+        }
+        let mut excessive = turn("write_file", "done");
+        if let Message::Assistant { reply } = &mut excessive[1] {
+            reply.calls[0].args = serde_json::json!({"content":huge});
+        }
+        assert!(for_model(&excessive, "test", 1024, 0).is_err());
+        excessive.push(Message::User {
+            text: "continue".into(),
+        });
+        assert_eq!(for_model(&excessive, "test", 1024, 0)?.len(), 1);
         Ok(())
     }
     #[test]

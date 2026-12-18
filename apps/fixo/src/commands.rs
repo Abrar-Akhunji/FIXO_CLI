@@ -1,7 +1,7 @@
 //! Local commands never send their arguments or session data to a provider.
 use super::*;
 use fixo_core::Message;
-pub const HELP: &str = "Sessions   /new  /session [list|load ID|new|rename ID NAME|delete ID confirm]  /sessions  /resume [ID or label]  /continue  /rename NAME  /snapshot [NAME]  /rewind TURN  /log  /stats  /runs  /jobs [ID]  /show-run [ID]  /usage  /compact  /context  /context-window\nWorkspace  /diff [ID]  /undo [ID]  /view PATH  /index  /map [QUERY]  /find QUERY  /explain QUERY  /select PATH  /unselect  /memory  /remember NOTE  /forget confirm  /todo help  /skills [use ID|show ID|clear]  /mcp list  /trust  /test  /review  /fix-tests  /fix-ci\nAgent      /model NAME  /model-routing [TIER MODEL]  /providers [use ID MODEL]  /image PATH  /loop 30s PROMPT  /mode PLAN|BUILD|EXPLORE|SCOUT  /plan TASK  /view-plan  /run-plan REVISION\nTerminal   /history clear  /theme  /variant  /pastes  /edit ID  /telemetry [on|off]  /clear  /doctor  /help  /exit";
+pub const HELP: &str = "Sessions   /new  /session [list|load ID|new|rename ID NAME|delete ID confirm]  /sessions  /resume [ID or label]  /continue  /rename NAME  /snapshot [NAME]  /rewind TURN  /log  /stats  /runs  /jobs [ID]  /show-run [ID]  /usage  /compact  /context  /context-window\nWorkspace  /diff [ID]  /undo [ID]  /view PATH  /index  /map [QUERY]  /find QUERY  /explain QUERY  /select PATH  /unselect  /memory  /remember NOTE  /forget confirm  /todo help  /skills [use ID|show ID|clear]  /mcp list  /trust [yes|revoke]  /test  /review  /fix-tests  /fix-ci\nAgent      /model NAME  /model-routing [TIER MODEL]  /providers [use ID MODEL]  /image PATH  /loop 30s PROMPT  /mode PLAN|BUILD|EXPLORE|SCOUT  /plan TASK  /view-plan  /run-plan REVISION\nTerminal   /history clear  /theme  /variant  /pastes  /edit ID  /telemetry [on|off|report|recent|clear confirm]  /clear  /doctor  /help  /exit";
 impl Client<'_> {
     pub(super) fn complete_paths(&self, prefix: &str) -> Vec<String> {
         let directory = prefix.rsplit_once('/').map_or(".", |(folder, _)| folder);
@@ -68,8 +68,29 @@ impl Client<'_> {
         match arg {
             "on" | "enable" => self.store.set_preference("telemetry", &json!(true))?,
             "off" | "disable" => self.store.set_preference("telemetry", &json!(false))?,
-            "" => {}
-            _ => bail!("use /telemetry on|off"),
+            "clear confirm" => {
+                return Ok(format!(
+                    "Cleared {} local samples",
+                    self.store.clear_metrics()?
+                ));
+            }
+            "recent" => {
+                return Ok(serde_json::to_string_pretty(
+                    &self.store.recent_metrics(20)?,
+                )?);
+            }
+            "report" => {
+                let mut lines = self.store.diagnostics()?;
+                if lines.is_empty() {
+                    lines.push("No recorded issues.".into());
+                }
+                return Ok(format!(
+                    "Local profile diagnostics · last 24 hours\n{}",
+                    lines.join("\n")
+                ));
+            }
+            "" | "status" => {}
+            _ => bail!("use /telemetry on|off|report|recent|clear confirm"),
         }
         let state = if self.store.preference("telemetry")? == true {
             "ON"
@@ -79,6 +100,35 @@ impl Client<'_> {
         Ok(format!(
             "Local telemetry {state} · {} samples · no remote reporting",
             self.store.metric_count()?
+        ))
+    }
+    pub(super) fn rule_key(&self) -> Result<String> {
+        Ok(format!(
+            "rule-trust-{}",
+            fixo_workspace::digest(self.root.canonicalize()?.as_os_str().as_encoded_bytes())
+        ))
+    }
+    fn rule_trust(&self, arg: &str) -> Result<String> {
+        let key = self.rule_key()?;
+        match arg {
+            "yes" | "add" | "allow" => self.store.set_preference(&key, &json!(true))?,
+            "no" | "remove" | "revoke" => self.store.set_preference(&key, &json!(false))?,
+            "" | "status" => {}
+            _ => bail!("use /trust yes|revoke"),
+        }
+        let saved = self.store.preference(&key)? == true;
+        let flag = if self.args.trust_project {
+            " · --trust-project remains in effect for this invocation"
+        } else {
+            ""
+        };
+        Ok(format!(
+            "Project configuration {} · approved files {:?} · command grants {} · OS isolation {}\nSaved instruction trust {saved} for {}{flag}\n/trust yes permits project instruction files only. Checks and integrations require separate grants.",
+            self.args.trust_project,
+            self.args.allow_edit,
+            self.args.allow_command.len(),
+            self.policy.isolate,
+            self.root.display()
         ))
     }
     pub(super) fn skill(&mut self, arg: &str) -> Result<String> {
@@ -143,38 +193,70 @@ impl Client<'_> {
     }
     pub(super) async fn review(&self, cmd: &str) -> Result<String> {
         let token = CancellationToken::new();
-        let diff = self
-            .policy
-            .program(
-                self.root,
-                "git",
-                &["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--"],
-                &token,
-            )
-            .await?;
-        if diff.is_empty() {
+        let rules = fixo_tools::Rules::load(self.home, self.root)?;
+        // Disable rename detection so both paths are checked independently.
+        // Name-status prefixes avoid losing leading spaces in the first path.
+        let flags = [
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--relative",
+            "--no-color",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=all",
+        ];
+        let mut list = flags.to_vec();
+        list.extend(["--name-status", "HEAD", "--"]);
+        let changed = self.policy.program(self.root, "git", &list, &token).await?;
+        if changed.is_empty() {
             return Ok("No diff to review".into());
         }
+        let mut paths = vec![];
+        let mut hidden = 0;
+        for line in changed.lines() {
+            let (_, path) = line.split_once('\t').context("invalid Git path list")?;
+            if path.starts_with('"')
+                || path.contains('\u{fffd}')
+                || !fixo_workspace::allowed(Path::new(path))
+                || rules.check("read_file", path).is_err()
+                || self.root.join(path).is_dir()
+            {
+                hidden += 1;
+            } else {
+                paths.push(path);
+            }
+        }
+        let notice = if hidden > 0 {
+            format!("\n{hidden} protected or unsupported paths omitted")
+        } else {
+            String::new()
+        };
+        if paths.is_empty() {
+            return Ok(format!("No visible diff{notice}"));
+        }
+        let args = |extra: &'static str| {
+            let mut args = flags.to_vec();
+            args.extend([extra, "HEAD", "--"]);
+            args.extend_from_slice(&paths);
+            args
+        };
+        let diff = self
+            .policy
+            .program(self.root, "git", &args("--patch"), &token)
+            .await?;
         if cmd == "/diff" {
-            return Ok(diff);
+            return Ok(format!("{diff}{notice}"));
         }
         let summary = self
             .policy
-            .program(
-                self.root,
-                "git",
-                &["diff", "--no-ext-diff", "--stat", "HEAD", "--"],
-                &token,
-            )
+            .program(self.root, "git", &args("--stat"), &token)
             .await?;
+        let summary = format!("{summary}{notice}");
         let checks = self
             .policy
-            .program(
-                self.root,
-                "git",
-                &["diff", "--no-ext-diff", "--check", "HEAD", "--"],
-                &token,
-            )
+            .program(self.root, "git", &args("--check"), &token)
             .await;
         let mut notes = vec![
             summary,
@@ -186,7 +268,7 @@ impl Client<'_> {
         for (n, line) in diff
             .lines()
             .enumerate()
-            .filter(|(_, line)| line.starts_with('+'))
+            .filter(|(_, line)| line.starts_with('+') && !line.starts_with("+++ "))
         {
             if ["TODO", "FIXME", "placeholder", "not available yet"]
                 .iter()
@@ -256,6 +338,19 @@ impl Client<'_> {
     ) -> Result<String> {
         let db = &self.store;
         let root = self.root;
+        if matches!(cmd, "/stats" | "/usage" | "/context" | "/context-window") {
+            let session = match resume.as_deref() {
+                Some(id) => Some(id.to_owned()),
+                None => db.list(root)?.into_iter().next(),
+            };
+            return match session {
+                Some(id) => {
+                    let (actual, history) = db.session(root, &id)?;
+                    self.analytics(cmd, Some(&actual), &history)
+                }
+                None => self.analytics(cmd, None, &[]),
+            };
+        }
         if cmd == "/session" {
             let (action, value) = arg.split_once(' ').unwrap_or((arg, ""));
             let value = value.trim();
@@ -351,49 +446,13 @@ impl Client<'_> {
                 })
                 .collect::<Vec<_>>()
                 .join("\n"),
-            "/usage" => {
-                let mut usage = fixo_core::Usage::default();
-                for m in &history {
-                    if let Message::Assistant { reply } = m {
-                        usage.add(reply.usage);
-                    }
-                }
-                format!(
-                    "Input {} · output {} tokens · usage reported for {} of {} replies · {} retries",
-                    usage.input_tokens,
-                    usage.output_tokens,
-                    usage.reported_requests,
-                    usage.requests,
-                    usage.retries
-                )
-            }
-            "/stats" | "/context" | "/context-window" => {
-                let turns = history
-                    .iter()
-                    .filter(|m| matches!(m, Message::User { .. }))
-                    .count();
-                let calls = history
-                    .iter()
-                    .filter(|m| matches!(m, Message::Tool { .. }))
-                    .count();
-                let bytes = serde_json::to_vec(&history)?.len();
-                let token_info = if cmd == "/stats" {
-                    String::new()
-                } else {
-                    let model = self.settings.model.as_deref().unwrap_or_default();
-                    let n = fixo_context::tokens::estimate(model, &history, self.images.len());
-                    format!(
-                        " · {n} estimated tokens / {} history budget",
-                        self.args.context_tokens
-                    )
-                };
-                format!(
-                    "{turns} turns · {calls} tool results · {bytes} bytes of history{token_info}"
-                )
-            }
             "/diff" => {
                 let mut ws = fixo_workspace::Workspace::new(root)?;
                 ws.load_changes(db.changes(root, &id)?)?;
+                let rules = fixo_tools::Rules::load(self.home, root)?;
+                for path in ws.changes.keys() {
+                    rules.check("read_file", path.to_str().context("invalid diff path")?)?;
+                }
                 ws.diff()?
             }
             "/undo" => {
@@ -447,5 +506,93 @@ impl Client<'_> {
             })
             .collect::<Vec<_>>()
             .join("\n"))
+    }
+}
+
+impl Client<'_> {
+    /// Local commands shared by the terminal and one-shot CLI. None means
+    /// that the caller must handle interactive state or a model task.
+    pub(super) fn local_command(
+        &mut self,
+        cmd: &str,
+        arg: &str,
+        mode: AgentMode,
+        resume: &mut Option<String>,
+        index: &mut fixo_tools::index::Index,
+    ) -> Result<Option<String>> {
+        Ok(Some(match cmd {
+            "/help" => HELP.into(),
+            "/providers" if matches!(arg, "" | "list") => providers::names(self.home)?.join(" · "),
+            "/skills" => self.skill(arg)?,
+            "/todo" => self.todo(arg, mode)?,
+            "/mcp" => {
+                ensure!(
+                    matches!(arg, "" | "list"),
+                    "use /mcp list or configure v2/mcp.json"
+                );
+                let servers = self.grants().servers(self.root)?;
+                format!(
+                    "Configured servers  {:?}   Granted tools  {:?}",
+                    servers.keys(),
+                    self.args.allow_mcp
+                )
+            }
+            "/trust" => self.rule_trust(arg)?,
+            "/compact" => {
+                let id = self.chosen("", resume)?;
+                let fork = fixo_agent::budget::compact(&self.store, self.root, &id)?;
+                *resume = Some(fork.clone());
+                format!("Compacted into {fork}. Original session {id}")
+            }
+            "/index" => {
+                let (n, parsed) = index
+                    .refresh_allowed(self.root, &fixo_tools::Rules::load(self.home, self.root)?)?;
+                format!("Indexed {n} files · {parsed} reparsed")
+            }
+            "/find" | "/explain" => {
+                index
+                    .refresh_allowed(self.root, &fixo_tools::Rules::load(self.home, self.root)?)?;
+                index.lookup(arg, cmd == "/explain")?
+            }
+            "/map" => {
+                index
+                    .refresh_allowed(self.root, &fixo_tools::Rules::load(self.home, self.root)?)?;
+                index.ranked(
+                    arg,
+                    self.args.map_depth.into(),
+                    self.args.map_files.into(),
+                    8192,
+                )
+            }
+            "/forget" => {
+                ensure!(
+                    arg == "confirm",
+                    "use /forget confirm to clear native memory and hide imported facts"
+                );
+                self.store.forget(self.root)?;
+                "Memory cleared".into()
+            }
+            "/view" => {
+                fixo_tools::Rules::load(self.home, self.root)?.check("read_file", arg)?;
+                fixo_workspace::Workspace::new(self.root)?.read(Path::new(arg))?
+            }
+            "/doctor" => {
+                let mut report = doctor();
+                report["workspace"] = json!({"trust_project":self.args.trust_project,"check_count":self.settings.checks.len(),"edit_grants":self.args.allow_edit.len(),"os_isolation_requested":self.policy.isolate,"model_selected":self.selected_model(&self.routes()?).is_some()});
+                report["telemetry_enabled"] = json!(self.store.preference("telemetry")? == true);
+                report["diagnostics_last_24h"] = json!(self.store.diagnostics()?);
+                serde_json::to_string_pretty(&report)?
+            }
+            "/memory" => self.store.memory(self.root)?.join("\n"),
+            "/remember" => {
+                self.store.remember(self.root, &display_text(arg))?;
+                "Note saved locally".into()
+            }
+            "/fix-ci" => "Paste CI output into a task or pin a saved log with /select PATH.".into(),
+            "/model-routing" => self.routing(arg)?,
+            "/telemetry" => self.telemetry(arg)?,
+
+            _ => return Ok(None),
+        }))
     }
 }
