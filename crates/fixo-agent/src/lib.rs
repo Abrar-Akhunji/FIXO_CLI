@@ -267,8 +267,10 @@ fn project_language_question(task: &str) -> bool {
 
 // Verify that a short finding actually cites a file and a literal excerpt
 // from this turn. Matching a quote establishes provenance, not severity.
-fn cited_findings(text: &str, evidence: &[(String, String)]) -> Option<String> {
+fn cited_findings(text: &str, evidence: &[(String, String)], plain: bool) -> Option<String> {
     let mut lines = Vec::new();
+    let mut sources = HashSet::new();
+    let mut impacts = HashSet::new();
     for line in text.lines().filter(|s| !s.trim().is_empty()) {
         let Some((path, rest)) = line.split_once('|') else {
             continue;
@@ -277,8 +279,18 @@ fn cited_findings(text: &str, evidence: &[(String, String)]) -> Option<String> {
             continue;
         };
         let (path, quote, impact) = (path.trim(), quote.trim(), impact.trim());
-        let path = path.trim_matches('`');
+        // Providers sometimes wrap a path in Markdown or prepend a list
+        // marker. Still require the complete inspected path and literal quote.
+        let path = ["- ", "* ", "• ", "1. ", "2. ", "3. "]
+            .iter()
+            .find_map(|prefix| path.strip_prefix(prefix))
+            .unwrap_or(path)
+            .trim()
+            .trim_matches(['`', '*'])
+            .trim();
+        let path = path.strip_prefix("./").unwrap_or(path);
         let quote = quote.trim_matches('`').trim();
+        let impact = impact.trim_matches('*').trim();
         if !(4..=80).contains(&quote.chars().count())
             || impact.is_empty()
             || impact.len() > 400
@@ -289,11 +301,15 @@ fn cited_findings(text: &str, evidence: &[(String, String)]) -> Option<String> {
         if evidence
             .iter()
             .any(|(p, source)| p == path && source.contains(quote))
+            && !sources.contains(&(path, quote))
+            && impacts.insert(impact.trim_end_matches('.').to_lowercase())
         {
-            let row = format!("• {impact} ({path} · {quote})");
-            if !lines.contains(&row) {
-                lines.push(row);
-            }
+            sources.insert((path, quote));
+            lines.push(if plain {
+                format!("• {impact} ({path})")
+            } else {
+                format!("• {impact} ({path} · {quote})")
+            });
         }
         if lines.len() == 3 {
             break;
@@ -806,6 +822,21 @@ pub async fn run(
                 .iter()
                 .any(|s| q.contains(s))
     };
+    let plain_review = short_review && {
+        let q = task.to_ascii_lowercase();
+        [
+            "non-tech",
+            "nontech",
+            "non tech",
+            "plain english",
+            "simple words",
+            "no jargon",
+            "without jargon",
+            "simple terms",
+        ]
+        .iter()
+        .any(|p| q.contains(p))
+    };
     let mut evidence = Vec::new();
     let review_context = if short_review {
         let sample =
@@ -898,6 +929,9 @@ pub async fn run(
                 system.push_str(&review_context);
             }
             system.push_str("\nReport up to three distinct issues. Each line must use this format without numbering: path | exact quote from that source file (4 to 80 characters) | issue and impact in plain language. Use real file paths. Never invent findings or claim a full audit. If there is no evidence, say INSUFFICIENT.");
+            if plain_review {
+                system.push_str(" Trace execution in order. A problem may have several causes. Report one line per distinct user-visible failure, not one line per source statement. If one line already explains the failure, stop there. For each execution path report only the first confirmed failure. Do not report later statements that cannot execute. Keep the exact full relative path including directories. Skip speculative problems and use fewer than three lines when appropriate. No Markdown, no bullets, no bold text. Write each impact as one sentence of at most 16 words about what the user experiences. Avoid programming jargon.");
+            }
         }
         if !overview.text.is_empty() {
             if overview.has_summary_and_source && matches!(style.as_str(), None | Some("brief")) {
@@ -1048,7 +1082,7 @@ pub async fn run(
                 reply.text.clear();
             } else {
                 if short_review {
-                    let Some(checked) = cited_findings(&reply.text, &evidence) else {
+                    let Some(checked) = cited_findings(&reply.text, &evidence, plain_review) else {
                         break stop(
                             "No findings could be tied to inspected source. Try naming a specific file or feature.",
                         );
@@ -1600,6 +1634,22 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn plain_findings_handle_formatting_and_reject_unseen_or_repeated_sources() {
+        let evidence = vec![(
+            "src/main.rs".to_string(),
+            "fn main(){ panic!(\"todo\"); }".to_string(),
+        )];
+        let text = "**src/main.rs | `panic!` | Stops at startup.\n2. ./src/main.rs | panic! | Another claim.\n- `src/main.rs` | fn main() | Stops at startup\nother.rs | panic! | No evidence.";
+        assert_eq!(
+            cited_findings(text, &evidence, true).as_deref(),
+            Some("• Stops at startup. (src/main.rs)")
+        );
+        assert_eq!(
+            cited_findings(text, &evidence, false).as_deref(),
+            Some("• Stops at startup. (src/main.rs · panic!)")
+        );
+    }
     #[test]
     fn language_shortcut_only_matches_standalone_project_questions() {
         assert!(project_language_question(
