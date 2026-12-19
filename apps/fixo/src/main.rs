@@ -146,6 +146,9 @@ struct Args {
     /// Use automatic stream recovery, streaming only, or buffered responses.
     #[arg(long,default_value="auto",value_parser=["auto","on","off"])]
     stream_mode: String,
+    /// Reasoning effort on built-in Groq GPT-OSS 20B/120B requests only.
+    #[arg(long,default_value="auto",value_parser=["auto","low","medium","high"])]
+    effort: String,
     /// Resume a cut text response on the same provider. Never retries a tool call.
     #[arg(long,value_parser=clap::value_parser!(u8).range(0..=3))]
     stream_resume_attempts: Option<u8>,
@@ -358,6 +361,7 @@ struct Client<'a> {
     stdin_is_terminal: bool,
     redo: Option<(String, fixo_workspace::Redo)>,
     stream_mode: String,
+    effort: String,
     policy: Policy,
     active_skills: Vec<String>,
     selected: Vec<PathBuf>,
@@ -396,7 +400,8 @@ impl Client<'_> {
             cancel,
         )
         .await?
-        .with_stream_mode(&self.stream_mode)
+        .with_stream_mode(&self.stream_mode)?
+        .with_effort(&self.effort)
     }
     async fn models(&self, cancel: &CancellationToken) -> Result<Value> {
         self.catalog(self.ready_provider("discovery", cancel).await?, cancel)
@@ -875,6 +880,7 @@ impl Client<'_> {
                         | "/setup"
                         | "/timeline"
                         | "/stream"
+                        | "/effort"
                         | "/unlock"
                         | "/btw"
                         | "/style"
@@ -1000,6 +1006,46 @@ impl Client<'_> {
                     continue;
                 };
                 arg = ["brief", "balanced", "detailed"][i];
+            }
+            if !timer && cmd == "/effort" {
+                let choice = if arg.is_empty() && terminal_input {
+                    let rows = [
+                        "Auto · low for tool-free answers, model default with tools",
+                        "Low · prioritize speed and fewer reasoning tokens",
+                        "Medium · balance speed and analysis",
+                        "High · more analysis, may use more tokens and take longer",
+                    ]
+                    .map(String::from);
+                    let Some(i) = screen.choose(
+                        &format!("Groq GPT-OSS reasoning · current {}", self.effort),
+                        &rows,
+                    )?
+                    else {
+                        continue;
+                    };
+                    ["auto", "low", "medium", "high"][i]
+                } else {
+                    arg
+                };
+                if !matches!(choice, "" | "auto" | "low" | "medium" | "high") {
+                    screen.push("Use /effort auto, low, medium or high.");
+                    continue;
+                }
+                if !choice.is_empty() {
+                    self.effort = choice.to_owned();
+                }
+                let active =
+                    Provider::supports_effort(provider, model) && self.settings.endpoint.is_none();
+                let scope = if active {
+                    "for this session"
+                } else {
+                    "inactive on this model or endpoint"
+                };
+                screen.push(&format!(
+                    "Groq GPT-OSS reasoning · {} · {scope}",
+                    self.effort
+                ));
+                continue;
             }
             if !timer && cmd == "/stream" {
                 let choice = if arg.is_empty() && terminal_input {
@@ -2088,6 +2134,7 @@ async fn start(args: &Args, draft: &[String]) -> Result<u8> {
         stdin_is_terminal: io::stdin().is_terminal(),
         redo: None,
         stream_mode: args.stream_mode.clone(),
+        effort: args.effort.clone(),
         policy,
         store,
         active_skills: args.skill.clone(),

@@ -118,6 +118,7 @@ Run `fixo-rs -i "Explain the test failures"` to edit a draft before submitting i
 | Copy an answer or save a conversation | `/copy`, `/export notes.md` |
 | Choose answer length | `/style brief`, `/style balanced`, `/style detailed` |
 | Recover a failed response | `/retry` to review before sending, `/providers health` to check the wait after a rate limit |
+| Adjust reasoning on Groq GPT-OSS | `/effort` for auto, low, medium or high. Use `/style` separately for answer length |
 | Change response delivery | `/stream auto`, `/stream off` for a buffered answer, `/stream on` for streaming only |
 | Restore tracked edits | `/undo last`, `/undo`, `/redo` in the current session |
 | Understand the project | `/index`, `/find SYMBOL`, `/explain PATH` |

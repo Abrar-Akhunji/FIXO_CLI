@@ -150,6 +150,7 @@ fn description(cmd: &str) -> &'static str {
         "/start" => "Choose a task or set up FIXO",
         "/stream" => "Change response delivery or work around stream errors",
         "/style" => "Choose how detailed answers should be",
+        "/effort" => "Adjust Groq GPT-OSS reasoning, speed and token use",
         "/overview" => "See project files and README locally",
         "/retry" => "Review the last failed prompt before resending",
         "/help" | "/commands" => "Browse commands",
@@ -214,6 +215,7 @@ impl Screen {
                     | "/terminal-setup"
                     | "/timeline"
                     | "/stream"
+                    | "/effort"
                     | "/unlock"
                     | "/btw"
                     | "/drafts"

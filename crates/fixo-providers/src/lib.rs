@@ -99,6 +99,7 @@ pub struct Provider {
     usage: Arc<Mutex<Usage>>,
     resume_attempts: u8,
     delivery: Delivery,
+    effort: Option<&'static str>,
     fallback: Option<Fallback>,
     models_url: String,
     images: Vec<Attachment>,
@@ -151,6 +152,7 @@ impl Provider {
             usage: Default::default(),
             resume_attempts: 0,
             delivery: Delivery::Auto,
+            effort: None,
             fallback: None,
             models_url: format!("{}/models", base.trim_end_matches('/')),
             images: vec![],
@@ -196,6 +198,30 @@ impl Provider {
             return Ok(());
         }
         check_cooldown(&self.url)
+    }
+    /// Only built-in Groq GPT-OSS requests receive this parameter.
+    /// A fallback or a custom compatible endpoint has its own contract.
+    pub fn with_effort(mut self, choice: &str) -> Result<Self> {
+        self.effort = match choice {
+            "auto" => None,
+            "low" => Some("low"),
+            "medium" => Some("medium"),
+            "high" => Some("high"),
+            _ => bail!("Use auto, low, medium or high for reasoning effort"),
+        };
+        Ok(self)
+    }
+    pub fn supports_effort(name: &str, model: &str) -> bool {
+        name == "groq" && matches!(model, "openai/gpt-oss-20b" | "openai/gpt-oss-120b")
+    }
+    fn request_effort(&self, has_tools: bool) -> Option<&'static str> {
+        if self.url != "https://api.groq.com/openai/v1/chat/completions"
+            || self.profile != self.name
+            || !Self::supports_effort(&self.name, &self.model)
+        {
+            return None;
+        }
+        self.effort.or_else(|| (!has_tools).then_some("low"))
     }
     pub fn with_stream_mode(mut self, mode: &str) -> Result<Self> {
         self.delivery = match mode {
@@ -586,17 +612,8 @@ impl Provider {
                 retries: 0,
             })?;
             let mut body = request(&self.model, system, messages, tools, self.anthropic);
-            if self.name == "groq"
-                && self.url == "https://api.groq.com/openai/v1/chat/completions"
-                && matches!(
-                    self.model.as_str(),
-                    "openai/gpt-oss-20b" | "openai/gpt-oss-120b"
-                )
-            {
-                // Keep reasoning bounded for conversational requests. Leave edit and planning effort to the model.
-                if tools.is_empty() {
-                    body["reasoning_effort"] = json!("low");
-                }
+            if let Some(effort) = self.request_effort(!tools.is_empty()) {
+                body["reasoning_effort"] = json!(effort);
             }
             if self.delivery == Delivery::Buffered {
                 body["stream"] = json!(false);
@@ -1254,6 +1271,38 @@ fn cooldown_is_endpoint_scoped() {
         .unwrap_or_default();
     assert!(text.contains("2m 14s"), "{text}");
     assert!(check_cooldown("https://different.invalid/route").is_ok());
+}
+#[test]
+fn effort_defaults_and_overrides_are_scoped_to_groq_gpt_oss() -> Result<()> {
+    for model in ["openai/gpt-oss-20b", "openai/gpt-oss-120b"] {
+        let groq = Provider::new("groq", None, model, "synthetic".into())?;
+        assert_eq!(groq.request_effort(true), None);
+        assert_eq!(groq.request_effort(false), Some("low"));
+        assert!(groq.clone().with_effort("max").is_err());
+        for level in ["low", "medium", "high"] {
+            let client = groq.clone().with_effort(level)?;
+            assert_eq!(client.request_effort(true), Some(level));
+            assert_eq!(client.request_effort(false), Some(level));
+            assert_eq!(client.with_effort("auto")?.request_effort(true), None);
+        }
+        let custom = Provider::new(
+            "groq",
+            Some("https://example.invalid/v1"),
+            model,
+            "synthetic".into(),
+        )?;
+        for other in [
+            custom,
+            groq.with_profile("alias"),
+            Provider::new("openai", None, model, "synthetic".into())?,
+            Provider::new("groq", None, "other", "synthetic".into())?,
+        ] {
+            let client = other.with_effort("high")?;
+            assert_eq!(client.request_effort(true), None);
+            assert_eq!(client.request_effort(false), None);
+        }
+    }
+    Ok(())
 }
 #[cfg(test)]
 #[test]

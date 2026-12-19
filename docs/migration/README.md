@@ -159,7 +159,7 @@ Use the full executable path if it is outside PATH. Supply the actual revision r
 - `--stream-resume-attempts N` allows 0 to 3 continuations on the same provider for partial text at a complete event boundary. A complete text event ending at an explicit output limit can also be continued. Refusals and content filters stop the request. Additional requests may incur charges. Interrupted tool calls and incomplete events are never continued. FIXO buffers resumed text until it can remove an exact replay of the previous response. A response that only repeats the previous text fails the task. The decoder accepts CR, LF and CRLF event streams, including split Unicode characters. Only visible text is eligible for continuation. The default is zero unless the imported v1 stream preference selects automatic recovery or v2 settings enable it.
 
 - Directory listing and search treat an empty optional root as `.`. Read-only exploration stops at the end of a short file when a valid range extends beyond it. Build-mode ranges remain strict.
-- The built-in Groq connection requests low reasoning effort on tool-free GPT-OSS 20B and 120B requests. FIXO includes Groq's reported streaming token usage in `/usage`.
+- On the built-in Groq connection, use `/effort` to choose how much reasoning to request from GPT-OSS 20B and 120B. `auto` uses low effort on tool-free requests and leaves tool requests at the model default. Select `low`, `medium` or `high` for both. Higher settings can cost more and take longer. The choice lasts for the current CLI process. For scripts use `--effort high`. Other models keep their provider defaults. Use `/style` for answer length. FIXO includes Groq's reported streaming token usage in `/usage`.
 
 ## Native workflows
 

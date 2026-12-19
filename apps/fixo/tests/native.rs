@@ -4385,6 +4385,40 @@ fn explicit_read_first_records_a_real_read_and_honors_write_checks() -> Result<(
 }
 
 #[test]
+fn effort_is_session_scoped_and_reports_inactive_endpoints() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut client = cli(root.path());
+    client.args([
+        "--provider",
+        "groq",
+        "--model",
+        "openai/gpt-oss-20b",
+        "--effort",
+        "medium",
+    ]);
+    let session = conversation(
+        client,
+        "/effort\n/effort high\n/effort invalid\n/effort\n/exit\n",
+    )?;
+    ensure!(
+        session.contains("medium · for this session")
+            && session.matches("high · for this session").count() == 2
+            && session.contains("Use /effort"),
+        "{session}"
+    );
+    let mut other = cli(root.path());
+    other.env("FIXO_API_URL", "http://127.0.0.1:1").args([
+        "--provider",
+        "groq",
+        "--model",
+        "openai/gpt-oss-20b",
+    ]);
+    let fresh = conversation(other, "/effort\n/exit\n")?;
+    ensure!(fresh.contains("auto · inactive"), "{fresh}");
+    Ok(())
+}
+
+#[test]
 fn rejected_repair_regenerates_once_without_replaying_edits_or_disclosing_failures() -> Result<()> {
     let t = tempfile::tempdir()?;
     let root = t.path();
