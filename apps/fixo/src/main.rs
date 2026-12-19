@@ -355,6 +355,7 @@ struct Client<'a> {
     model_override: Option<String>,
     session_key: Option<(String, fixo_storage::credentials::Secret)>,
     os_keys: providers::OsKeys,
+    stdin_is_terminal: bool,
     redo: Option<(String, fixo_workspace::Redo)>,
     stream_mode: String,
     policy: Policy,
@@ -483,7 +484,7 @@ impl Client<'_> {
                     .await?,
             )?;
         }
-        if io::stdin().is_terminal() {
+        if self.stdin_is_terminal {
             provider.check_ready()?;
         }
         let provider = provider
@@ -672,16 +673,15 @@ impl Client<'_> {
             !self.args.machine(),
             "provide a task when using JSON output"
         );
+        let terminal_input = self.stdin_is_terminal && io::stdout().is_terminal();
         let inline = self.args.inline
             || self.args.accessible
-            || !io::stdin().is_terminal()
-            || !io::stdout().is_terminal()
+            || !terminal_input
             || (!self.args.interactive
                 && matches!(
                     env::var("FIXO_UI").as_deref(),
                     Ok("inline" | "readline" | "accessible")
                 ));
-        let terminal_input = io::stdin().is_terminal() && io::stdout().is_terminal();
         let mut screen = fixo_tui::Screen::open(inline)?;
         let accessible = terminal_input
             && inline
@@ -2076,6 +2076,9 @@ async fn start(args: &Args, draft: &[String]) -> Result<u8> {
         model_override: None,
         session_key: None,
         os_keys: Default::default(),
+        // Probe before the inline reader starts. On Windows a terminal query
+        // on the same pipe can block behind its pending read during /loop.
+        stdin_is_terminal: io::stdin().is_terminal(),
         redo: None,
         stream_mode: args.stream_mode.clone(),
         policy,
