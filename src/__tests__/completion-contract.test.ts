@@ -15,6 +15,18 @@ import {
 } from "../runtime/headless-contract.js";
 import type { AgentContext } from "../types.js";
 
+// Node 22 uses stdout for binary test events. Keep the agent's terminal text
+// on stderr so progress updates cannot interrupt an event between writes.
+test.beforeEach((t) => {
+  const write = process.stdout.write;
+  t.mock.method(process.stdout, "write", (chunk: string | Uint8Array, ...args: unknown[]) => {
+    if (typeof chunk === "string") {
+      return Reflect.apply(process.stderr.write, process.stderr, [chunk, ...args]);
+    }
+    return Reflect.apply(write, process.stdout, [chunk, ...args]);
+  });
+});
+
 test("capSkillPrompt keeps the 8000 character ceiling", () => {
   const huge = "x".repeat(SKILL_PROMPT_CAP + 500);
   const capped = capSkillPrompt(huge);
