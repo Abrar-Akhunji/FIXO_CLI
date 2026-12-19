@@ -20,7 +20,32 @@ impl std::fmt::Display for EmptyStream {
 }
 impl std::error::Error for EmptyStream {}
 
+/// A provider can reject a generated call in a 400, a successful JSON
+/// response or an SSE error event. Never regenerate after partial output.
+pub(super) fn clean_rejection(v: &Value, state: Option<&StreamState>) -> bool {
+    let error = &v["error"];
+    matches!(
+        error["code"].as_str().or_else(|| error["type"].as_str()),
+        Some("tool_use_failed" | "invalid_tool_call")
+    ) && state.is_none_or(StreamState::can_restart)
+        && v.get("choices").is_none_or(|choices| {
+            choices.is_null() || choices.as_array().is_some_and(Vec::is_empty)
+        })
+        && [
+            "delta",
+            "content_block",
+            "content",
+            "tool_calls",
+            "function_call",
+            "message",
+        ]
+        .iter()
+        .all(|key| v[*key].is_null())
+}
 pub(super) fn classify(v: &Value, state: Option<&StreamState>) -> anyhow::Error {
+    if clean_rejection(v, state) {
+        return RejectedTool { http_400: false }.into();
+    }
     let e = &v["error"];
     let code = e["code"]
         .as_str()
@@ -86,4 +111,38 @@ pub(super) fn classify(v: &Value, state: Option<&StreamState>) -> anyhow::Error 
         _ => "provider error in response",
     };
     anyhow::anyhow!(reason)
+}
+
+#[test]
+fn stream_rejection_requires_no_partial_text_or_tool_output() -> Result<()> {
+    let rejection = json!({"error":{"type":"tool_use_failed","failed_generation":"private_text"}});
+    let mut state = StreamState::default();
+    let err = state
+        .event(&rejection.to_string(), false, &|_| {})
+        .err()
+        .context("expected rejection")?;
+    assert!(err.is::<RejectedTool>());
+    assert!(!err.to_string().contains("400") && !err.to_string().contains("private_text"));
+    for delta in [
+        json!({"content":"partial"}),
+        json!({"tool_calls":[{"index":0,"id":"x","function":{"name":"str_replace","arguments":"{"}}]}),
+    ] {
+        let mut state = StreamState::default();
+        state.event(
+            &json!({"choices":[{"delta":delta}]}).to_string(),
+            false,
+            &|_| {},
+        )?;
+        assert!(
+            !state
+                .event(&rejection.to_string(), false, &|_| {})
+                .err()
+                .context("expected rejection after partial output")?
+                .is::<RejectedTool>()
+        );
+        let mut mixed = rejection.clone();
+        mixed["choices"] = json!([{"delta":delta}]);
+        assert!(!classify(&mixed, None).is::<RejectedTool>());
+    }
+    Ok(())
 }

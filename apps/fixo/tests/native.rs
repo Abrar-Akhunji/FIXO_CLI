@@ -4420,6 +4420,16 @@ fn effort_is_session_scoped_and_reports_inactive_endpoints() -> Result<()> {
 
 #[test]
 fn rejected_repair_regenerates_once_without_replaying_edits_or_disclosing_failures() -> Result<()> {
+    let error = json!({"code":"tool_use_failed","failed_generation":"PRIVATE_GENERATION"});
+    for rejected in [
+        json!({"_http":400,"error":error}),
+        json!({"_stream":format!("data: {}\n\n",json!({"error":error}))}),
+    ] {
+        check_rejected_repair(rejected)?;
+    }
+    Ok(())
+}
+fn check_rejected_repair(rejected: Value) -> Result<()> {
     let t = tempfile::tempdir()?;
     let root = t.path();
     fs::create_dir(root.join("tests"))?;
@@ -4431,7 +4441,6 @@ fn rejected_repair_regenerates_once_without_replaying_edits_or_disclosing_failur
             .as_str()
             .is_some_and(|s| s.contains("No Git checkout"))
     );
-    let rejected = json!({"_http":400,"error":{"code":"tool_use_failed","failed_generation":"PRIVATE_GENERATION"}});
     let mut edit = reply(
         "str_replace",
         json!({"path":"lib.rs","oldString":"u8 = 1","newString":"u8 = 2"}),

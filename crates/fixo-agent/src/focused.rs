@@ -107,6 +107,65 @@ pub(super) fn cited_test(task: &str) -> Option<(&str, usize)> {
     refs.next().is_none().then_some(first)
 }
 
+/// Locate a possible case mismatch without adding any source text to the
+/// system prompt. This is a hint, never a proposed or automatic edit.
+pub(super) fn literal_hint(messages: &[fixo_core::Message]) -> Option<usize> {
+    use fixo_core::Message;
+    let [
+        ..,
+        Message::Tool { text: target, .. },
+        Message::Tool { text: test, .. },
+    ] = messages
+    else {
+        return None;
+    };
+    if !test.contains("assert") || test.lines().count() != 1 {
+        return None;
+    }
+    let mut tokens = test.split('"');
+    let _ = tokens.next()?;
+    let expected = tokens.next()?;
+    let _ = tokens.next()?;
+    if tokens.next().is_some()
+        || !(2..=64).contains(&expected.len())
+        || !expected
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    let mut candidates = target.lines().enumerate().filter(|(_, line)| {
+        let line = line.trim_start();
+        !line.starts_with("//")
+            && !line.starts_with('#')
+            && line
+                .split('"')
+                .skip(1)
+                .step_by(2)
+                .any(|s| s.eq_ignore_ascii_case(expected) && s != expected)
+    });
+    let (index, _) = candidates.next()?;
+    candidates.next().is_none().then_some(index + 1)
+}
+
+#[test]
+fn assertion_hint_requires_an_unambiguous_case_difference() {
+    let hint = |s: &str| {
+        literal_hint(&[
+            fixo_core::Message::Tool {
+                id: "1".into(),
+                text: s.into(),
+            },
+            fixo_core::Message::Tool {
+                id: "2".into(),
+                text: "assert_eq!(status(), \"Ready\");".into(),
+            },
+        ])
+    };
+    assert_eq!(hint("// \"ready\"\nlet status = \"READY\";"), Some(2));
+    assert_eq!(hint("let status = \"Ready\";"), None);
+    assert_eq!(hint("foo(\"ready\")\nbar(\"READY\")"), None);
+}
 /// Limit deterministic answers to one explicitly named source and constant.
 pub(super) fn constant_request(task: &str) -> Option<(&str, &str)> {
     let task = task.trim().trim_end_matches(['.', '?']);

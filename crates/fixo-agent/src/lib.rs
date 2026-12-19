@@ -1062,10 +1062,13 @@ pub async fn run(
                     t["function"]["name"] == "str_replace"
                         || rejected_edit && t["function"]["name"] == "read_file"
                 });
-                if rejected_edit {
-                    system.push_str(" Your previous tool request was rejected and did not run. Use one valid call, with path, oldString and newString for str_replace. If essential context is missing, request just that range with read_file.");
+                if let Some(line) = focused::literal_hint(&projected) {
+                    system.push_str(&format!(" Check target line {line}: a quoted value differs from the assertion only in capitalization. Verify that this value reaches the failing case."));
                 }
-                system.push_str(" Both reads are complete. Compare the actual source with the cited test assertion, including literal spelling, case, and boundaries. The user requested str_replace next. If the evidence supports a unique minimal fix, apply it to the approved file. Otherwise explain what information is missing. Never change a test to hide a failure.");
+                system.push_str(" Both reads are complete. Compare the source with the assertion. If the evidence supports a unique minimal fix, call str_replace with exactly three string fields: path (the approved target), oldString (a unique verbatim source fragment) and newString (the corrected fragment). Otherwise explain what is missing. Leave tests untouched.");
+                if rejected_edit {
+                    system.push_str(" The previous call was rejected and did not run. Generate a fresh call. Only use read_file if essential context is missing.");
+                }
             } else if !tools.ws.changes.is_empty() {
                 defs.clear();
                 system.push_str(

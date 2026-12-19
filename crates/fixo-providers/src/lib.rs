@@ -788,10 +788,16 @@ impl Provider {
 /// The provider rejected a generated call before returning a usable reply.
 /// Never execute or display the provider's failed generation.
 #[derive(Debug)]
-pub struct RejectedTool;
+pub struct RejectedTool {
+    http_400: bool,
+}
 impl std::fmt::Display for RejectedTool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("The model produced an invalid tool call (HTTP 400). That call was not run. Try a smaller task or switch models.")
+        let status = if self.http_400 { " (HTTP 400)" } else { "" };
+        write!(
+            f,
+            "The model produced an invalid tool call{status}. That call was not run. Try a smaller task or switch models."
+        )
     }
 }
 impl std::error::Error for RejectedTool {}
@@ -808,16 +814,13 @@ async fn bad_request(mut response: reqwest::Response) -> anyhow::Error {
         }
         serde_json::from_slice::<Value>(&bytes).ok()
     };
-    if let Ok(Some(body)) = tokio::time::timeout(Duration::from_secs(2), read).await {
-        if matches!(
-            body["error"]["code"].as_str(),
-            Some("tool_use_failed" | "invalid_tool_call")
-        ) {
-            return RejectedTool.into();
+    if let Ok(Some(body)) = tokio::time::timeout(Duration::from_secs(2), read).await
+        && body["error"].is_object()
+    {
+        if stream_error::clean_rejection(&body, None) {
+            return RejectedTool { http_400: true }.into();
         }
-        if body["error"].is_object() {
-            return anyhow::anyhow!("{} (HTTP 400)", stream_error::classify(&body, None));
-        }
+        return anyhow::anyhow!("{} (HTTP 400)", stream_error::classify(&body, None));
     }
     anyhow::anyhow!(
         "Provider rejected this request (HTTP 400). Check model and tool support in /models."
