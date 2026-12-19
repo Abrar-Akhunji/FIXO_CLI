@@ -11,11 +11,29 @@ struct Picker {
 impl Picker {
     fn matching(&self, rows: &[String]) -> Vec<usize> {
         let query = self.query.to_lowercase();
-        rows.iter()
-            .enumerate()
-            .filter(|(_, r)| r.to_lowercase().contains(&query))
-            .map(|(i, _)| i)
-            .collect()
+        let words = query.split_whitespace().collect::<Vec<_>>();
+        if words.is_empty() {
+            return (0..rows.len()).collect();
+        }
+        let mut matches = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            let label = row.to_lowercase();
+            if words.iter().all(|word| label.contains(word)) {
+                let label = label.trim_start();
+                let rank = if label == query.trim() {
+                    0
+                } else if label.starts_with(query.trim()) {
+                    1
+                } else if label.contains(query.trim()) {
+                    2
+                } else {
+                    3
+                };
+                matches.push((rank, i));
+            }
+        }
+        matches.sort_unstable();
+        matches.into_iter().map(|(_, i)| i).collect()
     }
     fn step(&mut self, n: isize, count: usize) {
         self.at = self
@@ -219,7 +237,21 @@ impl Screen {
                     .style(Style::default().fg(home::INK).add_modifier(Modifier::BOLD)),
                     heading,
                 );
-                let search = format!("  Search   {}▏", picker.query);
+                let mut search = format!("  Search   {}▏", picker.query);
+                if search.width() > bar.width as usize {
+                    let mut width = 2;
+                    let suffix = picker
+                        .query
+                        .grapheme_indices(true)
+                        .rev()
+                        .take_while(|(_, g)| {
+                            width += g.width();
+                            width <= bar.width as usize
+                        })
+                        .last()
+                        .map_or("", |(at, _)| &picker.query[at..]);
+                    search = format!("…{suffix}▏");
+                }
                 let count = format!("{} / {}  ", found.len(), rows.len());
                 let space = bar.width as usize;
                 let line = if search.width() + count.width() + 1 < space {
@@ -522,6 +554,21 @@ impl Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn picker_accepts_reordered_words_and_prefers_exact_names() {
+        let rows = [
+            "local groq model",
+            "model via Groq",
+            "groq model",
+            "Groq Model preview",
+        ]
+        .map(str::to_owned);
+        let mut p = Picker::default();
+        p.append("GROQ model");
+        assert_eq!(p.matching(&rows), [2, 3, 0, 1]);
+        p.query = "model   local".into();
+        assert_eq!(p.matching(&rows), [0]);
+    }
     #[test]
     fn picker_search_and_scroll_always_map_to_original_rows() {
         let rows = ["one", "selected two", "three", "selected four"].map(str::to_owned);

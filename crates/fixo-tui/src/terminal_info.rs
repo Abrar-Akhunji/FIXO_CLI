@@ -36,15 +36,17 @@ fn clipboard() -> Option<(&'static str, &'static [&'static str])> {
 impl Screen {
     pub fn copy_answer(&self) -> Result<()> {
         ensure!(!self.last_answer.is_empty(), "No answer to copy yet.");
+        Self::copy_text(&self.last_answer)
+    }
+    pub(super) fn copy_text(text: &str) -> Result<()> {
         let (bin, args) =
             clipboard().context("No local clipboard. Use native selection or /export instead.")?;
         let data = if cfg!(windows) {
-            self.last_answer
-                .encode_utf16()
+            text.encode_utf16()
                 .flat_map(u16::to_le_bytes)
                 .collect::<Vec<u8>>()
         } else {
-            self.last_answer.as_bytes().to_vec()
+            text.as_bytes().to_vec()
         };
         let mut child = Command::new(bin)
             .args(args)

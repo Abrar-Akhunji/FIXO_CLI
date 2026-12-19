@@ -884,6 +884,7 @@ impl Client<'_> {
                         | "/usage"
                         | "/stats"
                         | "/log"
+                        | "/evidence"
                         | "/context"
                         | "/diff"
                         | "/review"
@@ -1477,7 +1478,12 @@ impl Client<'_> {
                 continue;
             }
             if cmd == "/review" || (cmd == "/diff" && arg.is_empty()) {
-                let text = display_text(&self.review(cmd).await.unwrap_or_else(|e| e.to_string()));
+                let text = display_text(
+                    &self
+                        .review(cmd, &resume)
+                        .await
+                        .unwrap_or_else(|e| e.to_string()),
+                );
                 if cmd == "/diff" {
                     screen.patch(&text)
                 } else {
@@ -1590,8 +1596,9 @@ impl Client<'_> {
                         "Reapplied tracked edits. Use /diff to review.".into()
                     }
                     "/sessions" | "/session" | "/resume" | "/continue" | "/runs" | "/show-run"
-                    | "/jobs" | "/log" | "/usage" | "/stats" | "/snapshot" | "/rewind"
-                    | "/rename" | "/diff" | "/undo" | "/context" | "/context-window" => {
+                    | "/jobs" | "/log" | "/evidence" | "/usage" | "/stats" | "/snapshot"
+                    | "/rewind" | "/rename" | "/diff" | "/undo" | "/context"
+                    | "/context-window" => {
                         if cmd == "/undo"
                             && terminal_input
                             && matches!(arg, "" | "last")
@@ -2110,7 +2117,7 @@ async fn start(args: &Args, draft: &[String]) -> Result<u8> {
         );
         let mut resume = args.resume.clone();
         if matches!(cmd, "/diff" | "/review") && arg.is_empty() {
-            return Ok(args.info(json!(display_text(&c.review(cmd).await?))));
+            return Ok(args.info(json!(display_text(&c.review(cmd, &resume).await?))));
         }
         if matches!(
             cmd,
@@ -2122,6 +2129,7 @@ async fn start(args: &Args, draft: &[String]) -> Result<u8> {
                 | "/session"
                 | "/runs"
                 | "/log"
+                | "/evidence"
                 | "/show-run"
                 | "/jobs"
                 | "/diff"

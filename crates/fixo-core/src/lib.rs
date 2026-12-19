@@ -265,8 +265,18 @@ pub struct ToolCall {
     pub name: String,
     pub args: Value,
 }
+/// Location of an inspected line. The report holds no additional source text.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceReference {
+    pub path: String,
+    pub line: usize,
+    pub line_digest: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RunStats {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<SourceReference>,
     #[serde(default)]
     pub tool_failures: std::collections::BTreeMap<String, u64>,
     #[serde(default)]

@@ -267,7 +267,12 @@ fn project_language_question(task: &str) -> bool {
 
 // Verify that a short finding actually cites a file and a literal excerpt
 // from this turn. Matching a quote establishes provenance, not severity.
-fn cited_findings(text: &str, evidence: &[(String, String)], plain: bool) -> Option<String> {
+fn cited_findings(
+    text: &str,
+    evidence: &[(String, String, usize)],
+    plain: bool,
+    references: &mut Vec<fixo_core::SourceReference>,
+) -> Option<String> {
     let mut lines = Vec::new();
     let mut sources = HashSet::new();
     let mut impacts = HashSet::new();
@@ -298,13 +303,20 @@ fn cited_findings(text: &str, evidence: &[(String, String)], plain: bool) -> Opt
         {
             continue;
         }
-        if evidence
-            .iter()
-            .any(|(p, source)| p == path && source.contains(quote))
-            && !sources.contains(&(path, quote))
+        if let Some((line, source_line)) = evidence.iter().rev().find_map(|(p, source, first)| {
+            if p != path {
+                return None;
+            }
+            source
+                .lines()
+                .enumerate()
+                .find(|(_, s)| s.contains(quote))
+                .map(|(i, s)| (first.saturating_add(i), s))
+        }) && !sources.contains(&(path, line))
             && impacts.insert(impact.trim_end_matches('.').to_lowercase())
         {
-            sources.insert((path, quote));
+            sources.insert((path, line));
+            references.push(focused::reference(path, line, source_line));
             lines.push(if plain {
                 format!("• {impact} ({path})")
             } else {
@@ -761,6 +773,8 @@ pub async fn run(
     let mut seen = HashSet::new();
     let mut calls = 0;
     let mut visits = budget::Visits::default();
+    let mut focused_repair = false;
+    let mut rejected_edit = false;
     let mut mutating = false;
     let mut warned = false;
     let start = std::time::Instant::now();
@@ -841,7 +855,11 @@ pub async fn run(
     let review_context = if short_review {
         let sample =
             fixo_tools::project_brief(req.root, req.rules, req.read_limits).unwrap_or_default();
-        evidence.extend(sample.source_sample);
+        evidence.extend(
+            sample
+                .source_sample
+                .map(|(path, text)| (path, text, sample.first_line)),
+        );
         sample.text
     } else {
         String::new()
@@ -863,7 +881,7 @@ pub async fn run(
                 display_text(&task),
                 review_context
             );
-            for (path, source) in evidence.iter().rev().take(4) {
+            for (path, source, _) in evidence.iter().rev().take(4) {
                 let sample = &source[..source.floor_char_boundary(1200)];
                 if !sample.trim().is_empty() && !review_context.contains(sample.trim()) {
                     text.push_str(&format!("\nFrom {path}\n{sample}\n"));
@@ -991,9 +1009,29 @@ pub async fn run(
         }
         // Answer from local evidence only if there is no custom guidance to follow.
         // Preserve a normal assistant turn for resume, export and later questions.
-        if let Some(text) = &language
-            && last_guidance.as_ref().is_none_or(|(_, empty)| *empty)
-            && calls == 0
+        let standalone = calls == 0 && last_guidance.as_ref().is_none_or(|(_, empty)| *empty);
+        let local_value = if standalone
+            && exact_integer
+            && !active.launches_process()
+            && let Some((path, name)) = focused::constant_request(&task)
+        {
+            match focused::local_integer(&mut tools, path, name) {
+                Ok(Some((value, reference))) => {
+                    stats.evidence.push(reference);
+                    Some(value)
+                }
+                Ok(None) => {
+                    break stop(
+                        "No unique literal Rust constant matched. Check the path and name, or ask how the value is calculated.",
+                    );
+                }
+                Err(error) => break stop(&display_text(&error.to_string())),
+            }
+        } else {
+            None
+        };
+        if let Some(text) = local_value.as_ref().or(language.as_ref())
+            && standalone
         {
             history.push(Message::Assistant {
                 reply: fixo_core::Reply {
@@ -1005,6 +1043,35 @@ pub async fn run(
         }
         if mode == AgentMode::Build && !req.edits.is_empty() {
             system.push_str(" Read before editing. Wait for read_file to return before calling str_replace. Copy a complete unique expression including surrounding identifiers into oldString and preserve its spacing in newString. Never match a bare operator.");
+        }
+        // The user specified the tool sequence. Offer the requested next
+        // step only when both reads actually reached the model intact.
+        if focused_repair
+            && mode == AgentMode::Build
+            && failed_tools.is_empty()
+            && last_guidance.as_ref().is_none_or(|(_, empty)| *empty)
+            && attempts.is_empty()
+            && reviewer_repairs == 0
+        {
+            if calls == 2
+                && tools.inspected.len() == 2
+                && stats.outputs_shortened == 0
+                && !stats.history_shortened
+            {
+                defs.retain(|t| {
+                    t["function"]["name"] == "str_replace"
+                        || rejected_edit && t["function"]["name"] == "read_file"
+                });
+                if rejected_edit {
+                    system.push_str(" Your previous tool request was rejected and did not run. Use one valid call, with path, oldString and newString for str_replace. If essential context is missing, request just that range with read_file.");
+                }
+                system.push_str(" Both reads are complete. Compare the actual source with the cited test assertion, including literal spelling, case, and boundaries. The user requested str_replace next. If the evidence supports a unique minimal fix, apply it to the approved file. Otherwise explain what information is missing. Never change a test to hide a failure.");
+            } else if !tools.ws.changes.is_empty() {
+                defs.clear();
+                system.push_str(
+                    " Summarize the change briefly. The host will now run configured checks.",
+                );
+            }
         }
         let brief_summary = overview.has_summary_and_source && defs.is_empty();
         if exact_integer {
@@ -1034,8 +1101,33 @@ pub async fn run(
             None
         };
         let response = if let Some(read) = first_read {
+            let mut reads = vec![read];
+            if req.budget.hard_limit > 2
+                && req.budget.soft_limit > 2
+                && let Some((path, line)) = focused::cited_test(&task)
+                && !req
+                    .edits
+                    .iter()
+                    .any(|edit| edit == std::path::Path::new(path))
+                && req.rules.check("read_file", path).is_ok()
+                && tools.ws.inspect(std::path::Path::new(path)).is_ok_and(|s| {
+                    !fixo_telemetry::contains_private_key(&s)
+                        && s.lines()
+                            .nth(line - 1)
+                            .is_some_and(|s| !s.trim().is_empty() && s.len() <= 1024)
+                })
+            {
+                reads.push(fixo_core::ToolCall {
+                    id: format!("call_{}", new_id()),
+                    name: "read_file".into(),
+                    args: serde_json::json!({"path":path,"startLine":line,"endLine":line}),
+                });
+                focused_repair = task
+                    .to_ascii_lowercase()
+                    .contains("use read_file then str_replace");
+            }
             Ok(fixo_core::Reply {
-                calls: vec![read],
+                calls: reads,
                 ..Default::default()
             })
         } else {
@@ -1047,6 +1139,24 @@ pub async fn run(
             Ok(r) => r,
             Err(_) if req.cancel.is_cancelled() => {
                 break RunResult::new(TaskOutcome::Cancelled, "Cancelled");
+            }
+            Err(e)
+                if focused_repair
+                    && !rejected_edit
+                    && calls == 2
+                    && tools.ws.changes.is_empty()
+                    && defs.len() == 1
+                    && defs[0]["function"]["name"] == "str_replace"
+                    && e.is::<fixo_providers::RejectedTool>() =>
+            {
+                // Only a provider-confirmed rejection is safe to regenerate.
+                // Failed generations are never executed or added to history.
+                rejected_edit = true;
+                emit(Event::Retry {
+                    attempt: 1,
+                    delay_ms: 0,
+                });
+                continue;
             }
             Err(e)
                 if short_review
@@ -1082,7 +1192,9 @@ pub async fn run(
                 reply.text.clear();
             } else {
                 if short_review {
-                    let Some(checked) = cited_findings(&reply.text, &evidence, plain_review) else {
+                    let Some(checked) =
+                        cited_findings(&reply.text, &evidence, plain_review, &mut stats.evidence)
+                    else {
                         break stop(
                             "No findings could be tied to inspected source. Try naming a specific file or feature.",
                         );
@@ -1095,8 +1207,8 @@ pub async fn run(
                         );
                     };
                     reply.text = value.to_owned();
-                } else if brief_summary {
-                    reply.text = focused::three_lines(&reply.text);
+                } else if brief_summary && let Some((path, _)) = overview.source_sample.as_ref() {
+                    reply.text = focused::summary(&reply.text, &overview.text, path);
                 }
                 emit(Event::Text {
                     delta: reply.text.clone(),
@@ -1512,6 +1624,7 @@ pub async fn run(
                 evidence.push((
                     path.to_owned(),
                     text[..text.floor_char_boundary(32_000)].to_owned(),
+                    call.args["startLine"].as_u64().unwrap_or(1) as usize,
                 ));
             }
             let digest = fixo_workspace::digest(content.as_bytes());
@@ -1639,14 +1752,15 @@ mod tests {
         let evidence = vec![(
             "src/main.rs".to_string(),
             "fn main(){ panic!(\"todo\"); }".to_string(),
+            41,
         )];
         let text = "**src/main.rs | `panic!` | Stops at startup.\n2. ./src/main.rs | panic! | Another claim.\n- `src/main.rs` | fn main() | Stops at startup\nother.rs | panic! | No evidence.";
         assert_eq!(
-            cited_findings(text, &evidence, true).as_deref(),
+            cited_findings(text, &evidence, true, &mut vec![]).as_deref(),
             Some("• Stops at startup. (src/main.rs)")
         );
         assert_eq!(
-            cited_findings(text, &evidence, false).as_deref(),
+            cited_findings(text, &evidence, false, &mut vec![]).as_deref(),
             Some("• Stops at startup. (src/main.rs · panic!)")
         );
     }

@@ -27,6 +27,14 @@ These are repeated runs on four known tasks. They measure the combined model and
 
 Groq's `openai/gpt-oss-20b` also completed the three edits with byte-for-byte checks and returned the requested integer in an interactive terminal. The file for the read-only prompt was named `size.rs`. These were manual checks in a disposable workspace with an unlocked session, separate from the automated trials. A project review exposed a rejected tool call after directory listings. The regression test now checks that the final text-only review uses bounded excerpts without carrying forward tool messages.
 
+## Project verification follow-up
+
+A follow-up on macOS used disposable source copies of `itoa` 1.0.18 and `ryu` 1.0.23. In `itoa`, a request for the exact value of `EXP` returned `19` locally. The `/evidence` command checked `src/lib.rs:233`. The same lookup, keyboard selection and drafting during a simulated slow reply were exercised at 48 and 110 columns in a pseudoterminal.
+
+For `ryu`, the test changed the value of the `NAN` constant from `"NaN"` to `"nan"` and reproduced a failure in `d2s_test::test_basic`. With Groq’s `openai/gpt-oss-20b`, the original repair prompt encountered a rate limit. Later trials exhausted six tool calls or produced a rejected tool call. A more specific prompt naming the expected and actual values and the constant succeeded in two replies (3,869 input and 286 output tokens). The edited file matched the original byte for byte, including after undo and redo. The upstream library and integration tests passed 11 tests for `itoa` and 46 for `ryu`, with one ignored by the suite. This was a planted regression. Automatic recovery from a rejected edit was verified separately with a local provider fixture.
+
+Across three new `live-bench` trials, all nine edits passed with two local Qwen3 0.6B requests each. The three integer lookups ran locally with zero requests. Count those separately when comparing model performance. No general accuracy percentage can be inferred from these checks.
+
 ## Reproduction
 
 Use llama.cpp build 10450 (`ece963f41`) with one of the following GGUF files. Check the SHA-256 before loading it.

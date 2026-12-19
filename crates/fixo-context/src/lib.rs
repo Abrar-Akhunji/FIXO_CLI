@@ -16,6 +16,83 @@ fn grammar(ext: &str) -> Option<Language> {
         _ => return None,
     })
 }
+/// Return a unique Rust constant's literal value and its 1-based source line.
+/// Never evaluate expressions, expand macros, or resolve duplicate names by order.
+pub fn rust_integer_constant(source: &str, name: &str) -> Option<(String, usize)> {
+    let mut parser = Parser::new();
+    parser.set_language(&grammar("rs")?).ok()?;
+    let tree = parser.parse(source, None)?;
+    if tree.root_node().has_error() {
+        return None;
+    }
+    let mut stack = vec![tree.root_node()];
+    let mut result = None;
+    while let Some(node) = stack.pop() {
+        if node.kind() == "const_item"
+            && node
+                .child_by_field_name("name")?
+                .utf8_text(source.as_bytes())
+                .ok()?
+                == name
+        {
+            if result.is_some() {
+                return None;
+            }
+            let value = node.child_by_field_name("value")?;
+            let literal = value.utf8_text(source.as_bytes()).ok()?;
+            let negative = literal.starts_with('-');
+            if !(value.kind() == "integer_literal"
+                || negative
+                    && value.kind() == "unary_expression"
+                    && value.named_child(0)?.kind() == "integer_literal")
+            {
+                return None;
+            }
+            let raw = literal.trim_start_matches('-').replace('_', "");
+            let (base, digits) = if let Some(s) = raw.strip_prefix("0x") {
+                (16, s)
+            } else if let Some(s) = raw.strip_prefix("0o") {
+                (8, s)
+            } else if let Some(s) = raw.strip_prefix("0b") {
+                (2, s)
+            } else {
+                (10, raw.as_str())
+            };
+            let n = u128::from_str_radix(digits, base).ok()?;
+            let text = if negative && n != 0 {
+                format!("-{n}")
+            } else {
+                n.to_string()
+            };
+            result = Some((text, value.start_position().row + 1));
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+    result
+}
+
+#[test]
+fn literal_constants_require_one_declaration_and_no_computation() {
+    let source = "// const COST:u32=7;\nfn run(){ const COST:u32=0x1_ff; }";
+    assert_eq!(
+        rust_integer_constant(source, "COST"),
+        Some(("511".into(), 2))
+    );
+    assert_eq!(
+        rust_integer_constant("const N:i64=-1_024;", "N"),
+        Some(("-1024".into(), 1))
+    );
+    for text in [
+        "const N:u32=2+3;",
+        "const N:u8=1; mod a{const N:u8=2;}",
+        "// const N:u32=37;",
+        "const N:u32=1; fn bad(",
+        "const N:&str=\"8\";",
+    ] {
+        assert!(rust_integer_constant(text, "N").is_none(), "{text}");
+    }
+}
 /// Start positions for language server requests use UTF-16 code units.
 /// Tree-sitter reports byte offsets, including for names after non-ASCII text.
 pub fn declarations(path: &Path, source: &str) -> Result<Vec<(String, u32, u32)>> {

@@ -621,6 +621,30 @@ fn short_prompts_rate_limits_and_empty_undo_work_in_one_conversation() -> Result
 }
 
 #[test]
+fn shift_selection_replaces_text_and_local_evidence_works_without_network() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    std::fs::write(
+        tmp.path().join("demo.rs"),
+        "// test\npub const SIZE: usize = 92;",
+    )?;
+    let (mut m, mut child) = isolated_terminal(
+        tmp.path(),
+        &["--provider", "groq", "--model", "test"],
+        Some("http://127.0.0.1:1/v1"),
+    )?;
+    receive(&mut m, "Alt+Enter")?;
+    m.write_all(b"Read demo.rs and return only the integer assigned to SIZEzz\x1b[1;2D\x1b[1;2D")?;
+    receive(&mut m, "deselect")?;
+    m.write_all(b".\r")?;
+    receive(&mut m, "/evidence")?;
+    m.write_all(b"/evidence\r")?;
+    receive(&mut m, "demo.rs:2")?;
+    m.write_all(b"\x11")?;
+    ensure!(child.0.wait()?.success());
+    Ok(())
+}
+
+#[test]
 fn word_navigation_deletion_and_undo_submit_the_correct_draft() -> Result<()> {
     use common::{message, serve};
     let tmp = tempfile::tempdir()?;

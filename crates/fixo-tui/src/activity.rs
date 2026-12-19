@@ -47,6 +47,19 @@ impl Dashboard {
             jobs: a.jobs,
         }
     }
+    // A screen reader needs distinct completions even when two identical
+    // labels arrive between frames. Never announce an unfinished tool.
+    pub(super) fn announcements(&self, cursor: &mut u64) -> Vec<String> {
+        let state = self.rx.borrow();
+        let count = state.announced.saturating_sub(*cursor);
+        *cursor = state.announced;
+        state
+            .completed
+            .iter()
+            .skip(state.completed.len().saturating_sub(count as usize))
+            .cloned()
+            .collect()
+    }
     pub async fn changed(&mut self) -> bool {
         self.rx.changed().await.is_ok()
     }
@@ -117,6 +130,8 @@ pub(super) struct Activity {
     files: usize,
     jobs: usize,
     active: Option<String>,
+    announced: u64,
+    completed: std::collections::VecDeque<String>,
     recent: std::collections::VecDeque<(Option<String>, String)>,
     mode: Option<fixo_core::AgentMode>,
     raw: String,
@@ -127,7 +142,17 @@ pub(super) struct Activity {
     discard: bool,
 }
 impl Activity {
+    fn announce(&mut self, label: String) {
+        if self.completed.len() >= 32 {
+            self.completed.pop_front();
+        }
+        self.completed.push_back(label);
+        self.announced = self.announced.saturating_add(1);
+    }
     fn record(&mut self, id: Option<String>, label: String) {
+        if id.is_none() {
+            self.announce(label.clone());
+        }
         if self.recent.len() >= 5 {
             self.recent.pop_front();
         }
@@ -146,6 +171,8 @@ impl Activity {
             Event::Started { mode } => {
                 *self = Self {
                     run: self.run.saturating_add(1),
+                    announced: self.announced,
+                    completed: std::mem::take(&mut self.completed),
                     phase: "Thinking".into(),
                     mode: Some(mode),
                     ..Self::default()
@@ -199,6 +226,8 @@ impl Activity {
                         if ok { "✓" } else { "✗" },
                         label.trim_start_matches("… ")
                     );
+                    let done = label.clone();
+                    self.announce(done);
                 }
                 self.errors += usize::from(!ok);
                 if self.active.as_ref() == Some(&id) {
@@ -328,6 +357,35 @@ impl Activity {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn spoken_progress_keeps_repeated_completions_and_skips_pending_work() {
+        let (emit, rx) = activity_channel();
+        let mut cursor = 0;
+        for id in ["a", "b"] {
+            emit(Event::ToolStarted {
+                id: id.into(),
+                name: "read_file".into(),
+            });
+            emit(Event::ToolFinished {
+                id: id.into(),
+                ok: true,
+            });
+        }
+        emit(Event::ToolStarted {
+            id: "c".into(),
+            name: "str_replace".into(),
+        });
+        assert_eq!(
+            rx.announcements(&mut cursor),
+            ["✓ Reading file · read_file", "✓ Reading file · read_file"]
+        );
+        assert!(rx.announcements(&mut cursor).is_empty());
+        emit(Event::ToolFinished {
+            id: "c".into(),
+            ok: false,
+        });
+        assert_eq!(rx.announcements(&mut cursor), ["✗ str_replace"]);
+    }
     #[test]
     fn recent_steps_are_bounded_match_ids_and_do_not_show_shell_arguments() {
         let (emit, rx) = activity_channel();

@@ -37,6 +37,7 @@ pub struct Overview {
     pub text: String,
     pub has_summary_and_source: bool,
     pub source_sample: Option<(String, String)>,
+    pub first_line: usize,
 }
 
 pub fn overview(root: &Path, rules: &Rules, limits: fixo_core::ReadLimits) -> Result<String> {
@@ -191,6 +192,7 @@ fn inspect(
     let mut lines = vec![];
     let mut summary = false;
     let mut source = None;
+    let mut first_line = 1;
     if !language_only
         && let Some(name) = found
             .iter()
@@ -261,13 +263,58 @@ fn inspect(
                     ..Default::default()
                 });
             }
-            let sample = display_text(&sample);
+            // Some library entry points start with pages of documentation
+            // badges. Prefer an actual declaration and keep its line offset.
+            let mut sample = display_text(&sample);
+            if name.ends_with(".rs")
+                && sample
+                    .lines()
+                    .all(|s| s.trim().is_empty() || s.trim_start().starts_with("//"))
+                && let Ok(page) = tools.execute(&ToolCall {
+                    id: "entry-page".into(),
+                    name: "read_file".into(),
+                    args: json!({"path":name,"startLine":1,"endLine":160}),
+                })
+                && !page.starts_with("[Context-Budget Guard]")
+                && let Some(index) = page.lines().position(|line| {
+                    [
+                        "pub fn ",
+                        "pub struct ",
+                        "pub trait ",
+                        "fn main(",
+                        "pub use ",
+                        "pub mod ",
+                    ]
+                    .iter()
+                    .any(|p| line.starts_with(p))
+                })
+            {
+                first_line = index + 1;
+                sample = display_text(
+                    &page
+                        .lines()
+                        .skip(index)
+                        .take(16)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+            }
             let excerpt = &sample[..sample.floor_char_boundary(640)];
-            lines.push(format!(
-                "From {name} · opening lines\n{}",
-                excerpt.trim_end()
-            ));
-            source = Some((name, excerpt.trim_end().to_owned()));
+            let excerpt = if sample.len() > 640
+                && let Some((complete, _)) = excerpt.rsplit_once('\n')
+                && !complete.trim().is_empty()
+            {
+                complete
+            } else {
+                excerpt
+            };
+            let location = if first_line == 1 {
+                "opening lines".to_owned()
+            } else {
+                format!("line {first_line} onward")
+            };
+            lines.push(format!("From {name} · {location}\n{}", excerpt.trim_end()));
+            source = Some((name, excerpt.trim_end_matches(['\r', '\n']).to_owned()));
             break;
         }
     }
@@ -284,6 +331,7 @@ fn inspect(
         text: lines.join("\n\n"),
         has_summary_and_source: summary && source.is_some(),
         source_sample: source,
+        first_line,
     })
 }
 

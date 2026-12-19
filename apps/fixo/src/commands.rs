@@ -1,7 +1,7 @@
 //! Local commands never send their arguments or session data to a provider.
 use super::*;
 use fixo_core::Message;
-pub const HELP: &str = "Sessions   /timeline  /export [FILE.md]  /new  /session [list|load ID|new|rename ID NAME|delete ID confirm]  /sessions  /resume [ID or label]  /continue  /rename NAME  /snapshot [NAME]  /rewind TURN  /log  /stats  /runs [LIMIT]  /jobs [ID]  /show-run [ID [output N]]  /usage  /compact  /context  /context-window\nWorkspace  /overview  /diff [ID]  /undo [ID] [last]  /redo  /view PATH|PASTE_ID  /index  /map [QUERY]  /find QUERY  /explain QUERY  /select PATH  /unselect  /memory [QUERY|history]  /remember NOTE  /forget confirm  /todo help  /skills [use ID|show ID|clear]  /mcp [list|add NAME COMMAND|remove NAME|test NAME]  /trust [yes|revoke]  /test  /review  /fix-tests  /fix-ci\nAgent      /btw QUESTION  /setup  /connect [ID|add|status|test]  /lock  /unlock  /stream [auto|on|off]  /model [list|ID|save]  /model-routing [TIER MODEL]  /providers [health|use ID MODEL]  /image PATH  /loop 30s PROMPT  /mode PLAN|BUILD|EXPLORE|SCOUT  /plan TASK  /view-plan  /run-plan REVISION\nTerminal   /history clear  /theme  /variant  /pastes  /edit ID  /telemetry [on|off|report|recent|clear confirm]  /clear  /doctor  /help  /exit\nInterface  /terminal-setup  /editor  /drafts  /copy  /start  /style [brief|balanced|detailed]  /retry  /commands  /shortcuts  /settings  /sidebar  /search  /models  /agents  /connector  /connectors\nAliases    /auth  /login  /m  /home  /title  /fork  /tasks  /dashboard  /config  /t  /keybinds  /status  /mcps  /mem  /quit";
+pub const HELP: &str = "Sessions   /timeline  /export [FILE.md]  /new  /session [list|load ID|new|rename ID NAME|delete ID confirm]  /sessions  /resume [ID or label]  /continue  /rename NAME  /snapshot [NAME]  /rewind TURN  /log  /evidence [ID]  /stats  /runs [LIMIT]  /jobs [ID]  /show-run [ID [output N]]  /usage  /compact  /context  /context-window\nWorkspace  /overview  /diff [ID]  /undo [ID] [last]  /redo  /view PATH|PASTE_ID  /index  /map [QUERY]  /find QUERY  /explain QUERY  /select PATH  /unselect  /memory [QUERY|history]  /remember NOTE  /forget confirm  /todo help  /skills [use ID|show ID|clear]  /mcp [list|add NAME COMMAND|remove NAME|test NAME]  /trust [yes|revoke]  /test  /review  /fix-tests  /fix-ci\nAgent      /btw QUESTION  /setup  /connect [ID|add|status|test]  /lock  /unlock  /stream [auto|on|off]  /model [list|ID|save]  /model-routing [TIER MODEL]  /providers [health|use ID MODEL]  /image PATH  /loop 30s PROMPT  /mode PLAN|BUILD|EXPLORE|SCOUT  /plan TASK  /view-plan  /run-plan REVISION\nTerminal   /history clear  /theme  /variant  /pastes  /edit ID  /telemetry [on|off|report|recent|clear confirm]  /clear  /doctor  /help  /exit\nInterface  /terminal-setup  /editor  /drafts  /copy  /start  /style [brief|balanced|detailed]  /retry  /commands  /shortcuts  /settings  /sidebar  /search  /models  /agents  /connector  /connectors\nAliases    /auth  /login  /m  /home  /title  /fork  /tasks  /dashboard  /config  /t  /keybinds  /status  /mcps  /mem  /quit";
 
 /// Exact social phrases only. An attached file or substantive follow-up must
 /// never be mistaken for a local greeting.
@@ -251,7 +251,43 @@ impl Client<'_> {
                 .join(", ")
         ))
     }
-    pub(super) async fn review(&self, cmd: &str) -> Result<String> {
+    fn tracked_diff(&self, id: &str) -> Result<String> {
+        let _lock = WorkspaceLock::acquire(self.home, self.root, Access::Shared)?;
+        let mut ws = fixo_workspace::Workspace::new(self.root)?;
+        ws.load_changes(self.store.changes(self.root, id)?)?;
+        let rules = fixo_tools::Rules::load(self.home, self.root)?;
+        for path in ws.changes.keys() {
+            rules.check("read_file", path.to_str().context("invalid diff path")?)?;
+        }
+        if ws.changes.is_empty() {
+            Ok("No tracked changes in this run.".into())
+        } else {
+            ws.diff()
+        }
+    }
+    pub(super) async fn review(&self, cmd: &str, resume: &Option<String>) -> Result<String> {
+        if !self.root.ancestors().any(|p| p.join(".git").exists()) {
+            let Some(id) = resume
+                .clone()
+                .or(self.store.list(self.root)?.into_iter().next())
+            else {
+                return Ok("No Git checkout or tracked FIXO edits here.".into());
+            };
+            // Delegate to the same locked journal and current read rules as
+            // /diff ID. Never scan arbitrary files or show Git usage output.
+            let patch = self.tracked_diff(&id)?;
+            if cmd == "/diff" || patch == "No tracked changes in this run." {
+                return Ok(format!("FIXO edits for this run · outside Git\n{patch}"));
+            }
+            let mut notes =
+                vec!["Reviewing tracked FIXO edits only. Git checks unavailable.".to_owned()];
+            let findings = review::findings(&patch);
+            if findings.is_empty() {
+                notes.push("No local findings. Inspect the changes with /diff.".into());
+            }
+            notes.extend(findings);
+            return Ok(notes.join("\n"));
+        }
         let _lock = WorkspaceLock::acquire(self.home, self.root, Access::Shared)?;
         let token = CancellationToken::new();
         let rules = fixo_tools::Rules::load(self.home, self.root)?;
@@ -396,6 +432,62 @@ impl Client<'_> {
         }
         Ok(())
     }
+    fn evidence(&self, arg: &str, resume: &Option<String>) -> Result<String> {
+        let Some(id) = self.chosen(arg, resume).map(Some).or_else(|e| {
+            if arg.is_empty() && resume.is_none() && self.store.list(self.root)?.is_empty() {
+                Ok(None)
+            } else {
+                Err(e)
+            }
+        })?
+        else {
+            return Ok("No conversation yet. Ask a question or open /sessions.".into());
+        };
+        let refs = self
+            .store
+            .report(self.root, &id)?
+            .stats
+            .map(|s| s.evidence)
+            .unwrap_or_default();
+        if refs.is_empty() {
+            return Ok(
+                "No source citations recorded for this turn. Use /log to inspect tool results."
+                    .into(),
+            );
+        }
+        let _lock = WorkspaceLock::acquire(self.home, self.root, Access::Shared)?;
+        let mut tools = fixo_tools::Tools::new(self.root, AgentMode::Explore, vec![])?;
+        tools.rules = fixo_tools::Rules::load(self.home, self.root)?;
+        tools.limits = self.settings.read_limits;
+        let mut rows = vec![
+            "Source evidence · matching lines do not prove the model’s interpretation".to_string(),
+        ];
+        for (i, reference) in refs.into_iter().take(3).enumerate() {
+            let path = reference.path;
+            let line = reference.line;
+            let source = tools.execute(&fixo_core::ToolCall {
+                id: format!("evidence-{i}"),
+                name: "read_file".into(),
+                args: json!({"path":path,"startLine":line,"endLine":line}),
+            });
+            let Ok(source) = source else {
+                rows.push(format!("{}. Source unavailable or access denied.", i + 1));
+                continue;
+            };
+            let visible = display_text(source.trim_end_matches(['\r', '\n']));
+            let content = if fixo_workspace::digest(visible.as_bytes()) == reference.line_digest {
+                visible.chars().take(250).collect::<String>()
+            } else {
+                "Line changed or unavailable. Review again for current evidence.".into()
+            };
+            rows.push(format!(
+                "{}. {}:{line}   {content}",
+                i + 1,
+                display_text(&path)
+            ));
+        }
+        Ok(rows.join("\n"))
+    }
     pub(super) fn session_command(
         &mut self,
         cmd: &str,
@@ -404,6 +496,9 @@ impl Client<'_> {
     ) -> Result<String> {
         let db = &self.store;
         let root = self.root;
+        if cmd == "/evidence" {
+            return self.evidence(arg, resume);
+        }
         if matches!(cmd, "/stats" | "/usage" | "/context" | "/context-window") {
             let session = match resume.as_deref() {
                 Some(id) => Some(id.to_owned()),
@@ -562,20 +657,7 @@ impl Client<'_> {
                 })
                 .collect::<Vec<_>>()
                 .join("\n"),
-            "/diff" => {
-                let _lock = WorkspaceLock::acquire(self.home, self.root, Access::Shared)?;
-                let mut ws = fixo_workspace::Workspace::new(root)?;
-                ws.load_changes(db.changes(root, &id)?)?;
-                let rules = fixo_tools::Rules::load(self.home, root)?;
-                for path in ws.changes.keys() {
-                    rules.check("read_file", path.to_str().context("invalid diff path")?)?;
-                }
-                if ws.changes.is_empty() {
-                    "No tracked changes in this run.".into()
-                } else {
-                    ws.diff()?
-                }
-            }
+            "/diff" => self.tracked_diff(&id)?,
             "/undo" => {
                 let paths = self.undo(&id, last)?;
                 if last {

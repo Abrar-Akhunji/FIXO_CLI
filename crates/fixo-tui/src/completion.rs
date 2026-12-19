@@ -73,6 +73,7 @@ impl Editor {
         {
             self.files.push(path.to_owned());
         }
+        self.anchor = None;
         let rest = &self.value[self.at..];
         let end = self.at + rest.find(char::is_whitespace).unwrap_or(rest.len());
         let replacement = if value.ends_with('/') {
@@ -142,6 +143,9 @@ impl Screen {
     pub(super) fn suggest(&self, help: &str) -> String {
         if help.is_empty() {
             return "Enter submit   Ctrl+C cancel".into();
+        }
+        if self.input.selection().is_some() {
+            return "Ctrl+C copy   Type to replace   Esc deselect".into();
         }
         let value = &self.input.value;
         if value == "/" && !self.input.pasted {

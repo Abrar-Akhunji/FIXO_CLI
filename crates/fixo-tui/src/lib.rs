@@ -62,13 +62,80 @@ pub enum Input {
 }
 #[derive(Default, Clone)]
 struct Editor {
+    anchor: Option<usize>,
     pasted: bool,
     files: Vec<String>,
     value: String,
     at: usize,
 }
 impl Editor {
+    fn selection(&self) -> Option<std::ops::Range<usize>> {
+        let anchor = self.anchor?;
+        let range = anchor.min(self.at)..anchor.max(self.at);
+        (!range.is_empty() && self.value.get(range.clone()).is_some()).then_some(range)
+    }
+    fn remove_selection(&mut self) -> bool {
+        let range = self.selection();
+        self.anchor = None;
+        if let Some(range) = range {
+            self.at = range.start;
+            self.value.drain(range);
+            true
+        } else {
+            false
+        }
+    }
+    fn select_motion(&mut self, key: event::KeyEvent) -> bool {
+        let select = key.modifiers.contains(KeyModifiers::SHIFT);
+        let word = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if !matches!(
+            key.code,
+            KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Home
+                | KeyCode::End
+        ) {
+            return false;
+        }
+        if !select {
+            if let Some(range) = self.selection()
+                && !word
+                && matches!(key.code, KeyCode::Left | KeyCode::Right)
+            {
+                self.at = if key.code == KeyCode::Left {
+                    range.start
+                } else {
+                    range.end
+                };
+                self.anchor = None;
+                return true;
+            }
+            self.anchor = None;
+            return false;
+        }
+        self.anchor.get_or_insert(self.at);
+        match key.code {
+            KeyCode::Left | KeyCode::Right if word => self.word(key.code == KeyCode::Left),
+            KeyCode::Left => self.left(),
+            KeyCode::Right => self.right(),
+            KeyCode::Up | KeyCode::Down => self.vertical(key.code == KeyCode::Up),
+            KeyCode::Home if word => self.at = 0,
+            KeyCode::End if word => self.at = self.value.len(),
+            KeyCode::Home => self.control('a'),
+            KeyCode::End => self.control('e'),
+            _ => return false,
+        }
+        if self.anchor == Some(self.at) {
+            self.anchor = None;
+        }
+        true
+    }
     fn insert(&mut self, text: &str) {
+        self.remove_selection();
         self.value.insert_str(self.at, text);
         self.at += text.len();
     }
@@ -130,6 +197,9 @@ impl Editor {
         }
     }
     fn erase_word(&mut self, left: bool) {
+        if self.remove_selection() {
+            return;
+        }
         let old = self.at;
         self.word(left);
         let start = old.min(self.at);
@@ -137,17 +207,26 @@ impl Editor {
         self.at = start;
     }
     fn backspace(&mut self) {
+        if self.remove_selection() {
+            return;
+        }
         let end = self.at;
         self.left();
         self.value.drain(self.at..end);
     }
     fn delete(&mut self) {
+        if self.remove_selection() {
+            return;
+        }
         let at = self.at;
         self.right();
         self.value.drain(at..self.at);
         self.at = at;
     }
     fn control(&mut self, key: char) {
+        if matches!(key, 'w' | 'u' | 'k') && self.remove_selection() {
+            return;
+        }
         let left = &self.value[..self.at];
         let right = &self.value[self.at..];
         match key {
@@ -176,6 +255,7 @@ impl Editor {
         }
     }
     fn set(&mut self, text: String) {
+        self.anchor = None;
         self.pasted = false;
         self.files.clear();
         self.at = text.len();
@@ -237,12 +317,17 @@ fn screen_areas(area: ratatui::layout::Rect) -> [ratatui::layout::Rect; 4] {
         row(head + body + footer, prompt),
     ]
 }
-fn composer_view(editor: &Editor, width: usize, height: usize) -> String {
+fn composer_view(editor: &Editor, width: usize, height: usize) -> ratatui::text::Text<'static> {
     composer_layout(editor, width, height).0
 }
-fn composer_layout(editor: &Editor, width: usize, height: usize) -> (String, (u16, u16)) {
+fn composer_layout(
+    editor: &Editor,
+    width: usize,
+    height: usize,
+) -> (ratatui::text::Text<'static>, (u16, u16)) {
+    use ratatui::text::{Line, Span, Text};
     if height == 0 || width == 0 {
-        return (String::new(), (0, 0));
+        return (Text::default(), (0, 0));
     }
     let line = editor.display();
     let rows = wrap(&line, width);
@@ -261,10 +346,38 @@ fn composer_layout(editor: &Editor, width: usize, height: usize) -> (String, (u1
         .get(cursor)
         .and_then(|row| row.get(..marker.saturating_sub(row.as_ptr() as usize)))
         .map_or(0, UnicodeWidthStr::width);
-    (
-        rows[start..(start + height).min(rows.len())].join("\n"),
-        (col as u16, (cursor - start) as u16),
-    )
+    let selection = editor.selection().map(|range| {
+        let offset = "› ".len()
+            + if editor.at == range.start {
+                "▏".len()
+            } else {
+                0
+            };
+        range.start + offset..range.end + offset
+    });
+    let visible = rows[start..(start + height).min(rows.len())]
+        .iter()
+        .map(|row| {
+            let Some(selected) = &selection else {
+                return Line::from((*row).to_owned());
+            };
+            let offset = row.as_ptr() as usize - line.as_ptr() as usize;
+            let lo = selected.start.saturating_sub(offset).min(row.len());
+            let hi = selected.end.saturating_sub(offset).min(row.len());
+            if lo == hi {
+                return Line::from((*row).to_owned());
+            }
+            Line::from(vec![
+                Span::raw(row[..lo].to_owned()),
+                Span::styled(
+                    row[lo..hi].to_owned(),
+                    Style::default().add_modifier(ratatui::style::Modifier::REVERSED),
+                ),
+                Span::raw(row[hi..].to_owned()),
+            ])
+        })
+        .collect::<Vec<_>>();
+    (Text::from(visible), (col as u16, (cursor - start) as u16))
 }
 pub struct Screen {
     prompts: Option<tokio::sync::mpsc::Receiver<fixo_core::LocalPrompt>>,
@@ -466,6 +579,13 @@ impl Screen {
             && result.outcome == fixo_core::TaskOutcome::Changed
         {
             status.push_str(" · Changes saved. No checks ran. Review /diff or run /test.");
+        }
+        if result
+            .stats
+            .as_ref()
+            .is_some_and(|stats| !stats.evidence.is_empty())
+        {
+            status.push_str(" · /evidence shows source lines");
         }
         if self.terminal.is_none() {
             self.push(&status);
@@ -679,6 +799,9 @@ impl Screen {
             "Ctrl+X O / U     Local overview / usage",
             "Ctrl+X D         Review changes",
             "Ctrl+A / E       Line start / end",
+            "Shift+arrows     Select text (Ctrl for words)",
+            "Shift+Home / End Select to start / end of line",
+            "Ctrl+C           Copy selection · Esc deselect",
             "Ctrl+W           Erase previous word",
             "Ctrl+← / →       Move by word",
             "↑ / ↓            Move between lines or recall history",
@@ -873,13 +996,34 @@ impl Screen {
     fn edit_shortcut(&mut self, key: event::KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if self.input.select_motion(key) {
+            self.drafts.boundary();
+            return true;
+        }
         match key.code {
+            KeyCode::Char('c') if ctrl && self.input.selection().is_some() => {
+                if let Some(range) = self.input.selection() {
+                    match Self::copy_text(&self.input.value[range]) {
+                        Ok(()) => {
+                            self.input.anchor = None;
+                            self.push("Selection copied");
+                        }
+                        Err(e) => self.push(&e.to_string()),
+                    }
+                }
+            }
+            KeyCode::Char('a' | 'A') if ctrl && key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.input.anchor = Some(0);
+                self.input.at = self.input.value.len();
+                self.drafts.boundary();
+            }
             KeyCode::Char('z' | 'y') if ctrl => {
                 self.drafts
                     .undo(&mut self.input, key.code == KeyCode::Char('y'));
             }
             KeyCode::Char('b' | 'f') if alt && !ctrl => {
                 self.drafts.boundary();
+                self.input.anchor = None;
                 self.input.word(key.code == KeyCode::Char('b'));
             }
             KeyCode::Left | KeyCode::Right if ctrl || alt => {
@@ -896,6 +1040,7 @@ impl Screen {
             }
             KeyCode::Char(c @ ('a' | 'e' | 'k' | 'u' | 'w')) if ctrl => {
                 if matches!(c, 'a' | 'e') {
+                    self.input.anchor = None;
                     self.drafts.boundary();
                 } else {
                     self.drafts.checkpoint(&self.input, false);
@@ -1078,6 +1223,9 @@ impl Screen {
                             };
                             return Ok(Input::Line(shortcut.into()));
                         }
+                        KeyCode::Esc if self.input.selection().is_some() => {
+                            self.input.anchor = None
+                        }
                         KeyCode::Esc if self.ui.menu.open() => self.ui.menu.hidden = true,
                         KeyCode::Up | KeyCode::Down if self.ui.menu.open() => {
                             self.ui.menu.step(k.code == KeyCode::Up)
@@ -1258,7 +1406,7 @@ impl Screen {
         events: Dashboard,
     ) -> Result<T> {
         tokio::pin!(future);
-        let mut last_spoken: Option<String> = None;
+        let mut announced = 0;
         let mut interval = tokio::time::interval(Duration::from_millis(50));
 
         let started = std::time::Instant::now();
@@ -1269,6 +1417,11 @@ impl Screen {
                     let snapshot=events.snapshot(started.elapsed(),cancel.is_cancelled(),80);
                     if !snapshot.recent.is_empty(){
                         self.append(Role::Activity,&snapshot.recent.join("\n").replace("… ","· "));
+                    }
+                }
+                if self.plain_review && self.terminal.is_none() {
+                    for line in events.announcements(&mut announced) {
+                        self.push(&fixo_telemetry::display_text(&line));
                     }
                 }
                 return Ok(result)
@@ -1290,10 +1443,8 @@ impl Screen {
             }
             }
             if self.plain_review && self.terminal.is_none() {
-                let snapshot=events.snapshot(started.elapsed(),cancel.is_cancelled(),80);
-                if let Some(line)=snapshot.recent.last() && !line.starts_with('…') && last_spoken.as_ref()!=Some(line){
-                    self.push(&fixo_telemetry::display_text(line));
-                    last_spoken=Some(line.clone());
+                for line in events.announcements(&mut announced) {
+                    self.push(&fixo_telemetry::display_text(&line));
                 }
             }
             if self.terminal.is_some(){
@@ -1302,10 +1453,10 @@ impl Screen {
             for _ in 0..128 {
                 if !event::poll(Duration::ZERO)? {break;}
                 match event::read()?{
+                    event::Event::Key(k) if k.kind != KeyEventKind::Release && k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) => cancel.cancel(),
                     event::Event::Key(k) if k.kind != KeyEventKind::Release && self.edit_shortcut(k) => {},
                     event::Event::Key(k) if k.kind!=KeyEventKind::Release => match k.code{
                         KeyCode::Esc=>cancel.cancel(),
-                        KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL)=>cancel.cancel(),
                         KeyCode::PageUp=>self.scroll.page(true),
                         KeyCode::PageDown=>self.scroll.page(false),
                         KeyCode::Char(c) if !k.modifiers.intersects(KeyModifiers::CONTROL|KeyModifiers::ALT) && !c.is_control() && self.input.value.len()<100_000=>{
@@ -1362,10 +1513,14 @@ fn compact_screens_keep_the_real_cursor_and_never_overlap_the_transcript() {
         assert!(areas[3].height > 0);
         assert_eq!(areas[3].bottom(), height);
         assert!(areas.windows(2).all(|pair| pair[0].bottom() == pair[1].y));
-        assert!(composer_view(&editor, 20, areas[3].height.into()).ends_with("final😀▏"));
+        assert!(
+            composer_view(&editor, 20, areas[3].height.into())
+                .to_string()
+                .ends_with("final😀▏")
+        );
     }
     editor.at = 0;
-    assert_eq!(composer_view(&editor, 20, 1), "› ▏▏");
+    assert_eq!(composer_view(&editor, 20, 1).to_string(), "› ▏▏");
 }
 #[test]
 fn word_edits_keep_unicode_and_whitespace_intact() {
@@ -1377,6 +1532,37 @@ fn word_edits_keep_unicode_and_whitespace_intact() {
     editor.erase_word(false);
     assert_eq!(editor.display(), "› 東京 ▏");
 }
+#[test]
+fn selection_handles_wrapped_unicode_and_reverse_motion() {
+    let mut editor = Editor::default();
+    editor.insert("α\n🧑🏾‍💻東京");
+    let shift = |code| event::KeyEvent::new(code, KeyModifiers::SHIFT);
+    editor.select_motion(shift(KeyCode::Home));
+    let view = composer_view(&editor, 4, 8);
+    let highlighted = view
+        .lines
+        .iter()
+        .flat_map(|l| &l.spans)
+        .filter(|s| {
+            s.style
+                .add_modifier
+                .contains(ratatui::style::Modifier::REVERSED)
+        })
+        .map(|s| s.content.as_ref())
+        .collect::<String>();
+    assert_eq!(highlighted, "🧑🏾‍💻東京");
+    editor.insert("new");
+    assert_eq!(editor.value, "α\nnew");
+    editor.select_motion(shift(KeyCode::Up));
+    editor.backspace();
+    assert_eq!(editor.value, "α");
+    editor.at = 0;
+    editor.select_motion(shift(KeyCode::Right));
+    editor.delete();
+    assert_eq!(editor.value, "");
+    assert!(editor.selection().is_none());
+}
+
 #[test]
 fn wraps_wide_input() {
     assert_eq!(wrap("ab中cd", 4), vec!["ab中", "cd"]);

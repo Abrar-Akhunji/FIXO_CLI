@@ -14,7 +14,7 @@ pub(super) struct Menu {
 impl Menu {
     pub fn sync(&mut self, editor: &Editor, help: &str, paths: &impl Fn(&str) -> Vec<String>) {
         let (_, token) = editor.token();
-        let value = if editor.pasted || help.is_empty() {
+        let value = if editor.pasted || editor.selection().is_some() || help.is_empty() {
             ""
         } else if token.starts_with('@') {
             token
@@ -100,6 +100,7 @@ fn description(cmd: &str) -> &'static str {
         "/snapshot" | "/fork" => "Save a copy of this conversation",
         "/rewind" => "Return to a previous turn",
         "/log" => "Show session messages",
+        "/evidence" => "Check cited files and lines against the current source",
         "/stats" | "/usage" => "Show statistics and token usage",
         "/context" | "/context-window" => "Inspect context usage",
         "/compact" => "Summarize conversation context",
@@ -230,6 +231,7 @@ impl Screen {
                     | "/sidebar"
                     | "/diff"
                     | "/usage"
+                    | "/evidence"
                     | "/providers"
                     | "/theme"
             ) {

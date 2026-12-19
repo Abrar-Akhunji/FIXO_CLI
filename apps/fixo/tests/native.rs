@@ -4359,18 +4359,154 @@ fn explicit_read_first_records_a_real_read_and_honors_write_checks() -> Result<(
         "const TOTAL: usize = 19;"
     );
     assert_eq!(result["result"]["usage"]["requests"], 2);
+    let local = run(
+        cli(root).env("FIXO_API_URL", "http://127.0.0.1:1").args([
+            "--model",
+            "test",
+            "Read limit.rs and give just the integer assigned to TOTAL.",
+        ]),
+        0,
+    )?;
+    assert_eq!(local["result"]["response"], "19");
+    assert_eq!(local["result"]["usage"]["requests"], 0);
     let answer = agent(
         root,
         vec![
             reply("read_file", json!({"path":"limit.rs"})),
             message("The value of TOTAL is 19."),
         ],
-        &["Read limit.rs and give just the integer assigned to TOTAL."],
+        &["Read limit.rs and give just the integer representing the current limit."],
         0,
     )?;
     assert_eq!(answer["result"]["response"], "19");
     let id = answer["result"]["session_id"].as_str().context("id")?;
     ensure!(!inline(root, &format!("/log {id}\n/exit\n"))?.contains("The value of TOTAL is"));
+    Ok(())
+}
+
+#[test]
+fn rejected_repair_regenerates_once_without_replaying_edits_or_disclosing_failures() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    fs::create_dir(root.join("tests"))?;
+    fs::write(root.join("lib.rs"), "const SIZE: u8 = 1;\n")?;
+    fs::write(root.join("tests/check.rs"), "assert_eq!(SIZE, 2);")?;
+    let empty = run(cli(root).arg("/diff"), 0)?;
+    assert!(
+        empty["data"]
+            .as_str()
+            .is_some_and(|s| s.contains("No Git checkout"))
+    );
+    let rejected = json!({"_http":400,"error":{"code":"tool_use_failed","failed_generation":"PRIVATE_GENERATION"}});
+    let mut edit = reply(
+        "str_replace",
+        json!({"path":"lib.rs","oldString":"u8 = 1","newString":"u8 = 2"}),
+    );
+    edit["_exclude_text"] = json!("PRIVATE_GENERATION");
+    edit["_tools"] = json!(["str_replace", "read_file"]);
+    let task = "Fix lib.rs. Test fails at tests/check.rs:1. Use read_file then str_replace.";
+    let result = agent(
+        root,
+        vec![rejected, edit, message("Changed SIZE.")],
+        &[
+            "--allow-edit",
+            "lib.rs",
+            "--max-turns",
+            "3",
+            "--check",
+            pass(),
+            task,
+        ],
+        0,
+    )?;
+    assert_eq!(result["result"]["verification"], "passed");
+    let diff = run(cli(root).arg("/diff"), 0)?;
+    let text = diff["data"].as_str().context("journal diff")?;
+    ensure!(
+        text.contains("-const SIZE: u8 = 1;") && text.contains("+const SIZE: u8 = 2;"),
+        "{text}"
+    );
+    let history = inline(root, "/log\n/review\n/diff\n/exit\n")?;
+    ensure!(
+        history.contains("outside Git")
+            && !history.contains("PRIVATE_GENERATION")
+            && !history.contains("usage: git")
+    );
+    Ok(())
+}
+
+#[test]
+fn repair_reads_only_the_cited_test_line_before_the_first_provider_call() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    fs::create_dir(root.join("tests"))?;
+    fs::write(root.join("limit.rs"), "const TOTAL: usize = 18;")?;
+    let test = "// unrelated_comment\nassert_eq!(TOTAL, 19);\n// unrelated_comment";
+    fs::write(root.join("tests/check.rs"), test)?;
+    let mut edit = reply(
+        "str_replace",
+        json!({"path":"limit.rs","oldString":"usize = 18","newString":"usize = 19"}),
+    );
+    edit["_required_text"] = json!("assert_eq!(TOTAL, 19);");
+    edit["_exclude_text"] = json!("unrelated_comment");
+    edit["_tools"] = json!(["str_replace"]);
+    let mut finish = message("Updated the value.");
+    finish["_tools"] = json!([]);
+    let result = agent(
+        root,
+        vec![edit, finish],
+        &[
+            "--allow-edit",
+            "limit.rs",
+            "--max-turns",
+            "3",
+            "--check",
+            pass(),
+            "Fix limit.rs. The test fails at tests/check.rs:2. Use read_file then str_replace.",
+        ],
+        0,
+    )?;
+    assert_eq!(result["result"]["verification"], "passed");
+    assert_eq!(
+        fs::read_to_string(root.join("limit.rs"))?,
+        "const TOTAL: usize = 19;"
+    );
+    assert_eq!(fs::read_to_string(root.join("tests/check.rs"))?, test);
+    assert_eq!(result["result"]["usage"]["requests"], 2);
+    Ok(())
+}
+
+#[test]
+fn exact_constant_queries_refuse_ambiguous_and_protected_sources() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    let ask = || {
+        run(
+            cli(root).env("FIXO_API_URL", "http://127.0.0.1:1").args([
+                "--model",
+                "test",
+                "Read limit.rs and give just the integer assigned to TOTAL.",
+            ]),
+            1,
+        )
+    };
+    for source in [
+        "const TOTAL:u32=1; mod other {const TOTAL:u32=7;}",
+        "const TOTAL:u32=10/2;",
+        "// -----BEGIN PRIVATE KEY-----\nconst TOTAL:u32=33;",
+    ] {
+        fs::write(root.join("limit.rs"), source)?;
+        let result = ask()?;
+        assert_eq!(result["result"]["usage"]["requests"], 0);
+        ensure!(!result.to_string().contains("provider connection failed"));
+    }
+    fs::write(root.join("limit.rs"), "const TOTAL:u32=383838;")?;
+    fs::create_dir(root.join(".fixo"))?;
+    fs::write(
+        root.join(".fixo/permissions.json"),
+        r#"{"rules":[{"decision":"deny","pattern":"Read(limit.rs)"}]}"#,
+    )?;
+    ensure!(!ask()?.to_string().contains("383838"));
     Ok(())
 }
 
@@ -4449,6 +4585,54 @@ fn concise_project_reviews_only_publish_citations_from_the_current_turn() -> Res
         result["result"]["response"]
             .as_str()
             .is_some_and(|s| s.contains("Running this crashes"))
+    );
+    Ok(())
+}
+
+#[test]
+fn source_evidence_is_scoped_to_the_turn_and_rechecks_access_and_content() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::create_dir(root.join("src"))?;
+    let path = root.join("src/lib.rs");
+    fs::write(
+        &path,
+        format!(
+            "{}pub fn broken() {{ panic!(\"oops\"); }}\n",
+            "//! Documentation\n".repeat(24)
+        ),
+    )?;
+    let result = agent(
+        root,
+        vec![message("src/lib.rs | panic! | The app crashes.")],
+        &["Identify three issues in this project in three lines in plain English."],
+        0,
+    )?;
+    let id = result["result"]["session_id"].as_str().context("session")?;
+    let inspect = || inline(root, &format!("/evidence {id}\n/quit\n"));
+    let proof = inspect()?;
+    ensure!(
+        proof.contains("src/lib.rs:25") && proof.contains("panic!"),
+        "{proof}"
+    );
+    fs::write(
+        &path,
+        format!("{}pub fn replacement() {{}}", "// changed\n".repeat(24)),
+    )?;
+    let stale = inspect()?;
+    ensure!(
+        stale.contains("Line changed") && !stale.contains("replacement"),
+        "{stale}"
+    );
+    fs::create_dir(root.join(".fixo"))?;
+    fs::write(
+        root.join(".fixo/permissions.json"),
+        r#"{"rules":[{"decision":"deny","pattern":"Read(src/lib.rs)"}]}"#,
+    )?;
+    let denied = inspect()?;
+    ensure!(
+        denied.contains("access denied") && !denied.contains("replacement"),
+        "{denied}"
     );
     Ok(())
 }

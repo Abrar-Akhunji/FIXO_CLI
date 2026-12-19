@@ -49,7 +49,22 @@ pub fn find(ws: &Workspace, rules: &super::Rules, a: &Value) -> Result<String> {
         } else {
             q.to_owned()
         };
-        Some(RegexBuilder::new(&pattern).size_limit(1_000_000).build()?)
+        let compile = |s: &str| RegexBuilder::new(s).size_limit(1_000_000).build();
+        // A model often supplies an incomplete call or index as a snippet.
+        // Never reinterpret explicit regex requests or resource-limit failures.
+        Some(match compile(&pattern) {
+            Err(regex::Error::Syntax(_))
+                if a.get("literal").is_none()
+                    && q.ends_with(['(', '['])
+                    && q[..q.len() - 1]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_alphanumeric() || c == '_') =>
+            {
+                compile(&regex::escape(q))?
+            }
+            result => result?,
+        })
     } else {
         None
     };
@@ -59,31 +74,32 @@ pub fn find(ws: &Workspace, rules: &super::Rules, a: &Value) -> Result<String> {
         a["maxResults"].as_u64().unwrap_or(1000).clamp(1, 5000) as usize
     };
     let mut builder = ignore::WalkBuilder::new(&base);
-    let filter = if let Some(pattern) = glob.or(a["file_pattern"].as_str()) {
-        ensure!(
-            !pattern.starts_with('!') && !pattern.trim().is_empty(),
-            "expected a positive glob"
-        );
-        let directory = if base.is_dir() {
-            base.as_path()
+    let filter =
+        if let Some(pattern) = glob.or(a["file_pattern"].as_str().filter(|p| !p.is_empty())) {
+            ensure!(
+                !pattern.starts_with('!') && !pattern.trim().is_empty(),
+                "expected a positive glob"
+            );
+            let directory = if base.is_dir() {
+                base.as_path()
+            } else {
+                base.parent().unwrap_or(ws.root())
+            };
+            let mut globs = ignore::overrides::OverrideBuilder::new(directory);
+            globs.add(pattern)?;
+            for ignore in a["ignore"]
+                .as_str()
+                .unwrap_or("")
+                .split(',')
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                globs.add(&format!("!{ignore}"))?;
+            }
+            Some(globs.build()?)
         } else {
-            base.parent().unwrap_or(ws.root())
+            None
         };
-        let mut globs = ignore::overrides::OverrideBuilder::new(directory);
-        globs.add(pattern)?;
-        for ignore in a["ignore"]
-            .as_str()
-            .unwrap_or("")
-            .split(',')
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            globs.add(&format!("!{ignore}"))?;
-        }
-        Some(globs.build()?)
-    } else {
-        None
-    };
     let mut total = 0usize;
     let mut truncated = false;
     let mut bytes = 0usize;
@@ -245,7 +261,13 @@ mod tests {
         let result = find(&ws, &rules, &args)?;
         assert!(result.len() < 56_000 && result.ends_with("[output byte limit reached]"));
         assert!(find(&ws, &rules, &json!({"query":"x","file_pattern":"!"})).is_err());
-        for invalid in [" ", "("] {
+        fs::write(&file, "pretty(1);\nvalue[0];\n")?;
+        for snippet in ["pretty(", "value["] {
+            let result = find(&ws, &rules, &json!({"query":snippet,"file_pattern":""}))?;
+            assert!(result.contains(snippet));
+            assert!(find(&ws, &rules, &json!({"query":snippet,"literal":false})).is_err());
+        }
+        for invalid in [" ", "(", "foo(bar"] {
             assert!(find(&ws, &rules, &json!({"query":invalid})).is_err());
         }
         Ok(())

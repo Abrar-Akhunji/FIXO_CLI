@@ -149,6 +149,7 @@ impl Screen {
         let text = completion::paste_text(&edited);
         if text != self.input.value {
             self.drafts.checkpoint(&self.input, false);
+            self.input.anchor = None;
             self.input.value = text;
             self.input.at = self.input.value.len();
             self.input.pasted = true;

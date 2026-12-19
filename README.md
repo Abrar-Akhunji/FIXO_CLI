@@ -80,18 +80,20 @@ Open a terminal in your project folder and run **`fixo-rs`**. The npm command `f
 
 ![FIXO Rust home screen showing the workspace, provider, mode and command shortcuts](docs/terminal.png)
 
-Once connected, try **Can you explain this project?** Brief answers are the default. For a standalone overview question, FIXO can send your provider a short README excerpt, opening lines from one source file and selected project paths. Use `/overview` to inspect the introduction locally. Use `/style` to change the saved preference.
+Once connected, try **Can you explain this project?** Brief answers are the default. For a standalone overview question, FIXO can send your provider a short README excerpt, an excerpt from one source file and selected project paths. Use `/overview` to inspect the introduction locally. Use `/style` to change the saved preference.
 
 Press **F6** or enter `/setup` to choose a provider, configure access and select a model. You can keep the selection for this session or save it as the default. If you submit a question before choosing a provider, FIXO opens setup and restores your draft for review.
 
-| With an empty prompt | Command | Action |
+| Shortcut | Command | Action |
 | --- | --- | --- |
-| Ctrl+P or F1 | `/commands` | Search commands by name or description |
+| Ctrl+P or F1 | `/commands` | Search commands by name or description. Try a few words in any order. |
 | Ctrl+F | `/search` | Jump to a message in the current transcript |
 | Ctrl+B | `/sidebar` | Show session context and files touched |
 | Ctrl+G | `/shortcuts` | Open the keyboard guide |
 | Ctrl+X | | Show clickable shortcuts. Press C to connect, M for models, V for streaming, D for changes or Esc to dismiss |
 | Alt+B / Alt+F | | Move one word left or right, including while drafting the next message |
+| Shift+arrows or Shift+Home/End | | Select text in a draft. Type to replace it or press Esc to clear the selection |
+| Ctrl+C with text selected | | Copy when idle. During a running task, Ctrl+C cancels the task |
 | Alt+Backspace / Alt+D | | Delete the previous or next word. Ctrl+Z undoes an edit |
 | F2 | `/providers use` | Switch provider and enter a model ID |
 | F3 | `/sessions` | Resume a conversation |
@@ -121,6 +123,7 @@ Run `fixo-rs -i "Explain the test failures"` to edit a draft before submitting i
 | Understand the project | `/index`, `/find SYMBOL`, `/explain PATH` |
 | Plan before editing | `/plan TASK`, `/view-plan`, `/run-plan REVISION` |
 | Review work | `/diff`, `/review`, `/test`, `/fix-tests` |
+| Check a short review or an exact Rust constant lookup | `/evidence` rechecks the cited lines, flags changes and respects current access rules |
 | Continue a session | `/sessions`, `/resume`, `/usage`, `/context-window` |
 
 Read the [permissions guide](docs/migration/README.md#explicit-grants) before enabling shell commands, Git writes, MCP servers, project hooks or language servers. Use `--json` for a single result and `--jsonl` for progress events and a final result.
@@ -129,7 +132,7 @@ Read the [permissions guide](docs/migration/README.md#explicit-grants) before en
 
 The [tested alpha build](https://github.com/Abrar-Akhunji/FIXO_CLI/actions/runs/50280427277) passed 1,768 test executions across six hosts, the dependency audit, sandbox checks and installer verification. These include repeated tests across platforms. The [compatibility inventory](docs/migration/parity.json) tracks 33 tools, 54 commands, 19 flags, 13 direct provider definitions and 95 legacy test suites. It records intentional changes as well as preserved behavior.
 
-In the [four-task benchmark](docs/migration/live-baseline.md), the updated Rust CLI with local Qwen3 0.6B passed all 12 attempts across three repeats, up from 6 in the original baseline. A separate interactive Groq check passed three exact edits and one integer-only answer. These small tests cover specific prompts. Review proposed changes and run your own project checks.
+In the [four-task benchmark](docs/migration/live-baseline.md), the updated Rust CLI with local Qwen3 0.6B passed all 12 attempts across three repeats, up from 6 in the original baseline. The latest runs use the model for the nine edits and resolve three exact integer lookups locally. In a separate interactive test, Groq repaired a planted formatting error in `ryu` after a more specific prompt. The initial prompt failed. These small tests cover specific prompts. Review proposed changes and run your own project checks.
 
 ## Contributing
 
