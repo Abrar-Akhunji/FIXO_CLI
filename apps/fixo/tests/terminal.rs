@@ -621,6 +621,31 @@ fn short_prompts_rate_limits_and_empty_undo_work_in_one_conversation() -> Result
 }
 
 #[test]
+fn word_navigation_deletion_and_undo_submit_the_correct_draft() -> Result<()> {
+    use common::{message, serve};
+    let tmp = tempfile::tempdir()?;
+    let mut response = message("edited-draft-received");
+    response["_required_text"] = serde_json::json!("explain corrected");
+    response["_exclude_text"] = serde_json::json!("typo");
+    let (url, server) = serve(vec![response])?;
+    let (mut m, mut child) = isolated_terminal(
+        tmp.path(),
+        &["--provider", "groq", "--model", "test"],
+        Some(&url),
+    )?;
+    receive(&mut m, "Alt+Enter")?;
+    // Alt+B, Alt+D, Ctrl+Z, Ctrl+Y, then type the replacement.
+    m.write_all(b"explain typo\x1bb\x1bd\x1a\x19corrected\r")?;
+    receive(&mut m, "edited-draft-received")?;
+    m.write_all(b"\x11")?;
+    ensure!(child.0.wait()?.success());
+    server
+        .join()
+        .map_err(|_| anyhow::anyhow!("word edit fixture"))??;
+    Ok(())
+}
+
+#[test]
 fn accessible_stream_recovery_then_manual_buffered_mode() -> Result<()> {
     use common::{message, serve};
     use serde_json::json;

@@ -94,6 +94,51 @@ pub(super) struct Ui {
     pub pins: Vec<String>,
 }
 
+// Shared by keyboard dispatch and the clickable Ctrl+X menu.
+pub(super) const COMMANDS: &[(char, &str, &str)] = &[
+    ('c', "Connect", "/connect"),
+    ('m', "Models", "/models"),
+    ('l', "Sessions", "/sessions"),
+    ('d', "Diff", "/diff"),
+    ('p', "Retry", "/retry"),
+    ('v', "Stream", "/stream"),
+    ('h', "Timeline", "/timeline"),
+    ('b', "Sidebar", "/sidebar"),
+    ('a', "Mode", "/agents"),
+    ('u', "Usage", "/usage"),
+    ('o', "Overview", "/overview"),
+    ('n', "New", "/new"),
+    ('e', "Editor", "/editor"),
+    ('y', "Copy", "/copy"),
+    ('t', "Theme", "/theme"),
+    ('?', "Help", "/shortcuts"),
+];
+
+impl Ui {
+    fn command_grid(&mut self, f: &mut ratatui::Frame<'_>, panel: Rect, accent: Color) {
+        let columns = (panel.width / 14).clamp(1, 4);
+        let rows = (COMMANDS.len() as u16).div_ceil(columns).min(panel.y);
+        if rows == 0 || panel.width < 6 {
+            return;
+        }
+        let area = Rect::new(panel.x, panel.y - rows, panel.width, rows);
+        fill(f, area, PANEL);
+        let width = area.width / columns;
+        for (i, &(key, label, command)) in
+            COMMANDS.iter().take((rows * columns) as usize).enumerate()
+        {
+            let i = i as u16;
+            let cell = Rect::new(area.x + i % columns * width, area.y + i / columns, width, 1);
+            let row = Line::from(vec![
+                format!(" {} ", key.to_ascii_uppercase()).fg(accent).bold(),
+                header::clip(label, (width - 3).into()).fg(INK),
+            ]);
+            f.render_widget(Paragraph::new(row), cell);
+            self.clicks.push((cell, command));
+        }
+    }
+}
+
 // Prefer word boundaries in the narrow session panel. Long unbroken
 // identifiers still wrap at terminal cell boundaries.
 fn panel_lines(text: &str, width: usize) -> Vec<String> {
@@ -207,7 +252,11 @@ impl Ui {
         let mut x = area.x;
         if self.leader || self.menu.open() || !empty {
             let label = if self.leader {
-                "Ctrl+X   S save   R restore   E edit   Y copy   H timeline   ? help   Esc"
+                if area.width < 50 {
+                    "Ctrl+X  S save  R restore  ? help  Esc"
+                } else {
+                    "Ctrl+X   S save draft   R restore   ? help   Q quit   Esc cancel"
+                }
             } else if self.menu.open() {
                 "↑↓ select   Tab insert   Esc dismiss   Enter confirm"
             } else {
@@ -410,7 +459,9 @@ impl Ui {
             workspace,
             editor.value.is_empty() && !workspace.is_empty() && !waiting,
         );
-        if self.menu.open() && panel.y > 0 {
+        if self.leader {
+            self.command_grid(f, panel, accent);
+        } else if self.menu.open() && panel.y > 0 {
             let count = (self.menu.items.len() as u16).min(9).min(panel.y);
             let start = (self.menu.at + 1).saturating_sub(count as usize);
             let menu = Rect::new(panel.x, panel.y - count, panel.width, count);

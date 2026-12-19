@@ -12,6 +12,21 @@ The native CLI at `c346bb1` ran the four cases in [live-bench](../../xtask/src/b
 
 These are repeated trials of four synthetic tasks on macOS ARM64. Timing includes model inference, process startup and applicable checks, including unsuccessful attempts. Results cannot predict general coding performance. All 24 runs preserved the adjacent file and created no unexpected workspace files. Incorrect replacement targets failed closed. A read-only answer with the correct number embedded in prose failed the explicit output format. No generated code ran.
 
+## Rust follow-up on December 19, 2026
+
+The same four cases ran three times on macOS ARM64 with the Qwen3 0.6B Q4_0 model and the release binary. Each case used two model requests, with no tool failures or retries. The benchmark prompts, expected bytes, adjacent-file checks and success criteria were unchanged. FIXO now performs an explicitly requested initial read on a single approved target through the regular tool pipeline. It also removes simple affirmative wrappers from integer-only answers.
+
+| Task | Passes | Median ms |
+| --- | ---: | ---: |
+| Arithmetic operator | 3/3 | 439 |
+| Inclusive boundary | 3/3 | 639 |
+| Rename constant | 3/3 | 550 |
+| Exact answer without edits | 3/3 | 374 |
+
+These are repeated runs on four known tasks. They measure the combined model and CLI behavior. They do not measure general coding ability or accuracy on unfamiliar repositories.
+
+Groq's `openai/gpt-oss-20b` also completed the three edits with byte-for-byte checks and returned the requested integer in an interactive terminal. The file for the read-only prompt was named `size.rs`. These were manual checks in a disposable workspace with an unlocked session, separate from the automated trials. A project review exposed a rejected tool call after directory listings. The regression test now checks that the final text-only review uses bounded excerpts without carrying forward tool messages.
+
 ## Reproduction
 
 Use llama.cpp build 10450 (`ece963f41`) with one of the following GGUF files. Check the SHA-256 before loading it.

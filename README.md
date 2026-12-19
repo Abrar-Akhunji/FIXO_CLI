@@ -90,6 +90,9 @@ Press **F6** or enter `/setup` to choose a provider, configure access and select
 | Ctrl+F | `/search` | Jump to a message in the current transcript |
 | Ctrl+B | `/sidebar` | Show session context and files touched |
 | Ctrl+G | `/shortcuts` | Open the keyboard guide |
+| Ctrl+X | | Show clickable shortcuts. Press C to connect, M for models, V for streaming, D for changes or Esc to dismiss |
+| Alt+B / Alt+F | | Move one word left or right, including while drafting the next message |
+| Alt+Backspace / Alt+D | | Delete the previous or next word. Ctrl+Z undoes an edit |
 | F2 | `/providers use` | Switch provider and enter a model ID |
 | F3 | `/sessions` | Resume a conversation |
 | F4 | `/mode` | Choose Build, Plan, Explore or Scout |
@@ -126,7 +129,7 @@ Read the [permissions guide](docs/migration/README.md#explicit-grants) before en
 
 The [tested alpha build](https://github.com/Abrar-Akhunji/FIXO_CLI/actions/runs/50280427277) passed 1,768 test executions across six hosts, the dependency audit, sandbox checks and installer verification. These include repeated tests across platforms. The [compatibility inventory](docs/migration/parity.json) tracks 33 tools, 54 commands, 19 flags, 13 direct provider definitions and 95 legacy test suites. It records intentional changes as well as preserved behavior.
 
-In a [four-task local benchmark](docs/migration/live-baseline.md), Qwen3 0.6B passed 6 of 12 attempts and Qwen3 1.7B passed 3 of 12. These results are specific to the tested models and prompts. Hosted inference remains to be validated with provider accounts. Review every proposed change.
+In the [four-task benchmark](docs/migration/live-baseline.md), the updated Rust CLI with local Qwen3 0.6B passed all 12 attempts across three repeats, up from 6 in the original baseline. A separate interactive Groq check passed three exact edits and one integer-only answer. These small tests cover specific prompts. Review proposed changes and run your own project checks.
 
 ## Contributing
 

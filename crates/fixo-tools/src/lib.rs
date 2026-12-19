@@ -332,8 +332,17 @@ impl Tools {
                                 text.lines().count()
                             )
                         };
-                        // Exploration cannot edit. A valid range may end beyond EOF.
-                        if self.mode == AgentMode::Explore && lo.is_some() && hi.is_none() {
+                        // An oversized first page of a small file is equivalent
+                        // to reading it whole. Partial Build reads remain strict.
+                        let whole_small_file = self.mode == AgentMode::Build
+                            && start == 1
+                            && text.len()
+                                <= self.limits.large_file_gate_bytes.min(MAX_EXCERPT_BYTES)
+                            && text.lines().count() <= self.limits.large_file_gate_lines;
+                        if (self.mode == AgentMode::Explore || whole_small_file)
+                            && lo.is_some()
+                            && hi.is_none()
+                        {
                             hi = Some(text.len());
                         }
                         lo.with_context(|| format!("startLine outside file: {}", hint()))?
@@ -533,7 +542,34 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn only_exploration_can_clamp_reads_at_eof() -> Result<()> {
+    fn build_can_read_a_small_first_page_past_eof_but_cannot_expand_a_partial_range() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("tiny");
+        fs::write(&path, "one\ntwo")?;
+        let mut t = Tools::new(dir.path(), AgentMode::Build, vec!["tiny".into()])?;
+        let page = |start| {
+            call(
+                "read_file",
+                json!({"path":"tiny","startLine":start,"endLine":80}),
+            )
+        };
+        assert!(t.execute(&page(2)).is_err());
+        assert!(t.inspected.is_empty());
+        assert_eq!(t.execute(&page(1))?, "one\ntwo");
+        fs::write(&path, "different")?;
+        assert!(
+            t.execute(&call(
+                "write_file",
+                json!({"path":"tiny","content":"stale"})
+            ))
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(path)?, "different");
+        Ok(())
+    }
+    #[test]
+    fn exploration_can_clamp_partial_reads_at_eof() -> Result<()> {
         let dir = tempfile::tempdir()?;
         fs::write(dir.path().join("tiny"), "one\ntwo")?;
         let mut t = Tools::new(dir.path(), AgentMode::Explore, vec![])?;

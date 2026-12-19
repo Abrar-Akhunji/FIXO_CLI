@@ -4242,6 +4242,162 @@ fn project_overview_can_answer_with_a_single_small_request() -> Result<()> {
 }
 
 #[test]
+fn rejected_tools_are_private_and_only_brief_reviews_can_finish_without_tools() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    fs::create_dir(root.join("src"))?;
+    fs::write(root.join("src/main.rs"), "fn main(){ panic!(\"todo\"); }")?;
+    let rejected = json!({"_http":400,"error":{"code":"tool_use_failed","message":"private_error","failed_generation":"private_payload"}});
+    let mut cited = message("src/main.rs | panic! | The program stops immediately.");
+    cited["_tools"] = json!([]);
+    cited["_exclude_text"] = json!("private_payload");
+    let result = agent(
+        root,
+        vec![rejected.clone(), cited],
+        &["Identify three issues in this project in three lines."],
+        0,
+    )?;
+    ensure!(
+        result["result"]["response"]
+            .as_str()
+            .is_some_and(|s| s.contains("stops immediately"))
+    );
+    let failed = agent(
+        root,
+        vec![rejected.clone()],
+        &["--allow-edit", "src/main.rs", "Fix src/main.rs"],
+        1,
+    )?;
+    let reason = failed["result"]["reason"].as_str().context("error")?;
+    ensure!(
+        reason.contains("HTTP 400") && reason.contains("invalid tool call"),
+        "{reason}"
+    );
+    ensure!(!failed.to_string().contains("private_"));
+    let id = failed["result"]["session_id"].as_str().context("session")?;
+    ensure!(!inline(root, &format!("/log {id}\n/exit\n"))?.contains("private_"));
+    let unknown = agent(
+        root,
+        vec![json!({"_http":400,"error":{"message":"private_payload"}})],
+        &["What is this?"],
+        1,
+    )?;
+    ensure!(unknown.to_string().contains("HTTP 400") && !unknown.to_string().contains("private_"));
+    let repeated = agent(
+        root,
+        vec![rejected.clone(), rejected],
+        &["Identify three issues in this project in three lines."],
+        1,
+    )?;
+    ensure!(repeated.to_string().contains("HTTP 400"));
+    Ok(())
+}
+
+#[test]
+fn brief_review_final_request_has_evidence_without_tool_protocol_history() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::create_dir(root.join("src"))?;
+    fs::write(root.join("src/main.rs"), "fn main(){ demo(); }")?;
+    fs::write(root.join("src/demo.rs"), "fn demo(){ unreachable!() }")?;
+    let mut answer = message("src/demo.rs | unreachable!() | Running this stops the program.");
+    answer["_tools"] = json!([]);
+    answer["_exclude_text"] = json!("tool_call_id");
+    answer["_required_text"] = json!("fn demo(){ unreachable!() }");
+    let result = agent(
+        root,
+        vec![
+            reply("list_dir", json!({"path":"."})),
+            numbered(2, "list_dir", json!({"path":"src"})),
+            numbered(3, "read_file", json!({"path":"src/demo.rs"})),
+            answer,
+        ],
+        &["Identify three critical issues in this project in three lines."],
+        0,
+    )?;
+    ensure!(
+        result["result"]["response"]
+            .as_str()
+            .is_some_and(|s| s.contains("Running this stops"))
+    );
+    let id = result["result"]["session_id"].as_str().context("session")?;
+    let log = inline(root, &format!("/log {id}\n/exit\n"))?;
+    ensure!(
+        log.contains("unreachable!()") && log.contains("Tool"),
+        "{log}"
+    );
+    Ok(())
+}
+
+#[test]
+fn explicit_read_first_records_a_real_read_and_honors_write_checks() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    fs::write(root.join("limit.rs"), "const TOTAL: usize = 18;")?;
+    let mut edit = reply(
+        "str_replace",
+        json!({"path":"limit.rs","oldString":"usize = 18","newString":"usize = 19"}),
+    );
+    edit["_required_text"] = json!("const TOTAL: usize = 18;");
+    let result = agent(
+        root,
+        vec![edit, message("Changed the limit.")],
+        &[
+            "--allow-edit",
+            "limit.rs",
+            "--max-turns",
+            "2",
+            "--check",
+            pass(),
+            "Change limit.rs to 19. Read before editing.",
+        ],
+        0,
+    )?;
+    assert_eq!(result["result"]["verification"], "passed");
+    assert_eq!(
+        fs::read_to_string(root.join("limit.rs"))?,
+        "const TOTAL: usize = 19;"
+    );
+    assert_eq!(result["result"]["usage"]["requests"], 2);
+    let answer = agent(
+        root,
+        vec![
+            reply("read_file", json!({"path":"limit.rs"})),
+            message("The value of TOTAL is 19."),
+        ],
+        &["Read limit.rs and give just the integer assigned to TOTAL."],
+        0,
+    )?;
+    assert_eq!(answer["result"]["response"], "19");
+    let id = answer["result"]["session_id"].as_str().context("id")?;
+    ensure!(!inline(root, &format!("/log {id}\n/exit\n"))?.contains("The value of TOTAL is"));
+    Ok(())
+}
+
+#[test]
+fn unverified_success_text_from_failed_edits_never_enters_history() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    fs::write(root.join("note"), "unchanged")?;
+    let result = agent(
+        root,
+        vec![
+            reply(
+                "str_replace",
+                json!({"path":"note","oldString":"unchanged","newString":"changed"}),
+            ),
+            message("Everything was fixed."),
+        ],
+        &["--allow-edit", "note", "Fix note"],
+        1,
+    )?;
+    let id = result["result"]["session_id"].as_str().context("session")?;
+    ensure!(!inline(root, &format!("/log {id}\n/exit\n"))?.contains("Everything was fixed."));
+    assert_eq!(fs::read_to_string(root.join("note"))?, "unchanged");
+    Ok(())
+}
+
+#[test]
 fn concise_project_reviews_only_publish_citations_from_the_current_turn() -> Result<()> {
     let temp = tempfile::tempdir()?;
     fs::create_dir(temp.path().join("src"))?;

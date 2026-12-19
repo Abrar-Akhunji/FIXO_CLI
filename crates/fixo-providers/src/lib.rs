@@ -662,6 +662,9 @@ impl Provider {
                 }
                 .into());
             }
+            if status == 400 {
+                return Err(bad_request(response).await);
+            }
             ensure!(
                 response.status().is_success(),
                 "provider returned HTTP {status}"
@@ -764,6 +767,44 @@ impl Provider {
         };
         tokio::select! {biased;_=cancel.cancelled()=>bail!("cancelled"),result=work=>result}
     }
+}
+/// The provider rejected a generated call before returning a usable reply.
+/// Never execute or display the provider's failed generation.
+#[derive(Debug)]
+pub struct RejectedTool;
+impl std::fmt::Display for RejectedTool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The model produced an invalid tool call (HTTP 400). That call was not run. Try a smaller task or switch models.")
+    }
+}
+impl std::error::Error for RejectedTool {}
+
+async fn bad_request(mut response: reqwest::Response) -> anyhow::Error {
+    // Bound both bytes and time. Only known error codes may affect diagnostics.
+    let read = async {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if bytes.len() + chunk.len() > 64 * 1024 {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice::<Value>(&bytes).ok()
+    };
+    if let Ok(Some(body)) = tokio::time::timeout(Duration::from_secs(2), read).await {
+        if matches!(
+            body["error"]["code"].as_str(),
+            Some("tool_use_failed" | "invalid_tool_call")
+        ) {
+            return RejectedTool.into();
+        }
+        if body["error"].is_object() {
+            return anyhow::anyhow!("{} (HTTP 400)", stream_error::classify(&body, None));
+        }
+    }
+    anyhow::anyhow!(
+        "Provider rejected this request (HTTP 400). Check model and tool support in /models."
+    )
 }
 fn request(
     model: &str,

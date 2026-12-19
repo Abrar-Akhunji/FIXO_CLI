@@ -129,6 +129,13 @@ impl Editor {
             }
         }
     }
+    fn erase_word(&mut self, left: bool) {
+        let old = self.at;
+        self.word(left);
+        let start = old.min(self.at);
+        self.value.drain(start..old.max(self.at));
+        self.at = start;
+    }
     fn backspace(&mut self) {
         let end = self.at;
         self.left();
@@ -437,7 +444,29 @@ impl Screen {
         self.append(Role::Assistant, text);
     }
     pub fn report(&mut self, result: &fixo_core::RunResult) {
-        let status = fixo_telemetry::display_text(&result.status_line());
+        let mut status = fixo_telemetry::display_text(&result.status_line());
+        if status == "done"
+            && result
+                .response
+                .trim()
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case("done")
+        {
+            if result.verification == fixo_core::VerificationStatus::Passed
+                && !result.checks.is_empty()
+            {
+                status = "Verification passed".into();
+            } else if self.terminal.is_none() {
+                return;
+            }
+        }
+        if !result.modified.is_empty()
+            && result.checks.is_empty()
+            && result.verification == fixo_core::VerificationStatus::Unverified
+            && result.outcome == fixo_core::TaskOutcome::Changed
+        {
+            status.push_str(" · Changes saved. No checks ran. Review /diff or run /test.");
+        }
         if self.terminal.is_none() {
             self.push(&status);
             return;
@@ -640,7 +669,15 @@ impl Screen {
             "F5   Models      F6   Guided setup",
             "/ or @           Complete commands or paths",
             "↑ ↓   Tab        Select and insert",
-            "Alt+Enter        Insert a newline",
+            "Ctrl / Alt / Shift+Enter    Insert a newline",
+            "Alt+B / F        Move by word",
+            "Alt+Backspace    Erase previous word",
+            "Alt+D / Delete   Erase next word (hold Alt)",
+            "Ctrl+U / K       Erase to line start / end",
+            "Ctrl+X           Show clickable shortcuts",
+            "Ctrl+X C / V     Connect / stream settings",
+            "Ctrl+X O / U     Local overview / usage",
+            "Ctrl+X D         Review changes",
             "Ctrl+A / E       Line start / end",
             "Ctrl+W           Erase previous word",
             "Ctrl+← / →       Move by word",
@@ -831,6 +868,56 @@ impl Screen {
     pub fn set_cooldown(&mut self, wait: Duration) {
         self.cooldown = (!wait.is_zero()).then(|| std::time::Instant::now() + wait);
     }
+    // Use the same editing keys while waiting for a reply. This handler
+    // cannot submit a draft or approve a tool.
+    fn edit_shortcut(&mut self, key: event::KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Char('z' | 'y') if ctrl => {
+                self.drafts
+                    .undo(&mut self.input, key.code == KeyCode::Char('y'));
+            }
+            KeyCode::Char('b' | 'f') if alt && !ctrl => {
+                self.drafts.boundary();
+                self.input.word(key.code == KeyCode::Char('b'));
+            }
+            KeyCode::Left | KeyCode::Right if ctrl || alt => {
+                self.drafts.boundary();
+                self.input.word(key.code == KeyCode::Left);
+            }
+            KeyCode::Backspace | KeyCode::Delete if ctrl || alt => {
+                self.drafts.checkpoint(&self.input, false);
+                self.input.erase_word(key.code == KeyCode::Backspace);
+            }
+            KeyCode::Char('d') if alt && !ctrl => {
+                self.drafts.checkpoint(&self.input, false);
+                self.input.erase_word(false);
+            }
+            KeyCode::Char(c @ ('a' | 'e' | 'k' | 'u' | 'w')) if ctrl => {
+                if matches!(c, 'a' | 'e') {
+                    self.drafts.boundary();
+                } else {
+                    self.drafts.checkpoint(&self.input, false);
+                }
+                self.input.control(c);
+            }
+            KeyCode::Enter
+                if key.modifiers.intersects(
+                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT,
+                ) =>
+            {
+                self.drafts.checkpoint(&self.input, false);
+                self.input.insert("\n");
+            }
+            KeyCode::Char('j') if ctrl => {
+                self.drafts.checkpoint(&self.input, false);
+                self.input.insert("\n");
+            }
+            _ => return false,
+        }
+        true
+    }
     pub fn read(
         &mut self,
         title: &Header,
@@ -912,34 +999,25 @@ impl Screen {
                                 continue;
                             }
                             KeyCode::Char('q') => return Ok(Input::Closed),
-                            KeyCode::Char('p') => "/retry",
-                            KeyCode::Char('e') => "/editor",
-                            KeyCode::Char('y') => "/copy",
-                            KeyCode::Char('h') => "/timeline",
-                            KeyCode::Char('m') => "/models",
-                            KeyCode::Char('l') => "/sessions",
-                            KeyCode::Char('b') => "/sidebar",
-                            KeyCode::Char('n') => "/new",
-                            KeyCode::Char('t') => "/theme",
-                            KeyCode::Char('a') => "/agents",
+                            KeyCode::Char(c) => home::COMMANDS
+                                .iter()
+                                .find(|(key, _, _)| *key == c.to_ascii_lowercase())
+                                .map_or("/shortcuts", |(_, _, cmd)| *cmd),
                             KeyCode::Esc => continue,
                             _ => "/shortcuts",
                         };
                         return Ok(Input::Line(command.into()));
                     }
+                    if self.edit_shortcut(k) {
+                        continue;
+                    }
                     match k.code {
-                        KeyCode::Char('z' | 'y') if ctrl => {
-                            self.drafts
-                                .undo(&mut self.input, k.code == KeyCode::Char('y'));
-                            continue;
-                        }
                         KeyCode::Char(c) if !ctrl => {
                             self.drafts.checkpoint(&self.input, !c.is_whitespace())
                         }
-                        KeyCode::Char('w' | 'k' | 'u' | 'j')
-                        | KeyCode::Delete
-                        | KeyCode::Backspace
-                        | KeyCode::Tab => self.drafts.checkpoint(&self.input, false),
+                        KeyCode::Delete | KeyCode::Backspace | KeyCode::Tab => {
+                            self.drafts.checkpoint(&self.input, false)
+                        }
                         KeyCode::Enter if !k.modifiers.is_empty() || self.ui.menu.open() => {
                             self.drafts.checkpoint(&self.input, false)
                         }
@@ -977,7 +1055,6 @@ impl Screen {
                                 .into(),
                             ));
                         }
-                        KeyCode::Char('j') if ctrl => self.input.insert("\n"),
                         KeyCode::Char('r') if ctrl => self.recall()?,
                         KeyCode::Char('n') if ctrl => self.navigate_history(false),
                         KeyCode::Char(c) if ctrl => self.input.control(c),
@@ -1031,12 +1108,6 @@ impl Screen {
                         }
                         KeyCode::Tab if self.ui.menu.open() => self.ui.menu.accept(&mut self.input),
                         KeyCode::Tab => self.complete(help, &paths)?,
-                        KeyCode::Left | KeyCode::Right
-                            if k.modifiers
-                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                        {
-                            self.input.word(k.code == KeyCode::Left)
-                        }
                         KeyCode::Left => self.input.left(),
                         KeyCode::Right => self.input.right(),
                         KeyCode::Home if ctrl => self.scroll.jump(0),
@@ -1046,12 +1117,6 @@ impl Screen {
                         KeyCode::Delete => self.input.delete(),
                         KeyCode::Char(c) => self.input.insert(c.encode_utf8(&mut [0; 4])),
                         KeyCode::Backspace => self.input.backspace(),
-                        KeyCode::Enter
-                            if k.modifiers
-                                .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
-                        {
-                            self.input.insert("\n")
-                        }
                         KeyCode::Enter
                             if self.input.value.trim().is_empty() && !help.is_empty() =>
                         {
@@ -1133,12 +1198,14 @@ impl Screen {
                     }
                 }
                 event::Event::Paste(s) => {
+                    self.ui.leader = false;
                     self.drafts.checkpoint(&self.input, false);
                     self.paste(&s)
                 }
                 event::Event::Mouse(m) if !self.ui.mouse_off => {
                     let hit = |r: &ratatui::layout::Rect| r.contains((m.column, m.row).into());
                     if m.kind == MouseEventKind::Down(event::MouseButton::Left) {
+                        self.ui.leader = false;
                         if let Some((_, index)) = self.ui.menu.hits.iter().find(|(r, _)| hit(r)) {
                             self.ui.menu.at = *index;
                             self.ui.menu.accept(&mut self.input);
@@ -1235,20 +1302,24 @@ impl Screen {
             for _ in 0..128 {
                 if !event::poll(Duration::ZERO)? {break;}
                 match event::read()?{
+                    event::Event::Key(k) if k.kind != KeyEventKind::Release && self.edit_shortcut(k) => {},
                     event::Event::Key(k) if k.kind!=KeyEventKind::Release => match k.code{
                         KeyCode::Esc=>cancel.cancel(),
                         KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL)=>cancel.cancel(),
                         KeyCode::PageUp=>self.scroll.page(true),
                         KeyCode::PageDown=>self.scroll.page(false),
-                        KeyCode::Char(c) if !k.modifiers.intersects(KeyModifiers::CONTROL|KeyModifiers::ALT) && !c.is_control() && self.input.value.len()<100_000=>self.input.insert(c.encode_utf8(&mut [0;4])),
-                        KeyCode::Left=>self.input.left(),
-                        KeyCode::Right=>self.input.right(),
-                        KeyCode::Backspace=>self.input.backspace(),
-                        KeyCode::Delete=>self.input.delete(),
-                        KeyCode::Enter if k.modifiers.intersects(KeyModifiers::SHIFT|KeyModifiers::ALT)=>self.input.insert("\n"),
+                        KeyCode::Char(c) if !k.modifiers.intersects(KeyModifiers::CONTROL|KeyModifiers::ALT) && !c.is_control() && self.input.value.len()<100_000=>{
+                            self.drafts.checkpoint(&self.input,!c.is_whitespace());
+                            self.input.insert(c.encode_utf8(&mut [0;4]));
+                        },
+                        KeyCode::Left=>{self.drafts.boundary(); self.input.left()},
+                        KeyCode::Right=>{self.drafts.boundary(); self.input.right()},
+                        KeyCode::Backspace=>{self.drafts.checkpoint(&self.input,false);self.input.backspace()},
+                        KeyCode::Delete=>{self.drafts.checkpoint(&self.input,false);self.input.delete()},
                         _=>{}
                     },
                     event::Event::Paste(s)=>{
+                        self.drafts.checkpoint(&self.input,false);
                         self.input.pasted=true;
                         self.input.insert(&completion::paste_text(&s));
                     },
@@ -1295,6 +1366,16 @@ fn compact_screens_keep_the_real_cursor_and_never_overlap_the_transcript() {
     }
     editor.at = 0;
     assert_eq!(composer_view(&editor, 20, 1), "› ▏▏");
+}
+#[test]
+fn word_edits_keep_unicode_and_whitespace_intact() {
+    let mut editor = Editor::default();
+    editor.insert("東京 👩🏽‍💻 src/one.rs");
+    editor.word(true);
+    editor.erase_word(true);
+    assert_eq!(editor.display(), "› 東京 ▏src/one.rs");
+    editor.erase_word(false);
+    assert_eq!(editor.display(), "› 東京 ▏");
 }
 #[test]
 fn wraps_wide_input() {
