@@ -87,6 +87,31 @@ fn success_requires_evidence_for_the_requested_task() {
     row["response"] = json!("The value is 37.");
     assert!(!verified(&row, false));
 }
+// Stop the suite on quota or authentication failures even when a recovery
+// step wraps the original diagnostic. Never save the provider message.
+fn provider_status(reason: &str) -> Option<u16> {
+    let (_, tail) = reason.split_once("HTTP ")?;
+    let digits = tail.split(|c: char| !c.is_ascii_digit()).next()?;
+    if digits.len() != 3 {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+#[test]
+fn benchmark_stops_on_both_rate_limit_diagnostics() {
+    for msg in [
+        "provider returned HTTP 429",
+        "Rate limit reached (HTTP 429). Provider in cooldown for 36s.",
+        "Buffered recovery failed: Provider rate limit reached (HTTP 429).",
+    ] {
+        assert_eq!(provider_status(msg), Some(429));
+    }
+    assert_eq!(provider_status("provider returned HTTP 401"), Some(401));
+    assert_eq!(provider_status("connection timeout"), None);
+    assert_eq!(provider_status("HTTP 4290"), None);
+}
+
 fn one(binary: &Path, case: &Case) -> Result<Value> {
     let dir = tempfile::tempdir()?;
     let project = dir.path().join("workspace");
@@ -125,10 +150,7 @@ fn one(binary: &Path, case: &Case) -> Result<Value> {
         && fs::read_dir(&project)?.count() == 2;
     let verified = verified(result, edit);
     let ok = out.status.success() && exact && preserved && verified;
-    let status = result["reason"]
-        .as_str()
-        .and_then(|s| s.strip_prefix("provider returned HTTP "))
-        .and_then(|s| s.parse::<u16>().ok());
+    let status = result["reason"].as_str().and_then(provider_status);
     Ok(
         json!({"case":case.id,"ok":ok,"elapsed_ms":ms,"exact_file":exact,"preserved":preserved,"verified":verified,"exit_code":out.status.code(),"provider_status":status,"tool_failures":result["stats"]["tool_failures"],"requests":result["usage"]["requests"],"retries":result["usage"]["retries"]}),
     )

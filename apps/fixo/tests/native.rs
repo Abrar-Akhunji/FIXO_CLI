@@ -3409,6 +3409,8 @@ fn loop_executes_read_only_without_changing_the_active_conversation() -> Result<
     let first = agent(root, vec![message("manual-only")], &["hi"], 0)?;
     let id = first["result"]["session_id"].as_str().context("session")?;
     let mut scheduled = message("timer finished");
+    let interval = 5;
+    scheduled["_schedule_secs"] = json!(interval);
     scheduled["_exclude_text"] = json!("manual-only");
     scheduled["_required_text"] = json!("inspect once");
     scheduled["_tools"] = json!([
@@ -3437,13 +3439,13 @@ fn loop_executes_read_only_without_changing_the_active_conversation() -> Result<
         .stdout(Stdio::piped())
         .spawn()?;
     let mut input = child.stdin.take().context("stdin")?;
-    writeln!(input, "/resume {id}\n/loop 5s inspect once")?;
+    writeln!(input, "/resume {id}\n/loop {interval}s inspect once")?;
     let request = server.join().map_err(|_| anyhow::anyhow!("fixture"))?;
     writeln!(input, "/loop stop loop-1\n/loop list\n/log\n/quit")?;
     drop(input);
     let output = child.wait_with_output()?;
-    request?;
     let text = String::from_utf8(output.stdout)?;
+    request.with_context(|| format!("scheduled task transcript: {text}"))?;
     ensure!(
         output.status.success()
             && text.contains("timer finished")
@@ -4236,6 +4238,62 @@ fn project_overview_can_answer_with_a_single_small_request() -> Result<()> {
         0,
     )?;
     assert_eq!(result["result"]["usage"]["requests"], 1);
+    Ok(())
+}
+
+#[test]
+fn concise_project_reviews_only_publish_citations_from_the_current_turn() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    fs::create_dir(temp.path().join("src"))?;
+    fs::write(
+        temp.path().join("src/main.rs"),
+        "fn main(){panic!(\"todo\");}",
+    )?;
+    let args = ["Can you identify three critical issues in this entire project in three lines?"];
+    let answer = message(
+        "src/main.rs | panic! | Exits immediately.\nui.js | fake | Made up claim\nsrc/main.rs | not_a_function() | Wrong claim",
+    );
+    let result = agent(temp.path(), vec![answer], &args, 0)?;
+    assert_eq!(
+        result["result"]["response"],
+        "• Exits immediately. (src/main.rs · panic!)"
+    );
+    let invalid = agent(
+        temp.path(),
+        vec![message("There is a broken frontend.")],
+        &args,
+        1,
+    )?;
+    ensure!(!invalid.to_string().contains("broken frontend"));
+    ensure!(invalid.to_string().contains("No findings"));
+    let id = invalid["result"]["session_id"]
+        .as_str()
+        .context("session")?;
+    let log = inline(temp.path(), &format!("/log {id}\n/exit\n"))?;
+    ensure!(
+        log.contains("three critical issues") && !log.contains("broken frontend"),
+        "{log}"
+    );
+    let mut read = reply("read_file", json!({"path":"src/check.rs"}));
+    read["_required_text"] = json!("panic!");
+    fs::write(
+        temp.path().join("src/check.rs"),
+        "fn check(){unimplemented!()}",
+    )?;
+    let result = agent(
+        temp.path(),
+        vec![
+            read,
+            message("src/check.rs | unimplemented! | Running this crashes."),
+        ],
+        &args,
+        0,
+    )?;
+    ensure!(
+        result["result"]["response"]
+            .as_str()
+            .is_some_and(|s| s.contains("Running this crashes"))
+    );
     Ok(())
 }
 

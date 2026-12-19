@@ -36,6 +36,7 @@ const ROOT_FILES: &[&str] = &[
 pub struct Overview {
     pub text: String,
     pub has_summary_and_source: bool,
+    pub source_sample: Option<(String, String)>,
 }
 
 pub fn overview(root: &Path, rules: &Rules, limits: fixo_core::ReadLimits) -> Result<String> {
@@ -189,7 +190,7 @@ fn inspect(
     };
     let mut lines = vec![];
     let mut summary = false;
-    let mut source = false;
+    let mut source = None;
     if !language_only
         && let Some(name) = found
             .iter()
@@ -266,7 +267,7 @@ fn inspect(
                 "From {name} · opening lines\n{}",
                 excerpt.trim_end()
             ));
-            source = true;
+            source = Some((name, excerpt.trim_end().to_owned()));
             break;
         }
     }
@@ -281,7 +282,8 @@ fn inspect(
     }
     Ok(Overview {
         text: lines.join("\n\n"),
-        has_summary_and_source: summary && source,
+        has_summary_and_source: summary && source.is_some(),
+        source_sample: source,
     })
 }
 

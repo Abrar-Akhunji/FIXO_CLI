@@ -21,12 +21,13 @@ pub fn serve(responses: Vec<Value>) -> Result<(String, thread::JoinHandle<Result
         while !queued.is_empty() {
             let response = &queued[0];
             // Encrypted connector tests derive keys between requests on slower CI hosts.
-            let deadline = Instant::now()
-                + Duration::from_secs(if response["_slow_unlock"] == true {
-                    35
-                } else {
-                    8
-                });
+            let wait_secs = if response["_slow_unlock"] == true {
+                35
+            } else {
+                // Scheduled tasks wait for their first interval after process startup.
+                8 + response["_schedule_secs"].as_u64().unwrap_or_default()
+            };
+            let deadline = Instant::now() + Duration::from_secs(wait_secs);
             let (mut client, _) = loop {
                 match server.accept() {
                     Ok(pair) => break pair,
@@ -35,6 +36,9 @@ pub fn serve(responses: Vec<Value>) -> Result<(String, thread::JoinHandle<Result
                             && Instant::now() < deadline =>
                     {
                         thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        anyhow::bail!("no fixture request arrived within {wait_secs}s")
                     }
                     Err(e) => return Err(e.into()),
                 }

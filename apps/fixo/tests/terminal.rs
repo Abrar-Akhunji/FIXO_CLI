@@ -588,7 +588,7 @@ fn short_prompts_rate_limits_and_empty_undo_work_in_one_conversation() -> Result
     brief["_required_text"] = json!("compare_prices");
     let (url, worker) = serve(vec![
         brief,
-        json!({"_http":429,"_retry_after":"36","_tools":["read_file","search_code","list_dir"],"_exclude_text":"compare_prices"}),
+        json!({"_http":429,"_retry_after":"36","_tools":["read_file","search_code","list_dir"],"_exclude_text":"Pantry compares prices.","_required_text":"compare_prices"}),
     ])?;
     let (mut m, mut child) =
         isolated_terminal(root, &["--provider", "groq", "--model", "test"], Some(&url))?;
